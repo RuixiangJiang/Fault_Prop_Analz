@@ -5,6 +5,16 @@ priority). Block in-states are joined (union of taint, join of golden values)
 until nothing changes. The faulted instruction is re-seeded every time it is
 visited, so a fault inside a loop is modelled as "may happen in any iteration".
 
+Faults that change which instructions run get extra edges and taint:
+  * a skipped branch / return / indirect jump falls through, so the fall-through
+    block is added as a successor of the faulted block in the dataflow graph
+    itself (not only for the control region); code reachable only that way is
+    then analysed with the state that actually reaches it
+  * a skipped or corrupted IT instruction lets its 1-4 predicated instructions run
+    unconditionally, and their 16-bit encodings then set flags: those
+    instructions are treated as control-dependent and NG/ZR/CY/OV are tainted
+    after the last of them
+
 Outer loop: control dependence. After each inner fixpoint, every instruction
 whose control decision is tainted (a branch reading a tainted flag/register, a
 return through a tainted pc, or the faulted branch itself) contributes its
@@ -19,7 +29,8 @@ from heapq import heappop, heappush
 
 from .step2_lift import Lifted
 from .step3_cfg import CFG, EXIT
-from .step4_domain import Effect, Env, State, exec_insn, fmt_loc
+from .step2_lift import FLAG_REGS
+from .step4_domain import Effect, Env, State, _span, exec_insn, fmt_loc
 
 
 @dataclass
@@ -50,7 +61,8 @@ class SliceResult:
         return [k for k in range(len(self.lifted)) if self.is_affected(k)]
 
 
-def _fixpoint(lifted, cfg: CFG, env: Env, fault_idx, model, seed_regs, forced, max_visits):
+def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, forced,
+              post_taint, max_visits):
     rpo = cfg.rpo()
     prio = {b: i for i, b in enumerate(rpo)}
     in_state: dict[int, State] = {}
@@ -73,8 +85,10 @@ def _fixpoint(lifted, cfg: CFG, env: Env, fault_idx, model, seed_regs, forced, m
         for k in cfg.blocks[b]:
             seed = model if k == fault_idx else None
             eff = exec_insn(lifted[k], st, env, seed, seed_regs, force=k in forced)
+            for name in post_taint.get(k, ()):
+                st.rt.update(range(*_span(name)))
             effects.setdefault(k, Effect()).merge(eff)
-        for s in cfg.succ[b]:
+        for s in succ[b]:
             if s == EXIT:
                 exit_state = st.copy() if exit_state is None else exit_state.join(st)
                 continue
@@ -107,22 +121,39 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
     exec_insn(lifted[fault_idx], probe, env, model, seed_regs)
     seed_desc = probe.tainted_names() + sorted(fmt_loc(m) for m in probe.mem)
 
-    forced: dict[int, set[int]] = {}
+    # dataflow successors; a skipped control transfer also falls through
+    succ = {b: list(ss) for b, ss in cfg.succ.items()}
+    fault_block = cfg.block_of[fault_idx]
+    Lf = lifted[fault_idx]
+    skip_extra = None
+    if model == "skip" and Lf.kind in ("branch", "return", "branchind", "cbranch"):
+        ft = idx_of.get(Lf.insn.end)
+        skip_extra = [cfg.block_of[ft] if ft is not None else EXIT]
+        succ[fault_block] = list(dict.fromkeys(succ[fault_block] + skip_extra))
+
+    # a faulted IT: its predicated instructions may run unconditionally and set flags
+    it_forced: dict[int, set[int]] = {}
+    post_taint: dict[int, tuple[str, ...]] = {}
+    if model in ("skip", "data") and Lf.insn.mnem.startswith("it"):
+        k = fault_idx + 1
+        while k < len(lifted) and k - fault_idx <= 4 and lifted[k].conditional:
+            it_forced[k] = {fault_idx}
+            k += 1
+        if it_forced:
+            post_taint[max(it_forced)] = FLAG_REGS
+
+    forced: dict[int, set[int]] = dict(it_forced)
     rounds = 0
     while True:
         rounds += 1
-        effects, exit_state = _fixpoint(lifted, cfg, env, fault_idx, model, seed_regs,
-                                        forced, max_visits)
+        effects, exit_state = _fixpoint(lifted, cfg, succ, env, fault_idx, model, seed_regs,
+                                        forced, post_taint, max_visits)
         decisions = {k for k, e in effects.items() if e.decision_tainted}
-        new_forced: dict[int, set[int]] = {}
+        new_forced: dict[int, set[int]] = {k: set(v) for k, v in it_forced.items()}
         for d in sorted(decisions):
             L = lifted[d]
             b = cfg.block_of[d]
-            extra = None
-            if d == fault_idx and model == "skip" and L.kind in (
-                    "branch", "return", "branchind", "cbranch"):
-                ft = idx_of.get(L.insn.end)
-                extra = [cfg.block_of[ft] if ft is not None else EXIT]
+            extra = skip_extra if d == fault_idx else None
             if cfg.blocks[b][-1] != d or not (L.is_decision or extra):
                 continue        # one successor: nothing inside the snippet depends on it
             for rb in cfg.region(b, extra):

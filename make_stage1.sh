@@ -3,15 +3,16 @@
 # current directory:  stage1/ (one module per step), stage1_cli.py, tests/, tools/, examples/
 #
 #   bash make_stage1.sh
-#   python3 -m pip install -r requirements.txt      # pypcode
-#   python3 tests/test_stage1.py                      # 18 regression cases
+#   python3 -m pip install -r requirements.txt      # pypcode (+ unicorn, optional)
+#   python3 tests/test_stage1.py                      # 22 static regression cases
+#   python3 tests/test_concrete.py                    # concrete checks (needs unicorn)
 #   python3 stage1_cli.py examples/example1.s --fault 0x08000480
 set -euo pipefail
 mkdir -p stage1 tests tools examples
 
 cat > requirements.txt <<'STAGE1_EOF'
 pypcode>=4.1          # Ghidra SLEIGH lifter (tested with 4.1.0)
-# optional, only for tools/validate_concrete.py:
+# optional, only for tools/validate_concrete.py and tests/test_concrete.py:
 # unicorn>=2.1
 STAGE1_EOF
 
@@ -974,16 +975,33 @@ class Env:
         return a not in self.cyclic_addrs
 
 
-def may_alias(a: Loc, b: Loc, noalias: bool) -> bool:
+def may_alias(a: Loc, b: Loc, env: Env) -> bool:
+    """Can two golden locations overlap?
+
+    * TOP (unknown address) overlaps everything.
+    * Same provenance: compare offsets, but only when every root has a single value
+      per run. A root defined inside a loop (e.g. a pointer loaded in every
+      iteration) names a different address in each iteration, so [r4] stored in
+      iteration k and [r4, #4] loaded in iteration k+1 can be the same word.
+    * Different provenance: may overlap. With --noalias, two locations are disjoint
+      only if both are built from snippet-entry registers (r0@in, sp@in, ...) and
+      share no root. Pointers loaded from memory, call results and absolute
+      addresses are never assumed distinct: two pointers loaded from different
+      places can hold the same address, and an argument can point to a global.
+    """
     if a.base is None or b.base is None:
         return True
     if a.base == b.base:
         if a.off is None or b.off is None:
             return True
+        if not all(env.single_root(r) for r in a.base):
+            return True
         return a.off < b.off + b.size and b.off < a.off + a.size
-    if not noalias:
+    if not env.noalias or not a.base or not b.base:
         return True
-    return bool(a.base & b.base)
+    if not all(r.endswith("@in") for r in a.base | b.base):
+        return True
+    return not a.base.isdisjoint(b.base)
 
 
 def is_must(loc: Loc, env: Env) -> bool:
@@ -1177,7 +1195,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             return t, st.get_val(v, addr)
         if v.space == "ram":                                   # direct memory read
             loc = Loc(EMPTY, v.offset, v.size)
-            hits = [m for m in st.mem if may_alias(m, loc, env.noalias)]
+            hits = [m for m in st.mem if may_alias(m, loc, env)]
             cur.append(("ram", v.offset, v.size, bool(hits), fmt_loc(loc)))
             return bool(hits) or data_seed, loaded_value(loc, f"{v.offset:x}")
         return False, UNKNOWN_INT
@@ -1189,7 +1207,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
 
     def remember(loc: Loc, val: AV) -> None:
         """Golden memory values: what this store leaves in memory (taint is separate)."""
-        clobbered = [k for k in st.mv if may_alias(k, loc, env.noalias)]
+        clobbered = [k for k in st.mv if may_alias(k, loc, env)]
         if is_must(loc, env) and not cond["mode"]:
             for k in clobbered:
                 del st.mv[k]
@@ -1280,7 +1298,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
         if oc == "LOAD":
             at, aval = rd(op.ins[1])
             loc = Loc(aval.base, aval.off, op.out.size)
-            hits = [m for m in st.mem if may_alias(m, loc, env.noalias)]
+            hits = [m for m in st.mem if may_alias(m, loc, env)]
             cur.append(("ram", 0, 0, bool(hits), fmt_loc(loc)))
             wr(op.out, at or bool(hits) or data_seed, loaded_value(loc, f"{i}"))
         elif oc == "STORE":
@@ -1392,6 +1410,16 @@ priority). Block in-states are joined (union of taint, join of golden values)
 until nothing changes. The faulted instruction is re-seeded every time it is
 visited, so a fault inside a loop is modelled as "may happen in any iteration".
 
+Faults that change which instructions run get extra edges and taint:
+  * a skipped branch / return / indirect jump falls through, so the fall-through
+    block is added as a successor of the faulted block in the dataflow graph
+    itself (not only for the control region); code reachable only that way is
+    then analysed with the state that actually reaches it
+  * a skipped or corrupted IT instruction lets its 1-4 predicated instructions run
+    unconditionally, and their 16-bit encodings then set flags: those
+    instructions are treated as control-dependent and NG/ZR/CY/OV are tainted
+    after the last of them
+
 Outer loop: control dependence. After each inner fixpoint, every instruction
 whose control decision is tainted (a branch reading a tainted flag/register, a
 return through a tainted pc, or the faulted branch itself) contributes its
@@ -1406,7 +1434,8 @@ from heapq import heappop, heappush
 
 from .step2_lift import Lifted
 from .step3_cfg import CFG, EXIT
-from .step4_domain import Effect, Env, State, exec_insn, fmt_loc
+from .step2_lift import FLAG_REGS
+from .step4_domain import Effect, Env, State, _span, exec_insn, fmt_loc
 
 
 @dataclass
@@ -1437,7 +1466,8 @@ class SliceResult:
         return [k for k in range(len(self.lifted)) if self.is_affected(k)]
 
 
-def _fixpoint(lifted, cfg: CFG, env: Env, fault_idx, model, seed_regs, forced, max_visits):
+def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, forced,
+              post_taint, max_visits):
     rpo = cfg.rpo()
     prio = {b: i for i, b in enumerate(rpo)}
     in_state: dict[int, State] = {}
@@ -1460,8 +1490,10 @@ def _fixpoint(lifted, cfg: CFG, env: Env, fault_idx, model, seed_regs, forced, m
         for k in cfg.blocks[b]:
             seed = model if k == fault_idx else None
             eff = exec_insn(lifted[k], st, env, seed, seed_regs, force=k in forced)
+            for name in post_taint.get(k, ()):
+                st.rt.update(range(*_span(name)))
             effects.setdefault(k, Effect()).merge(eff)
-        for s in cfg.succ[b]:
+        for s in succ[b]:
             if s == EXIT:
                 exit_state = st.copy() if exit_state is None else exit_state.join(st)
                 continue
@@ -1494,22 +1526,39 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
     exec_insn(lifted[fault_idx], probe, env, model, seed_regs)
     seed_desc = probe.tainted_names() + sorted(fmt_loc(m) for m in probe.mem)
 
-    forced: dict[int, set[int]] = {}
+    # dataflow successors; a skipped control transfer also falls through
+    succ = {b: list(ss) for b, ss in cfg.succ.items()}
+    fault_block = cfg.block_of[fault_idx]
+    Lf = lifted[fault_idx]
+    skip_extra = None
+    if model == "skip" and Lf.kind in ("branch", "return", "branchind", "cbranch"):
+        ft = idx_of.get(Lf.insn.end)
+        skip_extra = [cfg.block_of[ft] if ft is not None else EXIT]
+        succ[fault_block] = list(dict.fromkeys(succ[fault_block] + skip_extra))
+
+    # a faulted IT: its predicated instructions may run unconditionally and set flags
+    it_forced: dict[int, set[int]] = {}
+    post_taint: dict[int, tuple[str, ...]] = {}
+    if model in ("skip", "data") and Lf.insn.mnem.startswith("it"):
+        k = fault_idx + 1
+        while k < len(lifted) and k - fault_idx <= 4 and lifted[k].conditional:
+            it_forced[k] = {fault_idx}
+            k += 1
+        if it_forced:
+            post_taint[max(it_forced)] = FLAG_REGS
+
+    forced: dict[int, set[int]] = dict(it_forced)
     rounds = 0
     while True:
         rounds += 1
-        effects, exit_state = _fixpoint(lifted, cfg, env, fault_idx, model, seed_regs,
-                                        forced, max_visits)
+        effects, exit_state = _fixpoint(lifted, cfg, succ, env, fault_idx, model, seed_regs,
+                                        forced, post_taint, max_visits)
         decisions = {k for k, e in effects.items() if e.decision_tainted}
-        new_forced: dict[int, set[int]] = {}
+        new_forced: dict[int, set[int]] = {k: set(v) for k, v in it_forced.items()}
         for d in sorted(decisions):
             L = lifted[d]
             b = cfg.block_of[d]
-            extra = None
-            if d == fault_idx and model == "skip" and L.kind in (
-                    "branch", "return", "branchind", "cbranch"):
-                ft = idx_of.get(L.insn.end)
-                extra = [cfg.block_of[ft] if ft is not None else EXIT]
+            extra = skip_extra if d == fault_idx else None
             if cfg.blocks[b][-1] != d or not (L.is_decision or extra):
                 continue        # one successor: nothing inside the snippet depends on it
             for rb in cfg.region(b, extra):
@@ -1969,6 +2018,49 @@ CASES = {
 0x08000484: ADD.W R5, R2, #0
 """, 0x08000480, "skip", {}, set()),
 
+    # ------------------------------------------------------------- review cases (Dec 2026)
+    # a pointer reloaded in every loop iteration: [r4] from iteration k and [r4, #4]
+    # from iteration k+1 can be the same word, so the reload must see the store
+    "loop_reloaded_pointer_noalias": ("""
+0x08000480: LDR   R6, [R1]
+0x08000482: LDR.W R4, [R0], #4
+0x08000486: LDR   R5, [R4, #4]
+0x08000488: STR   R6, [R4]
+0x0800048A: SUBS  R7, #1
+0x0800048C: BNE   0x08000482
+0x0800048E: ADD.W R8, R5, #0
+""", 0x08000480, "data", {"noalias": True}, {0x08000482, 0x08000486, 0x08000488, 0x0800048E}),
+
+    # --noalias separates only snippet-entry registers: r4 and r5 are loaded
+    # pointers and may be equal even though r0 != r1
+    "equal_loaded_pointers_noalias": ("""
+0x08000480: LDR R2, [R6]
+0x08000482: LDR R4, [R0]
+0x08000484: LDR R5, [R1]
+0x08000486: STR R2, [R4]
+0x08000488: LDR R3, [R5]
+""", 0x08000480, "data", {"noalias": True}, {0x08000486, 0x08000488}),
+
+    # skipped branch: the fall-through loop has a predecessor (itself) but is
+    # reached only through the skip; the dataflow must follow that edge
+    "skip_branch_into_loop": ("""
+0x08000480: B.N   0x0800048A
+0x08000482: MOVS  R0, #1
+0x08000484: CMP   R2, #0
+0x08000486: BNE   0x08000482
+0x08000488: B.N   0x0800048A
+0x0800048A: ADD.W R3, R0, #1
+""", 0x08000480, "skip", {}, {0x08000482, 0x08000484, 0x08000486, 0x08000488, 0x0800048A}),
+
+    # skipped IT: the predicated MOVS runs unconditionally (and sets flags)
+    "skip_it": ("""
+0x08000480: CMP   R0, #0
+0x08000482: IT    EQ
+0x08000484: MOVEQ R1, #5
+0x08000486: ADD.W R2, R1, #1
+0x0800048A: ADD.W R3, R4, #1
+""", 0x08000482, "skip", {}, {0x08000484, 0x08000486}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486
@@ -2034,16 +2126,165 @@ if __name__ == "__main__":
     sys.exit(1 if fails else 0)
 STAGE1_EOF
 
+cat > tests/test_concrete.py <<'STAGE1_EOF'
+"""Concrete soundness tests (optional: needs `pip install unicorn`).
+
+Run:  python3 tests/test_concrete.py      (or pytest tests/)
+
+1. Fixed scenarios: register and memory contents chosen so that a specific
+   imprecise assumption would miss a real difference (equal pointers loaded from
+   different places, a loop that re-reads what it wrote through a reloaded
+   pointer, code reached only when a branch or IT is skipped).
+2. Random states for every case of test_stage1.py.
+Each check: every instruction that behaves differently in the faulted run, and
+every register that differs at exit, must be reported by Stage 1.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+sys.path.insert(0, HERE)
+
+try:
+    from validate_concrete import RAM, check, check_scenario     # noqa: E402
+    HAVE_UNICORN = True
+except ImportError:
+    HAVE_UNICORN = False
+
+from test_stage1 import CASES, HAVE_BINUTILS                      # noqa: E402
+
+P = 0x20000800                    # a pointer value placed in memory by the scenarios
+
+SCENARIOS = {
+    # loop reloads a pointer each iteration; iteration 2 reads [P-4+4] = [P],
+    # which iteration 1 wrote with the corrupted r6
+    "loop_reloaded_pointer": ("""
+0x08000480: LDR   R6, [R1]
+0x08000482: LDR.W R4, [R0], #4
+0x08000486: LDR   R5, [R4, #4]
+0x08000488: STR   R6, [R4]
+0x0800048A: SUBS  R7, #1
+0x0800048C: BNE   0x08000482
+0x0800048E: ADD.W R8, R5, #0
+""", 0x08000480, "data", True,
+        {"r0": RAM + 0x100, "r1": RAM + 0x200, "r7": 2},
+        {RAM + 0x100: P, RAM + 0x104: P - 4, RAM + 0x200: 0x1111}),
+
+    # two pointers loaded from different places are equal
+    "equal_loaded_pointers": ("""
+0x08000480: LDR R2, [R6]
+0x08000482: LDR R4, [R0]
+0x08000484: LDR R5, [R1]
+0x08000486: STR R2, [R4]
+0x08000488: LDR R3, [R5]
+""", 0x08000480, "data", True,
+        {"r0": RAM + 0x100, "r1": RAM + 0x200, "r6": RAM + 0x300},
+        {RAM + 0x100: P, RAM + 0x200: P, RAM + 0x300: 0x2222}),
+
+    # skipping `b join` falls into a loop that is otherwise unreachable
+    "skip_branch_into_loop": ("""
+0x08000480: B.N   0x0800048A
+0x08000482: MOVS  R0, #1
+0x08000484: CMP   R2, #0
+0x08000486: BNE   0x08000482
+0x08000488: B.N   0x0800048A
+0x0800048A: ADD.W R3, R0, #1
+""", 0x08000480, "skip", False, {"r0": 7, "r2": 0}, {}),
+
+    # skipping IT makes the predicated MOVS unconditional
+    "skip_it": ("""
+0x08000480: CMP   R0, #0
+0x08000482: IT    EQ
+0x08000484: MOVEQ R1, #5
+0x08000486: ADD.W R2, R1, #1
+0x0800048A: ADD.W R3, R4, #1
+""", 0x08000482, "skip", False, {"r0": 1, "r1": 9}, {}),
+}
+
+
+def _need():
+    if not HAVE_UNICORN:
+        raise unittest.SkipTest("unicorn not installed")
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+
+
+def _scenario(name):
+    def t():
+        _need()
+        src, fault, model, noalias, regs, mem = SCENARIOS[name]
+        ok, static, observed, missed_exit = check_scenario(src, fault, model, "", noalias, regs, mem)
+        assert observed, f"{name}: scenario produced no difference (test is not exercising anything)"
+        assert ok, (f"{name}: missed {sorted(map(hex, observed - static))}"
+                    + (f", exit {sorted(missed_exit)}" if missed_exit else ""))
+    t.__name__ = f"test_scenario_{name}"
+    return t
+
+
+def _random(name):
+    def t():
+        _need()
+        src, fault, model, opts, _ = CASES[name]
+        ok, static, observed, missed_exit = check(src, fault, model, opts.get("regs", ""),
+                                                  opts.get("noalias", False), trials=60)
+        assert ok, (f"{name}: missed {sorted(map(hex, observed - static))}"
+                    + (f", exit {sorted(missed_exit)}" if missed_exit else ""))
+    t.__name__ = f"test_random_{name}"
+    return t
+
+
+for _n in SCENARIOS:
+    globals()[f"test_scenario_{_n}"] = _scenario(_n)
+for _n in CASES:
+    globals()[f"test_random_{_n}"] = _random(_n)
+
+
+if __name__ == "__main__":
+    tests = ([(f"scenario {n}", globals()[f"test_scenario_{n}"]) for n in SCENARIOS]
+             + [(f"random   {n}", globals()[f"test_random_{n}"]) for n in CASES])
+    fails = skips = 0
+    for n, fn in tests:
+        try:
+            fn()
+            print(f"PASS  {n}")
+        except unittest.SkipTest as e:
+            skips += 1
+            print(f"SKIP  {n}: {e}")
+        except AssertionError as e:
+            fails += 1
+            print(f"FAIL  {n}: {e}")
+    ran = len(tests) - skips
+    print(f"\n{ran - fails}/{ran} passed" + (f", {skips} skipped" if skips else ""))
+    sys.exit(1 if fails else 0)
+STAGE1_EOF
+
 cat > tools/validate_concrete.py <<'STAGE1_EOF'
 """Optional soundness check for Stage 1 (needs: pip install unicorn).
 
-Runs the snippet concretely from random register/memory states twice: golden,
-and with the fault applied at its first execution. Every instruction whose
-architectural result differs (registers/flags it writes, memory it stores)
-before the two traces diverge in control flow must be in the static set.
-After a control divergence, the diverging branch must be in the static set.
+Runs the snippet concretely twice from the same state: golden, and with the fault
+applied at its first execution. Then checks the static result against what
+actually differed:
 
-    python3 tools/validate_concrete.py LISTING --fault 0x08000480 [--model data] [--trials 300]
+  * every instruction whose outputs (registers/flags it writes, bytes it stores)
+    differ in some execution, or that runs a different number of times, must be
+    in the static affected set
+  * every register that differs when the snippet exits must be in the static
+    "tainted at exit" set
+
+When both runs leave the snippet normally, executions are matched per instruction
+occurrence (k-th execution against k-th execution), so code after a control
+divergence is checked too. When a run crashes or hits the step limit, only the
+common prefix up to the first divergence is compared.
+
+Two ways to use it:
+  random states   python3 tools/validate_concrete.py LISTING --fault ADDR [--model ...] [--trials N]
+  fixed scenario  check_scenario(...) from Python, with chosen registers and memory
+                  words, e.g. two pointers in memory that are equal (see tests/test_concrete.py)
 """
 from __future__ import annotations
 
@@ -2051,20 +2292,22 @@ import argparse
 import os
 import random
 import sys
+from dataclasses import dataclass
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_MODE_MCLASS, UC_HOOK_CODE, UC_HOOK_MEM_WRITE, UcError  # noqa: E402
-from unicorn import arm_const as A                                                                             # noqa: E402
+from unicorn import (Uc, UcError, UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_WRITE,  # noqa: E402
+                     UC_MODE_MCLASS, UC_MODE_THUMB)
+from unicorn import arm_const as A                                                # noqa: E402
 
-from stage1.step1_listing import load_listing                                                                  # noqa: E402
-from stage1.step2_lift import lift                                                                             # noqa: E402
-from stage1.step3_cfg import CFG                                                                               # noqa: E402
-from stage1.step4_domain import expand_regs                                                                    # noqa: E402
-from stage1.step5_slice import run_slice                                                                       # noqa: E402
+from stage1.step1_listing import load_listing                                     # noqa: E402
+from stage1.step2_lift import lift                                                # noqa: E402
+from stage1.step3_cfg import CFG                                                  # noqa: E402
+from stage1.step4_domain import expand_regs                                       # noqa: E402
+from stage1.step5_slice import run_slice                                          # noqa: E402
 
 RAM, RAM_SZ = 0x20000000, 0x20000
-NEVER = 0x0BAD0000          # "until" address that is never reached (also the fake LR)
+NEVER = 0x0BAD0000           # "until" address that is never reached (also the fake LR)
 STUB = 0x08000800            # external call target: eors r1, r0 ; bx lr  (r1 depends on r0)
 REGS = {f"r{i}": getattr(A, f"UC_ARM_REG_R{i}") for i in range(13)}
 REGS.update(sp=A.UC_ARM_REG_SP, lr=A.UC_ARM_REG_LR)
@@ -2072,7 +2315,14 @@ FLAGBIT = {"NG": 31, "ZR": 30, "CY": 29, "OV": 28}
 CALLW = {"r0", "r1", "r2", "r3", "r12", "NG", "ZR", "CY", "OV"}
 
 
-def snapshot(uc):
+@dataclass
+class Run:
+    trace: list            # [(addr, state_after, [(addr, size, value) stored])]
+    final: dict            # register/flag state when the run stopped
+    normal: bool           # left the snippet (not a crash, not the step limit)
+
+
+def snapshot(uc) -> dict:
     s = {n: uc.reg_read(r) for n, r in REGS.items()}
     apsr = uc.reg_read(A.UC_ARM_REG_XPSR)
     for f, b in FLAGBIT.items():
@@ -2080,7 +2330,7 @@ def snapshot(uc):
     return s
 
 
-def run(insns, init_regs, init_ram, fault, model, seed_regs, rng_corrupt, max_steps=2000):
+def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000) -> Run:
     lo = min(i.addr for i in insns) & ~0xFFF
     hi = (max(i.end for i in insns) + 0xFFF) & ~0xFFF
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
@@ -2095,9 +2345,9 @@ def run(insns, init_regs, init_ram, fault, model, seed_regs, rng_corrupt, max_st
     uc.mem_write(RAM, init_ram)
     for n, v in init_regs.items():
         uc.reg_write(REGS[n], v)
-    uc.reg_write(A.UC_ARM_REG_LR, 0x0BAD0001)
+    uc.reg_write(A.UC_ARM_REG_LR, NEVER | 1)
     addrs = {i.addr: i for i in insns}
-    trace = []            # (addr, state_after, [mem writes])
+    trace = []
     pending = {"addr": None, "w": []}
 
     def finish(state):
@@ -2122,11 +2372,12 @@ def run(insns, init_regs, init_ram, fault, model, seed_regs, rng_corrupt, max_st
     uc.hook_add(UC_HOOK_CODE, on_code)
     uc.hook_add(UC_HOOK_MEM_WRITE, on_write)
     start = insns[0].addr
-    f = insns[fault] if fault is not None else None
+    crashed = False
     try:
         if fault is None:
             uc.emu_start(start | 1, NEVER, count=max_steps)
         else:
+            f = insns[fault]
             at_fault = True
             if f.addr != start:
                 uc.emu_start(start | 1, f.addr, count=max_steps)
@@ -2139,24 +2390,129 @@ def run(insns, init_regs, init_ram, fault, model, seed_regs, rng_corrupt, max_st
                 else:
                     uc.emu_start(f.addr | 1, NEVER, count=1)
                     finish(snapshot(uc))
-                    for n in seed_regs:
+                    for n in corrupt:
                         if n in REGS:
-                            uc.reg_write(REGS[n], uc.reg_read(REGS[n]) ^ rng_corrupt)
+                            uc.reg_write(REGS[n], uc.reg_read(REGS[n]) ^ flip)
                         elif n in FLAGBIT:
-                            uc.reg_write(A.UC_ARM_REG_XPSR, uc.reg_read(A.UC_ARM_REG_XPSR) ^ (1 << FLAGBIT[n]))
+                            uc.reg_write(A.UC_ARM_REG_XPSR,
+                                         uc.reg_read(A.UC_ARM_REG_XPSR) ^ (1 << FLAGBIT[n]))
                     nxt = uc.reg_read(A.UC_ARM_REG_PC) & ~1
-                    if trace and trace[-1][0] == f.addr:      # overwrite the faulted step's outputs
+                    if trace and trace[-1][0] == f.addr:      # the faulted step's outputs
                         trace[-1] = (f.addr, snapshot(uc), trace[-1][2])
                 if nxt in addrs:
                     uc.emu_start(nxt | 1, NEVER, count=max_steps)
     except UcError:
-        pass
+        crashed = True
     finish(snapshot(uc))
-    return trace
+    pc = uc.reg_read(A.UC_ARM_REG_PC) & ~1
+    normal = not crashed and pc not in addrs and len(trace) <= max_steps
+    return Run(trace, snapshot(uc), normal)
+
+
+def compare(g: Run, f: Run, lifted, fault_addr) -> tuple[set[int], set[str]]:
+    """Instructions whose behaviour differed, and registers that differ at exit."""
+    writes = {L.insn.addr: L.reg_writes | (CALLW if L.kind == "call" else set()) for L in lifted}
+    mnem = {L.insn.addr: L.insn.mnem for L in lifted}
+    observed: set[int] = set()
+    exit_diff: set[str] = set()
+
+    def differs(a, gs, gw, fs, fw):
+        names = [w for w in writes[a] if w in gs]
+        return any(gs[w] != fs[w] for w in names) or gw != fw
+
+    if g.normal and f.normal:
+        occ_g, occ_f = {}, {}
+        for a, s, w in g.trace:
+            occ_g.setdefault(a, []).append((s, w))
+        for a, s, w in f.trace:
+            occ_f.setdefault(a, []).append((s, w))
+        for a in occ_g.keys() | occ_f.keys():
+            eg, ef = occ_g.get(a, []), occ_f.get(a, [])
+            if len(eg) != len(ef):
+                observed.add(a)                      # ran a different number of times
+                continue
+            if any(differs(a, gs, gw, fs, fw) for (gs, gw), (fs, fw) in zip(eg, ef)):
+                observed.add(a)
+        exit_diff = {r for r in g.final if r != "pc" and g.final[r] != f.final[r]}
+    else:
+        start = next((n for n, (a, _, _) in enumerate(f.trace) if a == fault_addr), None)
+        if start is not None:
+            for n in range(start + 1, min(len(g.trace), len(f.trace))):
+                ga, gs, gw = g.trace[n]
+                fa, fs, fw = f.trace[n]
+                if ga != fa:
+                    prev = g.trace[n - 1][0]
+                    observed.add(min(ga, fa) if mnem[prev].startswith("it") else prev)
+                    break
+                if differs(ga, gs, gw, fs, fw):
+                    observed.add(ga)
+    observed.discard(fault_addr)
+    return observed, exit_diff
+
+
+def _static(src, fault_addr, model, regs, noalias):
+    insns = load_listing(src)
+    lifted = lift(insns)
+    cfg = CFG.build(lifted)
+    k = next(i.idx for i in insns if i.addr == fault_addr)
+    seed_regs = expand_regs(regs) if regs else ()
+    res = run_slice(lifted, cfg, k, model, seed_regs, noalias)
+    corrupt = ([n for n in res.seed_desc if not n.startswith("mem")] if model == "data"
+               else list(seed_regs))
+    return insns, lifted, k, res, corrupt
+
+
+def _verdict(res, lifted, observed, exit_diff):
+    static = {lifted[j].insn.addr for j in res.affected()}
+    exit_static = set(res.exit_regs)
+    ok = observed <= static and exit_diff <= exit_static
+    return ok, static, observed, exit_diff - exit_static
+
+
+def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_regs=None,
+                   mem_words=None, flip=0x5A5A, max_steps=2000):
+    """One concrete run pair from a chosen state. mem_words: {address: 32-bit value}."""
+    insns, lifted, k, res, corrupt = _static(src, fault_addr, model, regs, noalias)
+    init = {f"r{i}": 0 for i in range(13)}
+    init.update(init_regs or {})
+    init.setdefault("sp", RAM + RAM_SZ - 0x100)
+    ram = bytearray(RAM_SZ)
+    for a, v in (mem_words or {}).items():
+        ram[a - RAM: a - RAM + 4] = (v & 0xFFFFFFFF).to_bytes(4, "little")
+    g = run(insns, init, bytes(ram), None, model, (), 0, max_steps)
+    f = run(insns, init, bytes(ram), k, model, corrupt, flip, max_steps)
+    observed, exit_diff = compare(g, f, lifted, fault_addr)
+    return _verdict(res, lifted, observed, exit_diff)
+
+
+def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, seed=1,
+          max_steps=2000):
+    """Many run pairs from random states."""
+    insns, lifted, k, res, corrupt = _static(src, fault_addr, model, regs, noalias)
+    rng = random.Random(seed)
+    observed: set[int] = set()
+    exit_diff: set[str] = set()
+    for _ in range(trials):
+        if noalias:                               # disjoint buffers per base register
+            init = {f"r{i}": RAM + i * 0x1000 + 4 * rng.randrange(256) for i in range(13)}
+        else:
+            init = {f"r{i}": RAM + 4 * rng.randrange(RAM_SZ // 4 - 64) for i in range(13)}
+        for i in (2, 3, 5, 6, 7):                 # some small integers (counters, flags)
+            if rng.random() < 0.5:
+                init[f"r{i}"] = rng.randrange(8)
+        init["sp"] = RAM + RAM_SZ - 0x100
+        ram = bytes(rng.randrange(256) if rng.random() < 0.7 else 0 for _ in range(RAM_SZ))
+        flip = rng.choice([1 << rng.randrange(32), rng.getrandbits(32) | 1])
+        g = run(insns, init, ram, None, model, (), 0, max_steps)
+        f = run(insns, init, ram, k, model, corrupt, flip, max_steps)
+        o, e = compare(g, f, lifted, fault_addr)
+        observed |= o
+        exit_diff |= e
+    return _verdict(res, lifted, observed, exit_diff)
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="concrete soundness check for Stage 1")
     ap.add_argument("listing")
     ap.add_argument("--fault", type=lambda s: int(s, 16), required=True)
     ap.add_argument("--model", default="data", choices=["data", "skip", "regs"])
@@ -2166,61 +2522,16 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=2000)
     a = ap.parse_args()
-    ok, static, observed = check(open(a.listing).read(), a.fault, a.model, a.regs, a.noalias,
-                                   a.trials, a.seed, a.max_steps)
+    ok, static, observed, missed_exit = check(open(a.listing).read(), a.fault, a.model, a.regs,
+                                              a.noalias, a.trials, a.seed, a.max_steps)
     print(f"static affected : {sorted(map(hex, static))}")
     print(f"observed differ : {sorted(map(hex, observed))}")
-    print("SOUND" if ok else f"UNSOUND: observed but not static: {sorted(map(hex, observed - static))}")
+    if ok:
+        print("SOUND")
+    else:
+        print(f"UNSOUND: observed but not static: {sorted(map(hex, observed - static))}"
+              + (f"; differ at exit but not tainted: {sorted(missed_exit)}" if missed_exit else ""))
     sys.exit(0 if ok else 1)
-
-
-def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, seed=1, max_steps=2000):
-    insns = load_listing(src)
-    lifted = lift(insns)
-    cfg = CFG.build(lifted)
-    k = next(i.idx for i in insns if i.addr == fault_addr)
-    seed_regs = expand_regs(regs) if regs else ()
-    res = run_slice(lifted, cfg, k, model, seed_regs, noalias)
-    static = {lifted[j].insn.addr for j in res.affected()}
-    corrupt = [n for n in res.seed_desc if not n.startswith("mem")] if model == "data" else list(seed_regs)
-    writes = {L.insn.addr: L.reg_writes for L in lifted}
-    kinds = {L.insn.addr: L.kind for L in lifted}
-    mnem = {L.insn.addr: L.insn.mnem for L in lifted}
-    rng = random.Random(seed)
-    observed: set[int] = set()
-    for _ in range(trials):
-        init = {f"r{i}": RAM + 4 * rng.randrange(RAM_SZ // 4 - 64) for i in range(13)}
-        if noalias:                               # disjoint buffers per base register
-            init = {f"r{i}": RAM + i * 0x1000 + 4 * rng.randrange(256) for i in range(13)}
-        for i in (3, 5, 6):                       # some small integers too
-            if rng.random() < 0.5:
-                init[f"r{i}"] = rng.randrange(8)
-        init["sp"] = RAM + RAM_SZ - 0x100
-        ram = bytes(rng.randrange(256) if rng.random() < 0.7 else 0 for _ in range(RAM_SZ))
-        flip = rng.choice([1 << rng.randrange(32), rng.getrandbits(32) | 1])
-        g = run(insns, init, ram, None, model, (), 0, max_steps)
-        f = run(insns, init, ram, k, model, corrupt, flip, max_steps)
-        start = next((n for n, (a_, _, _) in enumerate(f) if a_ == fault_addr), None)
-        if start is None:
-            continue
-        for n in range(start + 1, min(len(g), len(f))):
-            ga, gs, gw = g[n]
-            fa, fs, fw = f[n]
-            if ga != fa:
-                prev = g[n - 1][0]
-                if mnem[prev].startswith("it"):     # predicated instruction ran in one trace only
-                    observed.add(min(ga, fa))
-                else:
-                    observed.add(prev)              # the instruction that decided differently
-                break
-            names = [w for w in writes[ga] | (CALLW if kinds[ga] == "call" else set()) if w in gs]
-            if any(gs[w] != fs[w] for w in names) or gw != fw:
-                observed.add(ga)
-            if (n + 1 < len(g) and n + 1 < len(f) and g[n + 1][0] != f[n + 1][0]
-                    and not mnem[ga].startswith("it")):
-                observed.add(ga)
-    observed.discard(fault_addr)
-    return observed <= static, static, observed
 
 
 if __name__ == "__main__":

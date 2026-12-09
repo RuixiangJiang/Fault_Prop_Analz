@@ -173,6 +173,49 @@ CASES = {
 0x08000484: ADD.W R5, R2, #0
 """, 0x08000480, "skip", {}, set()),
 
+    # ------------------------------------------------------------- review cases (Dec 2026)
+    # a pointer reloaded in every loop iteration: [r4] from iteration k and [r4, #4]
+    # from iteration k+1 can be the same word, so the reload must see the store
+    "loop_reloaded_pointer_noalias": ("""
+0x08000480: LDR   R6, [R1]
+0x08000482: LDR.W R4, [R0], #4
+0x08000486: LDR   R5, [R4, #4]
+0x08000488: STR   R6, [R4]
+0x0800048A: SUBS  R7, #1
+0x0800048C: BNE   0x08000482
+0x0800048E: ADD.W R8, R5, #0
+""", 0x08000480, "data", {"noalias": True}, {0x08000482, 0x08000486, 0x08000488, 0x0800048E}),
+
+    # --noalias separates only snippet-entry registers: r4 and r5 are loaded
+    # pointers and may be equal even though r0 != r1
+    "equal_loaded_pointers_noalias": ("""
+0x08000480: LDR R2, [R6]
+0x08000482: LDR R4, [R0]
+0x08000484: LDR R5, [R1]
+0x08000486: STR R2, [R4]
+0x08000488: LDR R3, [R5]
+""", 0x08000480, "data", {"noalias": True}, {0x08000486, 0x08000488}),
+
+    # skipped branch: the fall-through loop has a predecessor (itself) but is
+    # reached only through the skip; the dataflow must follow that edge
+    "skip_branch_into_loop": ("""
+0x08000480: B.N   0x0800048A
+0x08000482: MOVS  R0, #1
+0x08000484: CMP   R2, #0
+0x08000486: BNE   0x08000482
+0x08000488: B.N   0x0800048A
+0x0800048A: ADD.W R3, R0, #1
+""", 0x08000480, "skip", {}, {0x08000482, 0x08000484, 0x08000486, 0x08000488, 0x0800048A}),
+
+    # skipped IT: the predicated MOVS runs unconditionally (and sets flags)
+    "skip_it": ("""
+0x08000480: CMP   R0, #0
+0x08000482: IT    EQ
+0x08000484: MOVEQ R1, #5
+0x08000486: ADD.W R2, R1, #1
+0x0800048A: ADD.W R3, R4, #1
+""", 0x08000482, "skip", {}, {0x08000484, 0x08000486}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486

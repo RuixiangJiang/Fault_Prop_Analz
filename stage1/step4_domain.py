@@ -184,16 +184,33 @@ class Env:
         return a not in self.cyclic_addrs
 
 
-def may_alias(a: Loc, b: Loc, noalias: bool) -> bool:
+def may_alias(a: Loc, b: Loc, env: Env) -> bool:
+    """Can two golden locations overlap?
+
+    * TOP (unknown address) overlaps everything.
+    * Same provenance: compare offsets, but only when every root has a single value
+      per run. A root defined inside a loop (e.g. a pointer loaded in every
+      iteration) names a different address in each iteration, so [r4] stored in
+      iteration k and [r4, #4] loaded in iteration k+1 can be the same word.
+    * Different provenance: may overlap. With --noalias, two locations are disjoint
+      only if both are built from snippet-entry registers (r0@in, sp@in, ...) and
+      share no root. Pointers loaded from memory, call results and absolute
+      addresses are never assumed distinct: two pointers loaded from different
+      places can hold the same address, and an argument can point to a global.
+    """
     if a.base is None or b.base is None:
         return True
     if a.base == b.base:
         if a.off is None or b.off is None:
             return True
+        if not all(env.single_root(r) for r in a.base):
+            return True
         return a.off < b.off + b.size and b.off < a.off + a.size
-    if not noalias:
+    if not env.noalias or not a.base or not b.base:
         return True
-    return bool(a.base & b.base)
+    if not all(r.endswith("@in") for r in a.base | b.base):
+        return True
+    return not a.base.isdisjoint(b.base)
 
 
 def is_must(loc: Loc, env: Env) -> bool:
@@ -387,7 +404,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             return t, st.get_val(v, addr)
         if v.space == "ram":                                   # direct memory read
             loc = Loc(EMPTY, v.offset, v.size)
-            hits = [m for m in st.mem if may_alias(m, loc, env.noalias)]
+            hits = [m for m in st.mem if may_alias(m, loc, env)]
             cur.append(("ram", v.offset, v.size, bool(hits), fmt_loc(loc)))
             return bool(hits) or data_seed, loaded_value(loc, f"{v.offset:x}")
         return False, UNKNOWN_INT
@@ -399,7 +416,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
 
     def remember(loc: Loc, val: AV) -> None:
         """Golden memory values: what this store leaves in memory (taint is separate)."""
-        clobbered = [k for k in st.mv if may_alias(k, loc, env.noalias)]
+        clobbered = [k for k in st.mv if may_alias(k, loc, env)]
         if is_must(loc, env) and not cond["mode"]:
             for k in clobbered:
                 del st.mv[k]
@@ -490,7 +507,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
         if oc == "LOAD":
             at, aval = rd(op.ins[1])
             loc = Loc(aval.base, aval.off, op.out.size)
-            hits = [m for m in st.mem if may_alias(m, loc, env.noalias)]
+            hits = [m for m in st.mem if may_alias(m, loc, env)]
             cur.append(("ram", 0, 0, bool(hits), fmt_loc(loc)))
             wr(op.out, at or bool(hits) or data_seed, loaded_value(loc, f"{i}"))
         elif oc == "STORE":
