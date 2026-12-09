@@ -7,5 +7,6 @@ Pipeline (one module per step):
     step4_domain   - abstract state (taint + golden address values) and the
                      per-instruction transfer function
     step5_slice    - seed the fault, run the fixpoint, add control regions
-    step6_report   - classify arithmetic instructions (S1), print table, write JSON
+    step6_report   - S1 (affected arithmetic instructions), per-flag semantics,
+                     flag-liveness check of the s-form conversion, table and JSON
 """

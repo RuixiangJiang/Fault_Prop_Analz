@@ -5,8 +5,9 @@ applied at its first execution. Then checks the static result against what
 actually differed:
 
   * every instruction whose outputs (registers/flags it writes, bytes it stores)
-    differ in some execution, or that runs a different number of times, must be
-    in the static affected set
+    differ in some execution, whose next instruction differs (a branch that
+    decides differently), or that runs a different number of times, must be in
+    the static affected set
   * every register that differs when the snippet exits must be in the static
     "tainted at exit" set
 
@@ -14,6 +15,10 @@ When both runs leave the snippet normally, executions are matched per instructio
 occurrence (k-th execution against k-th execution), so code after a control
 divergence is checked too. When a run crashes or hits the step limit, only the
 common prefix up to the first divergence is compared.
+
+A trial counts only if the faulty run reached the fault site and the fault changed
+the state there (activated). With no such trial the verdict is INCONCLUSIVE, never
+SOUND.
 
 Two ways to use it:
   random states   python3 tools/validate_concrete.py LISTING --fault ADDR [--model ...] [--trials N]
@@ -54,6 +59,30 @@ class Run:
     trace: list            # [(addr, state_after, [(addr, size, value) stored])]
     final: dict            # register/flag state when the run stopped
     normal: bool           # left the snippet (not a crash, not the step limit)
+    reached: bool = False  # faulty run: the fault site was reached
+
+
+@dataclass
+class Result:
+    verdict: str           # SOUND | UNSOUND | INCONCLUSIVE
+    static: set
+    observed: set
+    missed: set            # observed but not static
+    missed_exit: set       # registers differing at exit but not in the static exit taint
+    trials: int = 0
+    reached: int = 0
+    activated: int = 0
+    valid: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return self.verdict == "SOUND"
+
+    def summary(self) -> str:
+        return (f"Total trials:        {self.trials:6d}\n"
+                f"Fault site reached:  {self.reached:6d}\n"
+                f"Fault activated:     {self.activated:6d}\n"
+                f"Valid fault trials:  {self.valid:6d}")
 
 
 def snapshot(uc) -> dict:
@@ -113,6 +142,7 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000,
     uc.hook_add(UC_HOOK_MEM_WRITE, on_write)
     start = insns[0].addr
     crashed = False
+    reached = False
     try:
         if fault is None:
             uc.emu_start(start | 1, NEVER, count=max_steps)
@@ -123,6 +153,7 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000,
                 uc.emu_start(start | 1, f.addr, count=max_steps)
                 at_fault = uc.reg_read(A.UC_ARM_REG_PC) & ~1 == f.addr
             if at_fault:
+                reached = True
                 if model == "skip":
                     finish(snapshot(uc))
                     trace.append((f.addr, snapshot(uc), []))
@@ -154,7 +185,20 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000,
     finish(snapshot(uc))
     pc = uc.reg_read(A.UC_ARM_REG_PC) & ~1
     normal = not crashed and pc not in addrs and len(trace) <= max_steps
-    return Run(trace, snapshot(uc), normal)
+    return Run(trace, snapshot(uc), normal, reached)
+
+
+def activated(g: Run, f: Run, fault_addr) -> bool:
+    """Did the fault change anything right after the fault site: registers, flags,
+    stored bytes, or the next instruction (a skipped branch or IT changes only that)?"""
+    gi = next((n for n, (a, _, _) in enumerate(g.trace) if a == fault_addr), None)
+    fi = next((n for n, (a, _, _) in enumerate(f.trace) if a == fault_addr), None)
+    if gi is None or fi is None:
+        return fi is not None and gi is None        # golden never ran it: state differs
+    (_, gs, gw), (_, fs, fw) = g.trace[gi], f.trace[fi]
+    gn = g.trace[gi + 1][0] if gi + 1 < len(g.trace) else None
+    fn = f.trace[fi + 1][0] if fi + 1 < len(f.trace) else None
+    return gs != fs or gw != fw or gn != fn
 
 
 def compare(g: Run, f: Run, lifted, fault_addr) -> tuple[set[int], set[str]]:
@@ -169,18 +213,25 @@ def compare(g: Run, f: Run, lifted, fault_addr) -> tuple[set[int], set[str]]:
         return any(gs[w] != fs[w] for w in names) or gw != fw
 
     if g.normal and f.normal:
-        occ_g, occ_f = {}, {}
-        for a, s, w in g.trace:
-            occ_g.setdefault(a, []).append((s, w))
-        for a, s, w in f.trace:
-            occ_f.setdefault(a, []).append((s, w))
+        def occurrences(run):
+            occ = {}
+            for n, (a, s, w) in enumerate(run.trace):
+                nxt = run.trace[n + 1][0] if n + 1 < len(run.trace) else None
+                occ.setdefault(a, []).append((s, w, nxt))
+            return occ
+        occ_g, occ_f = occurrences(g), occurrences(f)
         for a in occ_g.keys() | occ_f.keys():
             eg, ef = occ_g.get(a, []), occ_f.get(a, [])
             if len(eg) != len(ef):
                 observed.add(a)                      # ran a different number of times
                 continue
-            if any(differs(a, gs, gw, fs, fw) for (gs, gw), (fs, fw) in zip(eg, ef)):
-                observed.add(a)
+            # an IT makes no decision itself: each predicated instruction decides and
+            # is observed through its own execution count
+            decides = not mnem[a].startswith("it")
+            for (gs, gw, gn), (fs, fw, fn) in zip(eg, ef):
+                if differs(a, gs, gw, fs, fw) or (decides and gn != fn):
+                    observed.add(a)
+                    break
         exit_diff = {r for r in g.final if r != "pc" and g.final[r] != f.final[r]}
     else:
         start = next((n for n, (a, _, _) in enumerate(f.trace) if a == fault_addr), None)
@@ -211,11 +262,17 @@ def _static(src, fault_addr, model, regs, noalias):
     return insns, lifted, k, res, corrupt, corrupt_mem
 
 
-def _verdict(res, lifted, observed, exit_diff):
+def _verdict(res, lifted, observed, exit_diff, trials, reached, act, valid) -> Result:
     static = {lifted[j].insn.addr for j in res.affected()}
-    exit_static = set(res.exit_regs)
-    ok = observed <= static and exit_diff <= exit_static
-    return ok, static, observed, exit_diff - exit_static
+    missed = observed - static
+    missed_exit = exit_diff - set(res.exit_regs)
+    if missed or missed_exit:
+        verdict = "UNSOUND"
+    elif valid == 0:
+        verdict = "INCONCLUSIVE"
+    else:
+        verdict = "SOUND"
+    return Result(verdict, static, observed, missed, missed_exit, trials, reached, act, valid)
 
 
 def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_regs=None,
@@ -232,8 +289,9 @@ def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_r
         ram[a - RAM: a - RAM + 4] = (v & 0xFFFFFFFF).to_bytes(4, "little")
     g = run(insns, init, bytes(ram), None, model, (), 0, max_steps, stub=stub)
     f = run(insns, init, bytes(ram), k, model, corrupt, flip, max_steps, corrupt_mem, stub)
-    observed, exit_diff = compare(g, f, lifted, fault_addr)
-    return _verdict(res, lifted, observed, exit_diff)
+    act = f.reached and activated(g, f, fault_addr)
+    observed, exit_diff = compare(g, f, lifted, fault_addr) if act else (set(), set())
+    return _verdict(res, lifted, observed, exit_diff, 1, int(f.reached), int(act), int(act))
 
 
 def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, seed=1,
@@ -243,6 +301,7 @@ def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, see
     rng = random.Random(seed)
     observed: set[int] = set()
     exit_diff: set[str] = set()
+    reached = act = 0
     for _ in range(trials):
         if noalias:                               # disjoint buffers per base register
             init = {f"r{i}": RAM + i * 0x1000 + 4 * rng.randrange(256) for i in range(13)}
@@ -256,10 +315,16 @@ def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, see
         flip = rng.choice([1 << rng.randrange(32), rng.getrandbits(32) | 1])
         g = run(insns, init, ram, None, model, (), 0, max_steps)
         f = run(insns, init, ram, k, model, corrupt, flip, max_steps, corrupt_mem)
+        if not f.reached:
+            continue
+        reached += 1
+        if not activated(g, f, fault_addr):
+            continue
+        act += 1
         o, e = compare(g, f, lifted, fault_addr)
         observed |= o
         exit_diff |= e
-    return _verdict(res, lifted, observed, exit_diff)
+    return _verdict(res, lifted, observed, exit_diff, trials, reached, act, act)
 
 
 def main():
@@ -273,16 +338,18 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=2000)
     a = ap.parse_args()
-    ok, static, observed, missed_exit = check(open(a.listing).read(), a.fault, a.model, a.regs,
-                                              a.noalias, a.trials, a.seed, a.max_steps)
-    print(f"static affected : {sorted(map(hex, static))}")
-    print(f"observed differ : {sorted(map(hex, observed))}")
-    if ok:
-        print("SOUND")
+    r = check(open(a.listing).read(), a.fault, a.model, a.regs, a.noalias, a.trials, a.seed,
+              a.max_steps)
+    print(f"static affected : {sorted(map(hex, r.static))}")
+    print(f"observed differ : {sorted(map(hex, r.observed))}")
+    print(r.summary())
+    print()
+    if r.verdict == "UNSOUND":
+        print(f"UNSOUND: observed but not static: {sorted(map(hex, r.missed))}"
+              + (f"; differ at exit but not tainted: {sorted(r.missed_exit)}" if r.missed_exit else ""))
     else:
-        print(f"UNSOUND: observed but not static: {sorted(map(hex, observed - static))}"
-              + (f"; differ at exit but not tainted: {sorted(missed_exit)}" if missed_exit else ""))
-    sys.exit(0 if ok else 1)
+        print(r.verdict)
+    sys.exit({"SOUND": 0, "UNSOUND": 1, "INCONCLUSIVE": 2}[r.verdict])
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@ class SliceResult:
     rounds: int
     warnings: list[str] = field(default_factory=list)
     cyclic: set[int] = field(default_factory=set)    # blocks on a loop, fault edges included
+    env: Env | None = None
 
     def is_affected(self, k: int) -> bool:
         if k == self.fault_idx:
@@ -111,7 +112,7 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         raise ValueError("model 'regs' needs a register list")
     idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
     Lf = lifted[fault_idx]
-    resolved: dict[int, tuple[frozenset, bool]] = {}
+    resolved: dict[int, tuple[frozenset, bool, bool]] = {}
     if entry_addrs:
         cfg = CFG.build(lifted, resolved, entry_addrs)
 
@@ -121,14 +122,16 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         succ = {b: list(ss) for b, ss in cfg.succ.items()}
         fault_block = cfg.block_of[fault_idx]
         skip_extra = None
-        if model == "skip" and Lf.kind in ("branch", "return", "branchind", "cbranch"):
+        skipped_jump = Lf.kind in ("branch", "return", "branchind", "cbranch") or (
+            Lf.kind in ("call", "callind") and Lf.insn.addr in cfg.internal_calls)
+        if model == "skip" and skipped_jump:
             ft = idx_of.get(Lf.insn.end)
             skip_extra = [cfg.block_of[ft] if ft is not None else EXIT]
             succ[fault_block] = list(dict.fromkeys(succ[fault_block] + skip_extra))
         # loops of the graph the faulty run can take (a skip can close a loop)
         cyclic = cfg.find_cyclic(succ)
         cyclic_addrs = {lifted[k].insn.addr for b in cyclic for k in cfg.blocks[b]}
-        env = Env(cyclic_addrs, noalias)
+        env = Env(cyclic_addrs, noalias, cfg.internal_calls)
 
         # a faulted IT: its predicated instructions may run unconditionally and set flags
         it_forced: dict[int, set[int]] = {}
@@ -169,11 +172,11 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         # constant targets of indirect jumps found by the dataflow (adr; orr #1; bx r3)
         new_resolved = dict(resolved)
         for k, e in effects.items():
-            if lifted[k].indirect and (e.ind_targets or e.ind_unknown):
-                old_t, old_u = new_resolved.get(k, (frozenset(), False))
-                inside = {t for t in e.ind_targets if t in idx_of}
-                unknown = old_u or e.ind_unknown or bool(e.ind_targets - inside)
-                new_resolved[k] = (old_t | frozenset(inside), unknown)
+            if (lifted[k].indirect or lifted[k].kind == "callind") and (
+                    e.ind_targets or e.ind_unknown or e.ind_caller):
+                old_t, old_u, old_c = new_resolved.get(k, (frozenset(), False, False))
+                new_resolved[k] = (old_t | frozenset(e.ind_targets), old_u or e.ind_unknown,
+                                   old_c or e.ind_caller)
         if new_resolved == resolved:
             break
         resolved = new_resolved
@@ -189,11 +192,17 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
     elif cfg.block_of[fault_idx] in cyclic:
         warnings.append("faulted instruction is inside a loop: the fault is assumed "
                         "possible in any iteration")
-    for k, (targets, unknown) in sorted(resolved.items()):
+    for k, (targets, unknown, _caller) in sorted(resolved.items()):
+        a = lifted[k].insn.addr
         if targets:
-            warnings.append(f"indirect jump at {lifted[k].insn.addr:#x} resolved to "
+            warnings.append(f"indirect transfer at {a:#x} resolved to "
                             + ", ".join(f"{t:#x}" for t in sorted(targets))
                             + (" (and unknown targets)" if unknown else ""))
+        elif unknown:
+            where = ("after any internal call" if lifted[k].kind == "return"
+                     else "to any instruction of the snippet")
+            warnings.append(f"indirect transfer at {a:#x} has an unknown target: assumed "
+                            f"to go {where} or leave the snippet")
     if any(L.sleigh_cy_suspect for L in lifted):
         warnings.append("SLEIGH omits the C update of some flag-setting instructions with a "
                         "shifted register or rotated immediate (Ghidra issue #6568); the "
@@ -202,4 +211,4 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
     exit_regs = exit_state.tainted_names() if exit_state else []
     exit_mem = sorted(fmt_loc(m) for m in exit_state.mem) if exit_state else []
     return SliceResult(lifted, cfg, fault_idx, model, seed_regs, noalias, effects, forced,
-                       decisions, seed_desc, exit_regs, exit_mem, rounds, warnings, cyclic)
+                       decisions, seed_desc, exit_regs, exit_mem, rounds, warnings, cyclic, env)

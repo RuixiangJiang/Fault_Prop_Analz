@@ -54,6 +54,9 @@ def main(argv=None) -> int:
     ap.add_argument("--noalias", action="store_true",
                     help="assume pointers with different provenance never overlap")
     ap.add_argument("--json", metavar="PATH", help="write the full result for Stage 2")
+    ap.add_argument("--flags-dead-at-exit", action="store_true",
+                    help="conversion check: the snippet is a complete function, so flags are "
+                         "dead wherever it leaves (default: leaving counts as a possible read)")
     ap.add_argument("--all", action="store_true", help="list every instruction, not only affected ones")
     ap.add_argument("--pcode", action="store_true", help="print P-code of fault site and affected instructions")
     ap.add_argument("--base", type=lambda s: int(s, 16), help="base address for plain assembly without addresses")
@@ -76,9 +79,10 @@ def main(argv=None) -> int:
     regs = expand_regs(a.regs) if a.model == "regs" else ()
     res = run_slice(lifted, cfg, fault_idx, a.model, regs, a.noalias,
                     entry_addrs=tuple(a.entry))                            # steps 4+5
-    print_report(res, show_all=a.all, show_pcode=a.pcode)                  # step 6
+    print_report(res, show_all=a.all, show_pcode=a.pcode,
+                 dead_at_exit=a.flags_dead_at_exit)                        # step 6
     if a.json:
-        to_json(res, a.json)
+        to_json(res, a.json, a.flags_dead_at_exit)
         print(f"\nwrote {a.json}")
     return 0
 

@@ -4,11 +4,12 @@
 #
 #   bash make_stage1.sh
 #   python3 -m pip install -r requirements.txt      # pypcode (+ unicorn, optional)
-#   python3 tests/test_stage1.py                      # 35 static regression checks
-#   python3 tests/test_concrete.py                    # 43 concrete checks (needs unicorn)
+#   python3 tests/test_stage1.py                      # 41 static regression checks
+#   python3 tests/test_concrete.py                    # 53 concrete checks (needs unicorn)
 #   python3 stage1_cli.py examples/example1.s --fault 0x08000480
+#   python3 stage1_cli.py examples/review3/m6_convsafety.s --fault 0x08000000 --flags-dead-at-exit
 set -euo pipefail
-mkdir -p stage1 tests tools examples
+mkdir -p stage1 tests tools examples/review3
 
 cat > requirements.txt <<'STAGE1_EOF'
 pypcode>=4.1          # Ghidra SLEIGH lifter (tested with 4.1.0)
@@ -26,7 +27,8 @@ Pipeline (one module per step):
     step4_domain   - abstract state (taint + golden address values) and the
                      per-instruction transfer function
     step5_slice    - seed the fault, run the fixpoint, add control regions
-    step6_report   - classify arithmetic instructions (S1), print table, write JSON
+    step6_report   - S1 (affected arithmetic instructions), per-flag semantics,
+                     flag-liveness check of the s-form conversion, table and JSON
 """
 STAGE1_EOF
 
@@ -598,10 +600,19 @@ Blocks are maximal straight-line runs. A block ends after any instruction with
 more than one successor or a non-fallthrough successor, and a new block starts at
 every branch target inside the snippet and after every gap (literal pool).
 
-EXIT (= -1) stands for "leaves the snippet": returns, indirect jumps whose target
-is unknown, branches to addresses outside the snippet, and falling off the end.
-An indirect jump whose target the dataflow resolves to a constant (adr + orr +
-bx r3) gets that target as an edge; step 5 rebuilds the CFG when it finds one.
+EXIT (= -1) stands for "leaves the snippet": a return to the snippet's caller,
+branches to addresses outside the snippet, and falling off the end.
+
+Indirect transfers are resolved by the dataflow (step 5 rebuilds the CFG):
+  * constant target(s) (adr; orr #1; bx r3, also one of a few constants after a
+    join) -> edges to them
+  * RETURN (bx lr, pop {pc}) of the snippet's own lr -> EXIT
+  * RETURN with any other unknown target -> after any internal call, or EXIT
+  * BRANCHIND (bx r3, mov pc, ldr pc) with an unknown target -> any instruction
+    of the snippet, or EXIT
+Calls whose target is inside the snippet (bl helper) are edges into the callee;
+the callee's return comes back through its resolved bx lr. Other calls are
+summarised by the AAPCS rule in step 4.
 
 Entry points: the first instruction, every symbol in objdump input that no branch
 inside the snippet targets (a targeted symbol is a loop/join label), and any
@@ -634,25 +645,55 @@ class CFG:
     pred: dict[int, list[int]] = field(default_factory=dict)
     cyclic: set[int] = field(default_factory=set)
     entry_blocks: list[int] = field(default_factory=list)
+    internal_calls: frozenset = frozenset()     # addresses of calls into the snippet
     warnings: list[str] = field(default_factory=list)
 
     # ------------------------------------------------------------------ build
     @classmethod
     def build(cls, lifted: list[Lifted],
-              resolved: dict[int, tuple[frozenset, bool]] | None = None,
+              resolved: dict[int, tuple[frozenset, bool, bool]] | None = None,
               entry_addrs: tuple[int, ...] = ()) -> "CFG":
-        """resolved: {insn idx: (constant targets, also-unknown?)} for indirect jumps."""
+        """resolved: {insn idx: (constant targets, unknown?, returns-to-caller?)}
+        for indirect jumps and indirect calls, as found by the dataflow."""
         g = cls(lifted)
         idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
         n = len(lifted)
         resolved = resolved or {}
+        all_addrs = [L.insn.addr for L in lifted]
+
+        # calls whose callee is inside the snippet
+        internal: set[int] = set()
+        for k, L in enumerate(lifted):
+            if L.kind == "call" and L.targets and L.targets[0] in idx_of:
+                internal.add(k)
+            elif L.kind == "callind" and k in resolved:
+                t, unknown, _ = resolved[k]
+                if t and not unknown and all(x in idx_of for x in t):
+                    internal.add(k)
+        g.internal_calls = frozenset(lifted[k].insn.addr for k in internal)
+        return_sites = sorted({lifted[k].insn.end for k in internal})
 
         def succs_of(k):
             L = lifted[k]
+            fall = [L.insn.end] if L.conditional else []
+            if L.kind == "call":
+                return [L.targets[0]] if k in internal else L.succs
+            if L.kind == "callind":
+                if k not in resolved:
+                    return L.succs
+                t, unknown, _ = resolved[k]
+                inside = sorted(x for x in t if x in idx_of)
+                external = unknown or len(inside) < len(t)
+                return (inside + ([L.insn.end] if external else [])
+                        + (all_addrs if unknown else []))
             if L.indirect and k in resolved:
-                targets, unknown = resolved[k]
-                return (sorted(targets) + ([None] if unknown else [])
-                        + ([L.insn.end] if L.conditional else []))
+                t, unknown, caller = resolved[k]
+                out = sorted(x for x in t if x in idx_of)
+                if caller or len(out) < len(t):
+                    out.append(None)
+                if unknown:
+                    out += (return_sites if L.kind == "return" else all_addrs) + [None]
+                return list(dict.fromkeys(out + fall))
             return L.succs
 
         def target_idx(addr):
@@ -907,13 +948,39 @@ def mask(nbytes: int) -> int:
 class AV(NamedTuple):
     base: frozenset
     off: int | None
+    alts: frozenset | None = None    # base empty, off None: the value is one of these constants
 
 
 UNKNOWN_INT = AV(EMPTY, None)
+MAX_ALTS = 8
+# root added when a pointer-derived value meets a value with no root (a constant or
+# plain integer) at a join: the result may be an absolute address, so --noalias
+# must not separate it from anything
+ABS = frozenset({"#abs"})
+
+
+def const_set(a: AV) -> frozenset | None:
+    """Possible values of a root-free value, if known."""
+    if a.base:
+        return None
+    if a.off is not None:
+        return frozenset({a.off})
+    return a.alts
 
 
 def av_join(a: AV, b: AV) -> AV:
-    return a if a == b else AV(a.base | b.base, None)
+    if a == b:
+        return a
+    sa, sb = const_set(a), const_set(b)
+    if sa is not None and sb is not None:
+        u = sa | sb
+        return AV(EMPTY, None, u) if len(u) <= MAX_ALTS else UNKNOWN_INT
+    if not a.base and not b.base:
+        return UNKNOWN_INT
+    base = a.base | b.base
+    if not a.base or not b.base:
+        base |= ABS
+    return AV(base, None)
 
 
 class Loc(NamedTuple):
@@ -1028,6 +1095,7 @@ class State:
 class Env:
     cyclic_addrs: set[int]
     noalias: bool = False
+    internal_calls: frozenset = frozenset()   # call sites whose callee is inside the snippet
 
     def single_root(self, root: str) -> bool:
         if root.endswith("@in"):
@@ -1179,6 +1247,25 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
         r = _fold(oc, [v.off for v in vals], sizes, out_size)
         if r is not None:
             return AV(EMPTY, r & mask(out_size))
+    sets = [const_set(v) for v in vals]
+    if vals and all(x is not None for x in sets):            # small constant sets
+        combos = [[]]
+        for st_ in sets:
+            combos = [c + [x] for c in combos for x in st_]
+            if len(combos) > 4 * MAX_ALTS:
+                break
+        if len(combos) <= 4 * MAX_ALTS:
+            res = set()
+            for c in combos:
+                r = _fold(oc, c, sizes, out_size)
+                if r is None:
+                    res = None
+                    break
+                res.add(r & mask(out_size))
+            if res is not None:
+                if len(res) == 1:
+                    return AV(EMPTY, res.pop())
+                return AV(EMPTY, None, frozenset(res)) if len(res) <= MAX_ALTS else UNKNOWN_INT
     base = frozenset().union(*(v.base for v in vals)) if vals else EMPTY
     if oc in ("COPY", "INT_ZEXT") and vals:
         return vals[0]
@@ -1228,6 +1315,7 @@ class Effect:
     mem_writes: list[Loc] = field(default_factory=list)
     ind_targets: set[int] = field(default_factory=set)   # constant golden targets (bx r3)
     ind_unknown: bool = False                            # some visit had a non-constant target
+    ind_caller: bool = False                             # some visit returned to the caller (lr@in)
     out_tainted: bool = False        # some architectural output may differ
     decision_tainted: bool = False   # its control decision may differ
     call_tainted: bool = False       # a call whose inputs may differ
@@ -1237,6 +1325,7 @@ class Effect:
         self.arch_writes |= o.arch_writes
         self.ind_targets |= o.ind_targets
         self.ind_unknown |= o.ind_unknown
+        self.ind_caller |= o.ind_caller
         self.out_tainted |= o.out_tainted
         self.decision_tainted |= o.decision_tainted
         self.call_tainted |= o.call_tainted
@@ -1394,6 +1483,15 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             st.mem.add(TOP)
             eff.call_tainted = True
 
+    def record_target(tv: AV) -> None:
+        cs = const_set(tv)
+        if cs:
+            eff.ind_targets.update(x & ~1 for x in cs)
+        elif tv.base == frozenset({"lr@in"}):
+            eff.ind_caller = True                  # return to whoever called the snippet
+        else:
+            eff.ind_unknown = True
+
     def ident(v: V):
         """Same id => same value in the faulty run too."""
         if v.space == "const":
@@ -1438,18 +1536,25 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             eff.decision_tainted |= implicit()
         elif oc in ("BRANCHIND", "RETURN"):
             t, tv = rd(op.ins[0])
-            if not tv.base and tv.off is not None:
-                eff.ind_targets.add(tv.off & ~1)
-            else:
-                eff.ind_unknown = True
+            record_target(tv)
             trace.append({"sink": t, "reads": list(cur)})
             eff.decision_tainted |= t or implicit()
         elif oc in ("CALL", "CALLIND"):
-            tt = rd(op.ins[0])[0] if oc == "CALLIND" else False
+            tt, tv = rd(op.ins[0]) if oc == "CALLIND" else (False, None)
+            if tv is not None:
+                record_target(tv)
             trace.append({"sink": tt, "reads": list(cur)})
             tt = tt or implicit()
             eff.decision_tainted |= tt
-            call_effect(tt)
+            if addr in env.internal_calls:
+                # callee is analysed as part of the snippet: no AAPCS summary; still
+                # report a call whose arguments may differ
+                tainted_args = [n for n in ARG_REGS if st.reg_tainted(reg_vn(n))]
+                if tainted_args or tt:
+                    eff.call_tainted = True
+                    why.update(tainted_args)
+            else:
+                call_effect(tt)
         elif oc == "CALLOTHER":
             ins = [rd(v) for v in op.ins[1:]]
             if op.out is not None:
@@ -1513,6 +1618,36 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             st.rt.update(range(*_span(name)))
         eff.out_tainted = True
     return eff
+
+
+def flag_semantics(L: Lifted, env: Env | None = None) -> dict[str, list[str]]:
+    """What the instruction really does with NG/ZR/CY/OV, from its P-code.
+
+    effective_read  input flag that can change an architectural output, a store or a
+                    branch decision (LSLS #6 reads CY in P-code but cannot use it)
+    must_write      written on every execution, new value independent of the old one
+    may_write       written, but the old value can survive (LSLS Rd, Rm, Rs with a
+                    zero shift amount; any flag write under an IT condition)
+    preserved       not written
+    Each flag is corrupted on its own and the instruction's P-code is run with the
+    same transfer function as the slice (constant and identity rules included).
+    """
+    env = env or Env(set())
+    out = {"effective_read": [], "must_write": [], "may_write": [], "preserved": []}
+    for f in FLAG_REGS:
+        st = State()
+        st.rt.update(range(*_span(f)))
+        e = exec_insn(L, st, env)
+        others = [n for n in e.arch_writes if n != f]
+        if (e.decision_tainted or e.call_tainted
+                or any(st.reg_tainted(reg_vn(n)) for n in others if n in _REGMAP)
+                or any(m for m in st.mem)):
+            out["effective_read"].append(f)
+        if f in L.reg_writes:
+            out["may_write" if st.reg_tainted(reg_vn(f)) else "must_write"].append(f)
+        else:
+            out["preserved"].append(f)
+    return out
 
 
 def _span(name: str) -> tuple[int, int]:
@@ -1589,6 +1724,7 @@ class SliceResult:
     rounds: int
     warnings: list[str] = field(default_factory=list)
     cyclic: set[int] = field(default_factory=set)    # blocks on a loop, fault edges included
+    env: Env | None = None
 
     def is_affected(self, k: int) -> bool:
         if k == self.fault_idx:
@@ -1650,7 +1786,7 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         raise ValueError("model 'regs' needs a register list")
     idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
     Lf = lifted[fault_idx]
-    resolved: dict[int, tuple[frozenset, bool]] = {}
+    resolved: dict[int, tuple[frozenset, bool, bool]] = {}
     if entry_addrs:
         cfg = CFG.build(lifted, resolved, entry_addrs)
 
@@ -1660,14 +1796,16 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         succ = {b: list(ss) for b, ss in cfg.succ.items()}
         fault_block = cfg.block_of[fault_idx]
         skip_extra = None
-        if model == "skip" and Lf.kind in ("branch", "return", "branchind", "cbranch"):
+        skipped_jump = Lf.kind in ("branch", "return", "branchind", "cbranch") or (
+            Lf.kind in ("call", "callind") and Lf.insn.addr in cfg.internal_calls)
+        if model == "skip" and skipped_jump:
             ft = idx_of.get(Lf.insn.end)
             skip_extra = [cfg.block_of[ft] if ft is not None else EXIT]
             succ[fault_block] = list(dict.fromkeys(succ[fault_block] + skip_extra))
         # loops of the graph the faulty run can take (a skip can close a loop)
         cyclic = cfg.find_cyclic(succ)
         cyclic_addrs = {lifted[k].insn.addr for b in cyclic for k in cfg.blocks[b]}
-        env = Env(cyclic_addrs, noalias)
+        env = Env(cyclic_addrs, noalias, cfg.internal_calls)
 
         # a faulted IT: its predicated instructions may run unconditionally and set flags
         it_forced: dict[int, set[int]] = {}
@@ -1708,11 +1846,11 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         # constant targets of indirect jumps found by the dataflow (adr; orr #1; bx r3)
         new_resolved = dict(resolved)
         for k, e in effects.items():
-            if lifted[k].indirect and (e.ind_targets or e.ind_unknown):
-                old_t, old_u = new_resolved.get(k, (frozenset(), False))
-                inside = {t for t in e.ind_targets if t in idx_of}
-                unknown = old_u or e.ind_unknown or bool(e.ind_targets - inside)
-                new_resolved[k] = (old_t | frozenset(inside), unknown)
+            if (lifted[k].indirect or lifted[k].kind == "callind") and (
+                    e.ind_targets or e.ind_unknown or e.ind_caller):
+                old_t, old_u, old_c = new_resolved.get(k, (frozenset(), False, False))
+                new_resolved[k] = (old_t | frozenset(e.ind_targets), old_u or e.ind_unknown,
+                                   old_c or e.ind_caller)
         if new_resolved == resolved:
             break
         resolved = new_resolved
@@ -1728,11 +1866,17 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
     elif cfg.block_of[fault_idx] in cyclic:
         warnings.append("faulted instruction is inside a loop: the fault is assumed "
                         "possible in any iteration")
-    for k, (targets, unknown) in sorted(resolved.items()):
+    for k, (targets, unknown, _caller) in sorted(resolved.items()):
+        a = lifted[k].insn.addr
         if targets:
-            warnings.append(f"indirect jump at {lifted[k].insn.addr:#x} resolved to "
+            warnings.append(f"indirect transfer at {a:#x} resolved to "
                             + ", ".join(f"{t:#x}" for t in sorted(targets))
                             + (" (and unknown targets)" if unknown else ""))
+        elif unknown:
+            where = ("after any internal call" if lifted[k].kind == "return"
+                     else "to any instruction of the snippet")
+            warnings.append(f"indirect transfer at {a:#x} has an unknown target: assumed "
+                            f"to go {where} or leave the snippet")
     if any(L.sleigh_cy_suspect for L in lifted):
         warnings.append("SLEIGH omits the C update of some flag-setting instructions with a "
                         "shifted register or rotated immediate (Ghidra issue #6568); the "
@@ -1741,7 +1885,7 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
     exit_regs = exit_state.tainted_names() if exit_state else []
     exit_mem = sorted(fmt_loc(m) for m in exit_state.mem) if exit_state else []
     return SliceResult(lifted, cfg, fault_idx, model, seed_regs, noalias, effects, forced,
-                       decisions, seed_desc, exit_regs, exit_mem, rounds, warnings, cyclic)
+                       decisions, seed_desc, exit_regs, exit_mem, rounds, warnings, cyclic, env)
 STAGE1_EOF
 
 cat > stage1/step6_report.py <<'STAGE1_EOF'
@@ -1767,6 +1911,9 @@ from __future__ import annotations
 import json
 import re
 
+from .step2_lift import FLAG_REGS
+from .step3_cfg import EXIT
+from .step4_domain import Env, flag_semantics
 from .step5_slice import SliceResult
 
 _COND = "eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al"
@@ -1821,8 +1968,134 @@ def s_form(cls: dict, flags_now: list[str], ops: str = "") -> str:
 
 
 def s1(res: SliceResult) -> list[int]:
-    return [k for k in res.affected()
-            if classify_mnemonic(res.lifted[k].insn.mnem)["arith"]]
+    """Affected arithmetic instructions, the fault site first if it is one."""
+    out = [k for k in res.affected() if classify_mnemonic(res.lifted[k].insn.mnem)["arith"]]
+    if classify_mnemonic(res.lifted[res.fault_idx].insn.mnem)["arith"]:
+        out = [res.fault_idx] + out
+    return out
+
+
+# ------------------------------------------------------------------ flags and conversion safety
+
+# flags a flag-setting variant may write (a superset: logical ops write C only with a
+# shifted register or rotated immediate; the exact encoding is Stage 2's job)
+_ARITH_NZCV = {"add", "adc", "sub", "sbc", "rsb", "neg", "addw", "subw"}
+_NZC = {"and", "orr", "eor", "bic", "orn", "mvn", "mov", "movw", "lsl", "lsr", "asr", "ror", "rrx"}
+_SHIFTS = {"lsl", "lsr", "asr", "ror"}
+
+
+def s_form_writes(op: str) -> list[str]:
+    if op in _ARITH_NZCV:
+        return ["NG", "ZR", "CY", "OV"]
+    if op in _NZC:
+        return ["NG", "ZR", "CY"]
+    if op == "mul":
+        return ["NG", "ZR"]
+    return []
+
+
+def s_form_name(cls: dict) -> str:
+    base = {"addw": "add", "subw": "sub", "movw": "mov"}.get(cls["op"], cls["op"])
+    return f"{base}s" + (".w" if cls["width"] == ".w" or cls["op"] in ("addw", "subw", "movw") else "")
+
+
+def flag_table(res: SliceResult) -> list[dict[str, list[str]]]:
+    """flag_semantics for every instruction; external calls follow AAPCS (callee does
+    not read the flags, the caller cannot rely on them afterwards)."""
+    env = res.env or Env(set())
+    out = []
+    for L in res.lifted:
+        if L.kind in ("call", "callind") and L.insn.addr not in env.internal_calls:
+            out.append({"effective_read": [], "must_write": list(FLAG_REGS),
+                        "may_write": [], "preserved": []})
+        else:
+            out.append(flag_semantics(L, env))
+    return out
+
+
+def _insn_succs(res: SliceResult, k: int) -> list[int]:
+    cfg = res.cfg
+    b = cfg.block_of[k]
+    blk = cfg.blocks[b]
+    pos = blk.index(k)
+    if pos + 1 < len(blk):
+        return [blk[pos + 1]]
+    return [EXIT if s == EXIT else cfg.blocks[s][0] for s in cfg.succ[b]]
+
+
+def _may_hint(L, cls: dict) -> str:
+    if L.conditional:
+        return "when its IT condition is false"
+    if cls["op"] in _SHIFTS and "#" not in L.insn.ops:
+        return "when the shift amount is zero"
+    return "on some executions"
+
+
+def conversion_check(res: SliceResult, flags: list[dict], dead_at_exit: bool = False) -> dict[int, dict]:
+    """For each S1 candidate with a possible flag-setting form: would the extra flag
+    writes reach a reader in the original program? A flag is followed forward until
+    an instruction must-writes it; a may-writer (LSLS Rd, Rm, Rs; IT-predicated
+    writes) does not stop it. Leaving the snippet through a return of the snippet's
+    own lr makes the flags dead (AAPCS); any other exit counts as a read unless
+    dead_at_exit."""
+    L = res.lifted
+    out: dict[int, dict] = {}
+    for k in s1(res):
+        cls = classify_mnemonic(L[k].insn.mnem)
+        sf = s_form(cls, L[k].flags_written, L[k].insn.ops)
+        if sf not in ("potentially_available", "operand_dependent"):
+            continue
+        writes = s_form_writes(cls["op"])
+        reasons = []
+        for f in writes:
+            seen: set[int] = set()
+            stack = [(j, ()) for j in _insn_succs(res, k)]
+            found = None
+            while stack and found is None:
+                j, mays = stack.pop(0)
+                if j == EXIT:
+                    if not dead_at_exit:
+                        found = ("exit", None, mays)
+                    continue
+                if j in seen:
+                    continue
+                seen.add(j)
+                if f in flags[j]["effective_read"]:
+                    found = ("read", j, mays)
+                    break
+                if f in flags[j]["must_write"]:
+                    continue
+                nm = mays + ((j,) if f in flags[j]["may_write"] else ())
+                if L[j].kind == "return" and _returns_to_caller(res, j):
+                    continue                          # flags are dead after a return
+                stack.extend((x, nm) for x in _insn_succs(res, j))
+            if found is None:
+                continue
+            what, j, mays = found
+            via = "; ".join(
+                f"{L[m].insn.text} ({L[m].insn.addr:#x}) may leave {f} unchanged "
+                f"{_may_hint(L[m], classify_mnemonic(L[m].insn.mnem))} "
+                f"[must-write {','.join(flags[m]['must_write']) or '-'}, may-write "
+                f"{','.join(flags[m]['may_write']) or '-'}, preserved "
+                f"{','.join(flags[m]['preserved']) or '-'}]" for m in mays)
+            if what == "read":
+                txt = f"{f} is read by {L[j].insn.text} ({L[j].insn.addr:#x})"
+            else:
+                txt = (f"{f} reaches the end of the snippet without being overwritten "
+                       f"(code after it may read {f}; --flags-dead-at-exit if the snippet "
+                       f"is a complete function)")
+            reasons.append({"flag": f, "kind": what,
+                            "reader": None if j is None else L[j].insn.addr,
+                            "may_preserve": [L[m].insn.addr for m in mays],
+                            "text": txt + (f"; {via}" if via else "")})
+        out[k] = {"s_form": s_form_name(cls), "writes": writes,
+                  "verdict": "UNSAFE" if reasons else "SAFE", "reasons": reasons}
+    return out
+
+
+def _returns_to_caller(res: SliceResult, k: int) -> bool:
+    e = res.effects.get(k)
+    return bool(e and e.ind_caller and not e.ind_unknown and not e.ind_targets)
 
 
 def _why(res: SliceResult, k: int) -> str:
@@ -1840,7 +2113,8 @@ def _why(res: SliceResult, k: int) -> str:
     return "; ".join(parts) or "-"
 
 
-def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = False) -> None:
+def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = False,
+                 dead_at_exit: bool = False) -> None:
     L = res.lifted
     f = L[res.fault_idx].insn
     alias = ("no-alias (distinct base pointers assumed disjoint)" if res.noalias
@@ -1855,7 +2129,7 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
     print()
 
     aff = res.affected()
-    rows = range(len(L)) if show_all else aff
+    rows = range(len(L)) if show_all else [res.fault_idx] + aff
     title = "All instructions" if show_all else "Affected instructions"
     print(f"{title}: {len(aff)} affected of {len(L)}")
     w = max([len(L[k].insn.text) for k in rows] + [11])
@@ -1871,19 +2145,33 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
     print()
 
     s = s1(res)
-    print(f"S1 - affected arithmetic instructions: {len(s)}")
+    flags = flag_table(res)
+    conv = conversion_check(res, flags, dead_at_exit)
+    print(f"S1 - affected arithmetic instructions: {len(s)}"
+          + (" (fault site included, marked >)" if s and s[0] == res.fault_idx else ""))
     if s:
         w = max(len(L[k].insn.text) for k in s)
         print(f"  {'idx':>4}  {'address':<10}  {'instruction':<{w}}  {'op':<6} "
-              f"{'flags now':<12} {'s-form':<22} IT-cond")
+              f"{'flags now':<12} {'s-form':<22} {'IT-cond':<8} convert")
         for k in s:
             ins = L[k].insn
             cls = classify_mnemonic(ins.mnem)
             fl = L[k].flags_written
-            mark = "*" if L[k].sleigh_cy_suspect else " "
+            mark = ">" if k == res.fault_idx else ("*" if L[k].sleigh_cy_suspect else " ")
+            c = conv.get(k)
             print(f" {mark}{k:>4}  {ins.addr:#010x}  {ins.text:<{w}}  {cls['op']:<6} "
                   f"{(','.join(fl) or '-'):<12} {s_form(cls, fl, ins.ops):<22} "
-                  f"{'yes' if L[k].conditional else 'no'}")
+                  f"{'yes' if L[k].conditional else 'no':<8} "
+                  f"{(c['s_form'] + ': ' + c['verdict']) if c else '-'}")
+        unsafe = [k for k in s if k in conv and conv[k]["reasons"]]
+        if unsafe:
+            print()
+            print("Conversion check (flag liveness in the original program; exact encoding: Stage 2)")
+            for k in unsafe:
+                c = conv[k]
+                print(f"  {L[k].insn.addr:#010x}  {L[k].insn.text} -> {c['s_form']}: {c['verdict']}")
+                for r in c["reasons"]:
+                    print(f"      {r['text']}")
     print()
     print(f"Tainted at snippet exit: {' '.join(res.exit_regs) or '-'}"
           + (f"  |  memory: {' '.join(res.exit_mem)}" if res.exit_mem else ""))
@@ -1891,8 +2179,10 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
         print(f"note: {wmsg}")
 
 
-def to_json(res: SliceResult, path: str) -> None:
+def to_json(res: SliceResult, path: str, dead_at_exit: bool = False) -> None:
     L = res.lifted
+    flags = flag_table(res)
+    conv = conversion_check(res, flags, dead_at_exit)
     recs = []
     for k, Lk in enumerate(L):
         ins = Lk.insn
@@ -1911,6 +2201,11 @@ def to_json(res: SliceResult, path: str) -> None:
             },
             "arith": cls, "s_form": s_form(cls, Lk.flags_written, ins.ops),
             "flags_written_now": Lk.flags_written,
+            "flags_effective_read": flags[k]["effective_read"],
+            "flags_must_write": flags[k]["must_write"],
+            "flags_may_write": flags[k]["may_write"],
+            "flags_preserved": flags[k]["preserved"],
+            "conversion": conv.get(k),
             "reg_reads": sorted(Lk.reg_reads), "reg_writes": sorted(Lk.reg_writes),
             "kind": Lk.kind, "conditional": Lk.conditional,
             "block": res.cfg.block_of[k], "in_loop": res.cfg.block_of[k] in res.cyclic,
@@ -1924,6 +2219,7 @@ def to_json(res: SliceResult, path: str) -> None:
                   "seed_regs": list(res.seed_regs), "corrupts": res.seed_desc},
         "noalias": res.noalias,
         "affected": res.affected(),
+        "output": [res.fault_idx] + res.affected(),
         "S1": s1(res),
         "exit_taint": {"regs": res.exit_regs, "mem": res.exit_mem},
         "warnings": res.warnings,
@@ -1990,6 +2286,9 @@ def main(argv=None) -> int:
     ap.add_argument("--noalias", action="store_true",
                     help="assume pointers with different provenance never overlap")
     ap.add_argument("--json", metavar="PATH", help="write the full result for Stage 2")
+    ap.add_argument("--flags-dead-at-exit", action="store_true",
+                    help="conversion check: the snippet is a complete function, so flags are "
+                         "dead wherever it leaves (default: leaving counts as a possible read)")
     ap.add_argument("--all", action="store_true", help="list every instruction, not only affected ones")
     ap.add_argument("--pcode", action="store_true", help="print P-code of fault site and affected instructions")
     ap.add_argument("--base", type=lambda s: int(s, 16), help="base address for plain assembly without addresses")
@@ -2012,9 +2311,10 @@ def main(argv=None) -> int:
     regs = expand_regs(a.regs) if a.model == "regs" else ()
     res = run_slice(lifted, cfg, fault_idx, a.model, regs, a.noalias,
                     entry_addrs=tuple(a.entry))                            # steps 4+5
-    print_report(res, show_all=a.all, show_pcode=a.pcode)                  # step 6
+    print_report(res, show_all=a.all, show_pcode=a.pcode,
+                 dead_at_exit=a.flags_dead_at_exit)                        # step 6
     if a.json:
-        to_json(res, a.json)
+        to_json(res, a.json, a.flags_dead_at_exit)
         print(f"\nwrote {a.json}")
     return 0
 
@@ -2342,6 +2642,66 @@ ldr   r1, [r4]
 add.w r2, r1, #1
 """, 0x08000000, "data", {}, {0x08000002, 0x08000004}),
 
+    # ------------------------------------------------------------- review round 3 (Dec 2026)
+    # --noalias: r3 is r4 on one path and an absolute address on the other
+    "absolute_or_pointer_noalias": ("""
+ldr   r0, [r1]
+cmp   r2, #0
+beq.n absolute
+mov   r3, r4
+b.n   join
+absolute:
+mov.w r3, #0x20000000
+join:
+str   r0, [r3]
+ldr   r6, [r5]
+add.w r7, r6, #1
+""", 0x08000000, "data", {"noalias": True}, {0x0800000E, 0x08000010, 0x08000012}),
+
+    # indirect jump through a target loaded from memory: may land anywhere
+    "bx_loaded_target": ("""
+ldr   r0, [r4]
+ldr   r3, [r5]
+bx    r3
+target:
+add.w r1, r0, #1
+add.w r2, r1, #1
+""", 0x08000000, "data", {}, {0x08000006, 0x0800000A}),
+
+    # indirect jump with two constant targets after a join
+    "bx_two_constant_targets": ("""
+ldr   r0, [r4]
+cmp   r5, #0
+beq.n select_b
+adr.w r3, target_a
+b.n   dispatch
+select_b:
+adr.w r3, target_b
+dispatch:
+orr.w r3, r3, #1
+bx    r3
+target_a:
+add.w r1, r0, #1
+b.n   done
+target_b:
+add.w r2, r0, #2
+done:
+nop
+""", 0x08000000, "data", {}, {0x08000016, 0x0800001C}),
+
+    # call into the snippet: the callee body is analysed, bx lr returns to the call site
+    "internal_call": ("""
+ldr   r0, [r4]
+bl    helper
+b.n   done
+helper:
+add.w r1, r0, #1
+add.w r2, r1, #1
+bx    lr
+done:
+nop
+""", 0x08000000, "data", {}, {0x08000002, 0x08000008, 0x0800000C}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486
@@ -2400,6 +2760,50 @@ mla   r8, r0, r1, r2
                                                "operand_dependent", "unavailable"], got
 
 
+def _result(src, fault, model="data"):
+    insns = load_listing(src)
+    lifted = lift(insns)
+    k = next(i.idx for i in insns if i.addr == fault)
+    return run_slice(lifted, CFG.build(lifted), k, model)
+
+
+def test_flag_semantics():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import flag_table
+    res = _result("adds r0, r1, #1\nadd.w r2, r0, #1\nlsls r3, r2, #6\n"
+                  "ands.w r4, r3, #1\nadc.w r5, r4, r6\nlsls.w r7, r6, r7\n", 0x08000000)
+    f = flag_table(res)
+    assert f[2] == {"effective_read": [], "must_write": ["NG", "ZR", "CY"],
+                    "may_write": [], "preserved": ["OV"]}, f[2]               # lsls #6
+    assert "CY" in res.lifted[2].reg_reads                                     # syntactic read kept
+    assert f[4]["effective_read"] == ["CY"], f[4]                              # adc
+    assert f[5] == {"effective_read": [], "must_write": ["NG", "ZR"],
+                    "may_write": ["CY"], "preserved": ["OV"]}, f[5]            # lsls by register
+
+
+def test_conversion_check_and_fault_site():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import conversion_check, flag_table, s1
+    src = ("ldr r0, [r4]\ncmp r5, #0\nadd.w r1, r0, #1\nlsls.w r2, r6, r7\n"
+           "bcs.n target\nmov.w r3, #1\ntarget:\nnop\n")
+    res = _result(src, 0x08000000)
+    assert [res.lifted[k].insn.addr for k in res.affected()] == [0x08000004]
+    conv = conversion_check(res, flag_table(res), dead_at_exit=True)
+    c = conv[2]
+    assert c["s_form"] == "adds.w" and c["verdict"] == "UNSAFE", c
+    assert [r["flag"] for r in c["reasons"]] == ["CY"], c["reasons"]
+    r = c["reasons"][0]
+    assert r["reader"] == 0x0800000C and r["may_preserve"] == [0x08000008], r
+    assert "shift amount is zero" in r["text"], r["text"]
+    # default: leaving the snippet counts as a possible read of OV too
+    assert [r["flag"] for r in conversion_check(res, flag_table(res))[2]["reasons"]] == ["CY", "OV"]
+    # the fault site is part of the output; an arithmetic fault site is part of S1
+    res2 = _result("add.w r0, r1, #1\nadd.w r2, r0, #1\n", 0x08000000)
+    assert s1(res2) == [0, 1], s1(res2)
+
+
 def _run_case(name):
     src, fault, model, opts, expect = CASES[name]
     got, _ = affected(src, fault, model, opts.get("regs", ""), opts.get("noalias", False))
@@ -2431,7 +2835,9 @@ if __name__ == "__main__":
     tests = ([("objdump_input", test_objdump_input),
               ("skip_closes_loop: in_loop flags", test_skip_closes_loop_in_loop),
               ("call: mem[?] at exit", test_call_exit_memory_unknown),
-              ("s_form classes", test_s_form_classes)]
+              ("s_form classes", test_s_form_classes),
+              ("flag semantics", test_flag_semantics),
+              ("conversion check + fault site", test_conversion_check_and_fault_site)]
              + [(n, globals()[f"test_{n}"]) for n in CASES])
     for n, fn in tests:
         try:
@@ -2454,13 +2860,13 @@ cat > tests/test_concrete.py <<'STAGE1_EOF'
 
 Run:  python3 tests/test_concrete.py      (or pytest tests/)
 
-1. Fixed scenarios: register and memory contents chosen so that a specific
-   imprecise assumption would miss a real difference (equal pointers loaded from
-   different places, a loop that re-reads what it wrote through a reloaded
-   pointer, code reached only when a branch or IT is skipped).
-2. Random states for every case of test_stage1.py.
-Each check: every instruction that behaves differently in the faulted run, and
-every register that differs at exit, must be reported by Stage 1.
+1. SLEIGH flag semantics (after the CY patch) against Unicorn's Cortex-M4 model.
+2. Fixed scenarios: registers and memory chosen so the faulted run really differs at
+   the instructions the scenario is about. Each one checks
+       required <= observed <= static      (and registers at exit)
+   so a scenario that stops exercising its case fails instead of passing quietly.
+3. Random states for every case of test_stage1.py: never UNSOUND; INCONCLUSIVE
+   (fault never reached or never activated) only where expected.
 """
 from __future__ import annotations
 
@@ -2479,13 +2885,16 @@ try:
 except ImportError:
     HAVE_UNICORN = False
 
+from stage1.step1_listing import load_listing                     # noqa: E402
 from test_stage1 import CASES, HAVE_BINUTILS                      # noqa: E402
 
 P = 0x20000800                    # a pointer value placed in memory by the scenarios
+B = 0x08000000                    # base address of label-only listings
 
+# name: (source, fault address, model, noalias, registers, memory words,
+#        required observed addresses, options)
+# A memory word given as "@k" is the Thumb address of instruction k of the listing.
 SCENARIOS = {
-    # loop reloads a pointer each iteration; iteration 2 reads [P-4+4] = [P],
-    # which iteration 1 wrote with the corrupted r6
     "loop_reloaded_pointer": ("""
 0x08000480: LDR   R6, [R1]
 0x08000482: LDR.W R4, [R0], #4
@@ -2496,9 +2905,9 @@ SCENARIOS = {
 0x0800048E: ADD.W R8, R5, #0
 """, 0x08000480, "data", True,
         {"r0": RAM + 0x100, "r1": RAM + 0x200, "r7": 2},
-        {RAM + 0x100: P, RAM + 0x104: P - 4, RAM + 0x200: 0x1111}),
+        {RAM + 0x100: P, RAM + 0x104: P - 4, RAM + 0x200: 0x1111},
+        {0x08000486, 0x08000488, 0x0800048E}, {}),
 
-    # two pointers loaded from different places are equal
     "equal_loaded_pointers": ("""
 0x08000480: LDR R2, [R6]
 0x08000482: LDR R4, [R0]
@@ -2507,9 +2916,9 @@ SCENARIOS = {
 0x08000488: LDR R3, [R5]
 """, 0x08000480, "data", True,
         {"r0": RAM + 0x100, "r1": RAM + 0x200, "r6": RAM + 0x300},
-        {RAM + 0x100: P, RAM + 0x200: P, RAM + 0x300: 0x2222}),
+        {RAM + 0x100: P, RAM + 0x200: P, RAM + 0x300: 0x2222},
+        {0x08000486, 0x08000488}, {}),
 
-    # skipping `b join` falls into a loop that is otherwise unreachable
     "skip_branch_into_loop": ("""
 0x08000480: B.N   0x0800048A
 0x08000482: MOVS  R0, #1
@@ -2517,34 +2926,34 @@ SCENARIOS = {
 0x08000486: BNE   0x08000482
 0x08000488: B.N   0x0800048A
 0x0800048A: ADD.W R3, R0, #1
-""", 0x08000480, "skip", False, {"r0": 7, "r2": 0}, {}),
+""", 0x08000480, "skip", False, {"r0": 7, "r2": 0}, {},
+        {0x08000482, 0x08000484, 0x08000486, 0x08000488, 0x0800048A}, {}),
 
-    # skipping IT makes the predicated MOVS unconditional
     "skip_it": ("""
 0x08000480: CMP   R0, #0
 0x08000482: IT    EQ
 0x08000484: MOVEQ R1, #5
 0x08000486: ADD.W R2, R1, #1
 0x0800048A: ADD.W R3, R4, #1
-""", 0x08000482, "skip", False, {"r0": 1, "r1": 9}, {}),
+""", 0x08000482, "skip", False, {"r0": 1, "r1": 9}, {},
+        {0x08000484, 0x08000486}, {}),
 
-    # [r4, #-2] covers [r4]
     "negative_offset_overlap": ("""
 ldr   r0, [r1]
 str.w r0, [r4, #-2]
 ldrb  r2, [r4]
 add.w r3, r2, #1
-""", 0x08000000, "data", False, {"r1": RAM + 0x100, "r4": RAM + 0x402},
-        {RAM + 0x100: 0x11223344}),
+""", B, "data", False, {"r1": RAM + 0x100, "r4": RAM + 0x402}, {RAM + 0x100: 0x11223344},
+        {B + 0x2, B + 0x6, B + 0x8}, {"flip": 0xFFFFFFFF}),
 
-    # ANDS ... LSL #1: C comes from r0[31], which the fault flips
     "ands_shifter_carry": ("""
 ldr    r0, [r4]
 cmp    r3, r3
 ands.w r1, r2, r0, lsl #1
 adc.w  r5, r6, r7
 add.w  r8, r5, #1
-""", 0x08000000, "data", False, {"r4": RAM + 0x100, "r2": 0xFFFFFFFF}, {RAM + 0x100: 0x00000005}),
+""", B, "data", False, {"r4": RAM + 0x100, "r2": 0xFFFFFFFF}, {RAM + 0x100: 0x00000005},
+        {B + 0x4, B + 0x8, B + 0xC}, {}),
 
     # golden: r4 == 0 skips the call; faulted: the callee runs and writes [r8]
     "call_under_corrupted_branch": ("""
@@ -2555,7 +2964,9 @@ bl     0x08000800
 join:
 ldr.w  r5, [r8]
 add.w  r6, r5, #1
-""", 0x08000000, "data", False, {"r0": RAM + 0x100, "r8": RAM + 0x500}, {RAM + 0x100: 0}),
+""", B, "data", False, {"r0": RAM + 0x100, "r8": RAM + 0x500}, {RAM + 0x100: 0},
+        {B + 0x2, B + 0x4, B + 0x6, B + 0xA, B + 0xE},
+        {"stub": "0921" "c8f80010" "7047"}),        # movs r1,#9 ; str.w r1,[r8] ; bx lr
 
     "bx_constant_target": ("""
 ldr   r0, [r4]
@@ -2565,7 +2976,7 @@ bx    r3
 target:
 add.w r1, r0, #1
 add.w r2, r1, #1
-""", 0x08000000, "data", False, {"r4": RAM + 0x100}, {RAM + 0x100: 0x77}),
+""", B, "data", False, {"r4": RAM + 0x100}, {RAM + 0x100: 0x77}, {B + 0xC, B + 0x10}, {}),
 
     # golden: r0 != 0, beq not taken, r4 = 1; skipped IT: b taken, r4 unchanged
     "skip_it_with_branch": ("""
@@ -2575,7 +2986,7 @@ beq.n  target
 mov.w  r4, #1
 target:
 add.w  r5, r4, #1
-""", 0x08000002, "skip", False, {"r0": 3, "r4": 9}, {}),
+""", B + 0x2, "skip", False, {"r0": 3, "r4": 9}, {}, {B + 0x4, B + 0x6, B + 0xA}, {}),
 
     # golden: r4 = [r0]; skipped b.n: one more iteration, r4 = [r0 + 4]
     "skip_closes_loop": ("""
@@ -2587,18 +2998,88 @@ b.n   start
 done:
 ldr   r5, [r4]
 add.w r6, r5, #1
-""", 0x08000002, "skip", False, {"r0": RAM + 0x100},
-        {RAM + 0x100: RAM + 0x700, RAM + 0x104: RAM + 0x710, RAM + 0x700: 0x11, RAM + 0x710: 0x22}),
+""", B + 0x2, "skip", False, {"r0": RAM + 0x100},
+        {RAM + 0x100: RAM + 0x700, RAM + 0x104: RAM + 0x710, RAM + 0x700: 0x11, RAM + 0x710: 0x22},
+        {B + 0x0, B + 0x4, B + 0x8, B + 0xA, B + 0xC}, {}),
 
     "store_data_fault": ("""
 str   r0, [r4]
 ldr   r1, [r4]
 add.w r2, r1, #1
-""", 0x08000000, "data", False, {"r0": 0x1234, "r4": RAM + 0x600}, {}),
+""", B, "data", False, {"r0": 0x1234, "r4": RAM + 0x600}, {}, {B + 0x2, B + 0x4}, {}),
+
+    # --noalias: r3 is r4 on one path and the absolute address 0x20000000 on the other
+    "absolute_or_pointer": ("""
+ldr   r0, [r1]
+cmp   r2, #0
+beq.n absolute
+mov   r3, r4
+b.n   join
+absolute:
+mov.w r3, #0x20000000
+join:
+str   r0, [r3]
+ldr   r6, [r5]
+add.w r7, r6, #1
+""", B, "data", True, {"r1": RAM + 0x100, "r2": 0, "r4": RAM + 0x300, "r5": 0x20000000},
+        {RAM + 0x100: 0x55}, {B + 0xE, B + 0x10, B + 0x12}, {}),
+
+    # target loaded from memory
+    "bx_loaded_target": ("""
+ldr   r0, [r4]
+ldr   r3, [r5]
+bx    r3
+target:
+add.w r1, r0, #1
+add.w r2, r1, #1
+""", B, "data", False, {"r4": RAM + 0x100, "r5": RAM + 0x200},
+        {RAM + 0x100: 0x66, RAM + 0x200: "@3"}, {B + 0x6, B + 0xA}, {}),
+
+    # two possible constant targets; r5 != 0 selects target_a
+    "bx_two_constant_targets": ("""
+ldr   r0, [r4]
+cmp   r5, #0
+beq.n select_b
+adr.w r3, target_a
+b.n   dispatch
+select_b:
+adr.w r3, target_b
+dispatch:
+orr.w r3, r3, #1
+bx    r3
+target_a:
+add.w r1, r0, #1
+b.n   done
+target_b:
+add.w r2, r0, #2
+done:
+nop
+""", B, "data", False, {"r4": RAM + 0x100, "r5": 1}, {RAM + 0x100: 0x66}, {B + 0x16}, {}),
+
+    "internal_call": ("""
+ldr   r0, [r4]
+bl    helper
+b.n   done
+helper:
+add.w r1, r0, #1
+add.w r2, r1, #1
+bx    lr
+done:
+nop
+""", B, "data", False, {"r4": RAM + 0x100}, {RAM + 0x100: 0x66}, {B + 0x8, B + 0xC}, {}),
+
+    # golden r0 == 0: beq taken; faulted: falls through to mov
+    "branch_decision_observed": ("""
+ldr   r0, [r4]
+cmp   r0, #0
+beq.n done
+mov.w r1, #1
+done:
+nop
+""", B, "data", False, {"r4": RAM + 0x100}, {RAM + 0x100: 0}, {B + 0x2, B + 0x4, B + 0x6}, {}),
 }
 
-# callee stub per scenario (default: eors r1, r0 ; bx lr)
-STUBS = {"call_under_corrupted_branch": "0921" "c8f80010" "7047"}   # movs r1,#9; str.w r1,[r8]; bx lr
+INCONCLUSIVE_OK = {"unreachable_fault"}      # random cases where the fault cannot run
 
 
 def _need():
@@ -2611,13 +3092,16 @@ def _need():
 def _scenario(name):
     def t():
         _need()
-        src, fault, model, noalias, regs, mem = SCENARIOS[name]
-        ok, static, observed, missed_exit = check_scenario(src, fault, model, "", noalias, regs, mem,
-                                                           flip=0xFFFFFFFF if name == "negative_offset_overlap"
-                                                           else 0x80005A5A, stub_hex=STUBS.get(name))
-        assert observed, f"{name}: scenario produced no difference (test is not exercising anything)"
-        assert ok, (f"{name}: missed {sorted(map(hex, observed - static))}"
-                    + (f", exit {sorted(missed_exit)}" if missed_exit else ""))
+        src, fault, model, noalias, regs, mem, required, opt = SCENARIOS[name]
+        insns = load_listing(src)
+        mem = {a: (insns[int(v[1:])].addr | 1 if isinstance(v, str) else v) for a, v in mem.items()}
+        r = check_scenario(src, fault, model, "", noalias, regs, mem,
+                           flip=opt.get("flip", 0x80005A5A), stub_hex=opt.get("stub"))
+        assert r.valid, f"{name}: fault not reached/activated ({r.summary()})"
+        assert required <= r.observed, (f"{name}: scenario no longer exercises "
+                                        f"{sorted(map(hex, required - r.observed))}")
+        assert r.observed <= r.static, f"{name}: missed {sorted(map(hex, r.observed - r.static))}"
+        assert not r.missed_exit, f"{name}: differs at exit but not tainted {sorted(r.missed_exit)}"
     t.__name__ = f"test_scenario_{name}"
     return t
 
@@ -2626,16 +3110,25 @@ def _random(name):
     def t():
         _need()
         src, fault, model, opts, _ = CASES[name]
-        ok, static, observed, missed_exit = check(src, fault, model, opts.get("regs", ""),
-                                                  opts.get("noalias", False), trials=60)
-        assert ok, (f"{name}: missed {sorted(map(hex, observed - static))}"
-                    + (f", exit {sorted(missed_exit)}" if missed_exit else ""))
+        r = check(src, fault, model, opts.get("regs", ""), opts.get("noalias", False), trials=60)
+        assert r.verdict != "UNSOUND", (f"{name}: missed {sorted(map(hex, r.missed))}"
+                                        + (f", exit {sorted(r.missed_exit)}" if r.missed_exit else ""))
+        if name not in INCONCLUSIVE_OK:
+            assert r.verdict == "SOUND", f"{name}: {r.verdict}\n{r.summary()}"
     t.__name__ = f"test_random_{name}"
     return t
 
 
 for _n in SCENARIOS:
     globals()[f"test_scenario_{_n}"] = _scenario(_n)
+for _n in CASES:
+    globals()[f"test_random_{_n}"] = _random(_n)
+
+
+def test_unreachable_is_inconclusive():
+    _need()
+    r = check("b.n done\nldr r0, [r4]\ndone:\nnop\n", B + 0x2, "data", trials=10)
+    assert r.verdict == "INCONCLUSIVE" and r.reached == 0 and r.valid == 0, r.summary()
 
 
 # SLEIGH flag semantics vs the Cortex-M4 model in Unicorn, after the CY patch
@@ -2647,8 +3140,8 @@ SLEIGH_FLAG_INSNS = [
     "bics.w r1, r2, r0, asr #31", "orns r1, r2, r0, lsl #2", "mvns.w r1, r0, lsl #2",
     "movs.w r1, #0xff00", "movs.w r1, #0x80000000", "mvns.w r1, #0xff00",
     "tst.w r0, #0xff00", "tst.w r0, r2, lsl #3", "teq.w r0, #0x80000000",
-    "teq.w r0, r2, ror #4", "lsls.w r1, r0, #3", "asrs.w r1, r0, #31", "adds.w r1, r0, r2",
-    "subs.w r1, r0, r2", "adcs.w r1, r0, r2", "sbcs.w r1, r0, r2"]
+    "teq.w r0, r2, ror #4", "lsls.w r1, r0, #3", "lsls.w r1, r0, r2", "asrs.w r1, r0, #31",
+    "adds.w r1, r0, r2", "subs.w r1, r0, r2", "adcs.w r1, r0, r2", "sbcs.w r1, r0, r2"]
 
 
 def test_sleigh_flags_match_hardware():
@@ -2656,7 +3149,6 @@ def test_sleigh_flags_match_hardware():
     import random
     from unicorn import Uc, UC_ARCH_ARM, UC_MODE_MCLASS, UC_MODE_THUMB
     from unicorn import arm_const as A
-    from stage1.step1_listing import load_listing
     from stage1.step2_lift import lift, register_map
     from stage1.step4_domain import _fold, mask
     reg = register_map()
@@ -2667,6 +3159,8 @@ def test_sleigh_flags_match_hardware():
         L = lift(load_listing(f"0x08000000: {text}\n"))[0]
         for _ in range(100):
             regs = {f"r{i}": rng.getrandbits(32) for i in range(8)}
+            if "r0, r2" in text and "lsls" in text:
+                regs["r2"] = rng.choice([0, 1, 31, 32, 33, rng.getrandbits(8)])
             nzcv = rng.getrandbits(4)
             st = {reg[n]: v for n, v in regs.items()}
             st.update({reg[f]: (nzcv >> (b - 28)) & 1 for f, b in fl.items()})
@@ -2691,12 +3185,11 @@ def test_sleigh_flags_match_hardware():
                 bad.append(text)
                 break
     assert not bad, f"P-code flags differ from hardware for: {bad}"
-for _n in CASES:
-    globals()[f"test_random_{_n}"] = _random(_n)
 
 
 if __name__ == "__main__":
-    tests = ([("sleigh flags vs hardware", test_sleigh_flags_match_hardware)]
+    tests = ([("sleigh flags vs hardware", test_sleigh_flags_match_hardware),
+              ("unreachable fault -> INCONCLUSIVE", test_unreachable_is_inconclusive)]
              + [(f"scenario {n}", globals()[f"test_scenario_{n}"]) for n in SCENARIOS]
              + [(f"random   {n}", globals()[f"test_random_{n}"]) for n in CASES])
     fails = skips = 0
@@ -2723,8 +3216,9 @@ applied at its first execution. Then checks the static result against what
 actually differed:
 
   * every instruction whose outputs (registers/flags it writes, bytes it stores)
-    differ in some execution, or that runs a different number of times, must be
-    in the static affected set
+    differ in some execution, whose next instruction differs (a branch that
+    decides differently), or that runs a different number of times, must be in
+    the static affected set
   * every register that differs when the snippet exits must be in the static
     "tainted at exit" set
 
@@ -2732,6 +3226,10 @@ When both runs leave the snippet normally, executions are matched per instructio
 occurrence (k-th execution against k-th execution), so code after a control
 divergence is checked too. When a run crashes or hits the step limit, only the
 common prefix up to the first divergence is compared.
+
+A trial counts only if the faulty run reached the fault site and the fault changed
+the state there (activated). With no such trial the verdict is INCONCLUSIVE, never
+SOUND.
 
 Two ways to use it:
   random states   python3 tools/validate_concrete.py LISTING --fault ADDR [--model ...] [--trials N]
@@ -2772,6 +3270,30 @@ class Run:
     trace: list            # [(addr, state_after, [(addr, size, value) stored])]
     final: dict            # register/flag state when the run stopped
     normal: bool           # left the snippet (not a crash, not the step limit)
+    reached: bool = False  # faulty run: the fault site was reached
+
+
+@dataclass
+class Result:
+    verdict: str           # SOUND | UNSOUND | INCONCLUSIVE
+    static: set
+    observed: set
+    missed: set            # observed but not static
+    missed_exit: set       # registers differing at exit but not in the static exit taint
+    trials: int = 0
+    reached: int = 0
+    activated: int = 0
+    valid: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return self.verdict == "SOUND"
+
+    def summary(self) -> str:
+        return (f"Total trials:        {self.trials:6d}\n"
+                f"Fault site reached:  {self.reached:6d}\n"
+                f"Fault activated:     {self.activated:6d}\n"
+                f"Valid fault trials:  {self.valid:6d}")
 
 
 def snapshot(uc) -> dict:
@@ -2831,6 +3353,7 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000,
     uc.hook_add(UC_HOOK_MEM_WRITE, on_write)
     start = insns[0].addr
     crashed = False
+    reached = False
     try:
         if fault is None:
             uc.emu_start(start | 1, NEVER, count=max_steps)
@@ -2841,6 +3364,7 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000,
                 uc.emu_start(start | 1, f.addr, count=max_steps)
                 at_fault = uc.reg_read(A.UC_ARM_REG_PC) & ~1 == f.addr
             if at_fault:
+                reached = True
                 if model == "skip":
                     finish(snapshot(uc))
                     trace.append((f.addr, snapshot(uc), []))
@@ -2872,7 +3396,20 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000,
     finish(snapshot(uc))
     pc = uc.reg_read(A.UC_ARM_REG_PC) & ~1
     normal = not crashed and pc not in addrs and len(trace) <= max_steps
-    return Run(trace, snapshot(uc), normal)
+    return Run(trace, snapshot(uc), normal, reached)
+
+
+def activated(g: Run, f: Run, fault_addr) -> bool:
+    """Did the fault change anything right after the fault site: registers, flags,
+    stored bytes, or the next instruction (a skipped branch or IT changes only that)?"""
+    gi = next((n for n, (a, _, _) in enumerate(g.trace) if a == fault_addr), None)
+    fi = next((n for n, (a, _, _) in enumerate(f.trace) if a == fault_addr), None)
+    if gi is None or fi is None:
+        return fi is not None and gi is None        # golden never ran it: state differs
+    (_, gs, gw), (_, fs, fw) = g.trace[gi], f.trace[fi]
+    gn = g.trace[gi + 1][0] if gi + 1 < len(g.trace) else None
+    fn = f.trace[fi + 1][0] if fi + 1 < len(f.trace) else None
+    return gs != fs or gw != fw or gn != fn
 
 
 def compare(g: Run, f: Run, lifted, fault_addr) -> tuple[set[int], set[str]]:
@@ -2887,18 +3424,25 @@ def compare(g: Run, f: Run, lifted, fault_addr) -> tuple[set[int], set[str]]:
         return any(gs[w] != fs[w] for w in names) or gw != fw
 
     if g.normal and f.normal:
-        occ_g, occ_f = {}, {}
-        for a, s, w in g.trace:
-            occ_g.setdefault(a, []).append((s, w))
-        for a, s, w in f.trace:
-            occ_f.setdefault(a, []).append((s, w))
+        def occurrences(run):
+            occ = {}
+            for n, (a, s, w) in enumerate(run.trace):
+                nxt = run.trace[n + 1][0] if n + 1 < len(run.trace) else None
+                occ.setdefault(a, []).append((s, w, nxt))
+            return occ
+        occ_g, occ_f = occurrences(g), occurrences(f)
         for a in occ_g.keys() | occ_f.keys():
             eg, ef = occ_g.get(a, []), occ_f.get(a, [])
             if len(eg) != len(ef):
                 observed.add(a)                      # ran a different number of times
                 continue
-            if any(differs(a, gs, gw, fs, fw) for (gs, gw), (fs, fw) in zip(eg, ef)):
-                observed.add(a)
+            # an IT makes no decision itself: each predicated instruction decides and
+            # is observed through its own execution count
+            decides = not mnem[a].startswith("it")
+            for (gs, gw, gn), (fs, fw, fn) in zip(eg, ef):
+                if differs(a, gs, gw, fs, fw) or (decides and gn != fn):
+                    observed.add(a)
+                    break
         exit_diff = {r for r in g.final if r != "pc" and g.final[r] != f.final[r]}
     else:
         start = next((n for n, (a, _, _) in enumerate(f.trace) if a == fault_addr), None)
@@ -2929,11 +3473,17 @@ def _static(src, fault_addr, model, regs, noalias):
     return insns, lifted, k, res, corrupt, corrupt_mem
 
 
-def _verdict(res, lifted, observed, exit_diff):
+def _verdict(res, lifted, observed, exit_diff, trials, reached, act, valid) -> Result:
     static = {lifted[j].insn.addr for j in res.affected()}
-    exit_static = set(res.exit_regs)
-    ok = observed <= static and exit_diff <= exit_static
-    return ok, static, observed, exit_diff - exit_static
+    missed = observed - static
+    missed_exit = exit_diff - set(res.exit_regs)
+    if missed or missed_exit:
+        verdict = "UNSOUND"
+    elif valid == 0:
+        verdict = "INCONCLUSIVE"
+    else:
+        verdict = "SOUND"
+    return Result(verdict, static, observed, missed, missed_exit, trials, reached, act, valid)
 
 
 def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_regs=None,
@@ -2950,8 +3500,9 @@ def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_r
         ram[a - RAM: a - RAM + 4] = (v & 0xFFFFFFFF).to_bytes(4, "little")
     g = run(insns, init, bytes(ram), None, model, (), 0, max_steps, stub=stub)
     f = run(insns, init, bytes(ram), k, model, corrupt, flip, max_steps, corrupt_mem, stub)
-    observed, exit_diff = compare(g, f, lifted, fault_addr)
-    return _verdict(res, lifted, observed, exit_diff)
+    act = f.reached and activated(g, f, fault_addr)
+    observed, exit_diff = compare(g, f, lifted, fault_addr) if act else (set(), set())
+    return _verdict(res, lifted, observed, exit_diff, 1, int(f.reached), int(act), int(act))
 
 
 def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, seed=1,
@@ -2961,6 +3512,7 @@ def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, see
     rng = random.Random(seed)
     observed: set[int] = set()
     exit_diff: set[str] = set()
+    reached = act = 0
     for _ in range(trials):
         if noalias:                               # disjoint buffers per base register
             init = {f"r{i}": RAM + i * 0x1000 + 4 * rng.randrange(256) for i in range(13)}
@@ -2974,10 +3526,16 @@ def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, see
         flip = rng.choice([1 << rng.randrange(32), rng.getrandbits(32) | 1])
         g = run(insns, init, ram, None, model, (), 0, max_steps)
         f = run(insns, init, ram, k, model, corrupt, flip, max_steps, corrupt_mem)
+        if not f.reached:
+            continue
+        reached += 1
+        if not activated(g, f, fault_addr):
+            continue
+        act += 1
         o, e = compare(g, f, lifted, fault_addr)
         observed |= o
         exit_diff |= e
-    return _verdict(res, lifted, observed, exit_diff)
+    return _verdict(res, lifted, observed, exit_diff, trials, reached, act, act)
 
 
 def main():
@@ -2991,16 +3549,18 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=2000)
     a = ap.parse_args()
-    ok, static, observed, missed_exit = check(open(a.listing).read(), a.fault, a.model, a.regs,
-                                              a.noalias, a.trials, a.seed, a.max_steps)
-    print(f"static affected : {sorted(map(hex, static))}")
-    print(f"observed differ : {sorted(map(hex, observed))}")
-    if ok:
-        print("SOUND")
+    r = check(open(a.listing).read(), a.fault, a.model, a.regs, a.noalias, a.trials, a.seed,
+              a.max_steps)
+    print(f"static affected : {sorted(map(hex, r.static))}")
+    print(f"observed differ : {sorted(map(hex, r.observed))}")
+    print(r.summary())
+    print()
+    if r.verdict == "UNSOUND":
+        print(f"UNSOUND: observed but not static: {sorted(map(hex, r.missed))}"
+              + (f"; differ at exit but not tainted: {sorted(r.missed_exit)}" if r.missed_exit else ""))
     else:
-        print(f"UNSOUND: observed but not static: {sorted(map(hex, observed - static))}"
-              + (f"; differ at exit but not tainted: {sorted(missed_exit)}" if missed_exit else ""))
-    sys.exit(0 if ok else 1)
+        print(r.verdict)
+    sys.exit({"SOUND": 0, "UNSOUND": 1, "INCONCLUSIVE": 2}[r.verdict])
 
 
 if __name__ == "__main__":
@@ -3197,6 +3757,96 @@ Disassembly of section .text:
  134:	f47f af69 	bne.w	a <poly_tomsg+0xa>
  138:	bd10      	pop	{r4, pc}
  13a:	bf00      	nop
+STAGE1_EOF
+
+cat > examples/review3/m1_absjoin.s <<'STAGE1_EOF'
+ldr   r0, [r1]
+cmp   r2, #0
+beq.n absolute
+mov   r3, r4
+b.n   join
+absolute:
+mov.w r3, #0x20000000
+join:
+str   r0, [r3]
+ldr   r6, [r5]
+add.w r7, r6, #1
+STAGE1_EOF
+
+cat > examples/review3/m2_bxloaded.s <<'STAGE1_EOF'
+ldr   r0, [r4]
+ldr   r3, [r5]
+bx    r3
+target:
+add.w r1, r0, #1
+add.w r2, r1, #1
+STAGE1_EOF
+
+cat > examples/review3/m3_twotargets.s <<'STAGE1_EOF'
+ldr   r0, [r4]
+cmp   r5, #0
+beq.n select_b
+adr.w r3, target_a
+b.n   dispatch
+select_b:
+adr.w r3, target_b
+dispatch:
+orr.w r3, r3, #1
+bx    r3
+target_a:
+add.w r1, r0, #1
+b.n   done
+target_b:
+add.w r2, r0, #2
+done:
+nop
+STAGE1_EOF
+
+cat > examples/review3/m4_internalcall.s <<'STAGE1_EOF'
+ldr   r0, [r4]
+bl    helper
+b.n   done
+helper:
+add.w r1, r0, #1
+add.w r2, r1, #1
+bx    lr
+done:
+nop
+STAGE1_EOF
+
+cat > examples/review3/m5_flagsem.s <<'STAGE1_EOF'
+adds   r0, r1, #1
+add.w  r2, r0, #1
+lsls   r3, r2, #6
+ands.w r4, r3, #1
+adc.w  r5, r4, r6
+STAGE1_EOF
+
+cat > examples/review3/m6_convsafety.s <<'STAGE1_EOF'
+ldr    r0, [r4]
+cmp    r5, #0
+add.w  r1, r0, #1
+lsls.w r2, r6, r7
+bcs.n  target
+mov.w  r3, #1
+target:
+nop
+STAGE1_EOF
+
+cat > examples/review3/m7_beqobserved.s <<'STAGE1_EOF'
+ldr   r0, [r4]
+cmp   r0, #0
+beq.n done
+mov.w r1, #1
+done:
+nop
+STAGE1_EOF
+
+cat > examples/review3/m8_unreach.s <<'STAGE1_EOF'
+b.n done
+ldr r0, [r4]
+done:
+nop
 STAGE1_EOF
 
 chmod +x stage1_cli.py

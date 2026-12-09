@@ -4,10 +4,19 @@ Blocks are maximal straight-line runs. A block ends after any instruction with
 more than one successor or a non-fallthrough successor, and a new block starts at
 every branch target inside the snippet and after every gap (literal pool).
 
-EXIT (= -1) stands for "leaves the snippet": returns, indirect jumps whose target
-is unknown, branches to addresses outside the snippet, and falling off the end.
-An indirect jump whose target the dataflow resolves to a constant (adr + orr +
-bx r3) gets that target as an edge; step 5 rebuilds the CFG when it finds one.
+EXIT (= -1) stands for "leaves the snippet": a return to the snippet's caller,
+branches to addresses outside the snippet, and falling off the end.
+
+Indirect transfers are resolved by the dataflow (step 5 rebuilds the CFG):
+  * constant target(s) (adr; orr #1; bx r3, also one of a few constants after a
+    join) -> edges to them
+  * RETURN (bx lr, pop {pc}) of the snippet's own lr -> EXIT
+  * RETURN with any other unknown target -> after any internal call, or EXIT
+  * BRANCHIND (bx r3, mov pc, ldr pc) with an unknown target -> any instruction
+    of the snippet, or EXIT
+Calls whose target is inside the snippet (bl helper) are edges into the callee;
+the callee's return comes back through its resolved bx lr. Other calls are
+summarised by the AAPCS rule in step 4.
 
 Entry points: the first instruction, every symbol in objdump input that no branch
 inside the snippet targets (a targeted symbol is a loop/join label), and any
@@ -40,25 +49,55 @@ class CFG:
     pred: dict[int, list[int]] = field(default_factory=dict)
     cyclic: set[int] = field(default_factory=set)
     entry_blocks: list[int] = field(default_factory=list)
+    internal_calls: frozenset = frozenset()     # addresses of calls into the snippet
     warnings: list[str] = field(default_factory=list)
 
     # ------------------------------------------------------------------ build
     @classmethod
     def build(cls, lifted: list[Lifted],
-              resolved: dict[int, tuple[frozenset, bool]] | None = None,
+              resolved: dict[int, tuple[frozenset, bool, bool]] | None = None,
               entry_addrs: tuple[int, ...] = ()) -> "CFG":
-        """resolved: {insn idx: (constant targets, also-unknown?)} for indirect jumps."""
+        """resolved: {insn idx: (constant targets, unknown?, returns-to-caller?)}
+        for indirect jumps and indirect calls, as found by the dataflow."""
         g = cls(lifted)
         idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
         n = len(lifted)
         resolved = resolved or {}
+        all_addrs = [L.insn.addr for L in lifted]
+
+        # calls whose callee is inside the snippet
+        internal: set[int] = set()
+        for k, L in enumerate(lifted):
+            if L.kind == "call" and L.targets and L.targets[0] in idx_of:
+                internal.add(k)
+            elif L.kind == "callind" and k in resolved:
+                t, unknown, _ = resolved[k]
+                if t and not unknown and all(x in idx_of for x in t):
+                    internal.add(k)
+        g.internal_calls = frozenset(lifted[k].insn.addr for k in internal)
+        return_sites = sorted({lifted[k].insn.end for k in internal})
 
         def succs_of(k):
             L = lifted[k]
+            fall = [L.insn.end] if L.conditional else []
+            if L.kind == "call":
+                return [L.targets[0]] if k in internal else L.succs
+            if L.kind == "callind":
+                if k not in resolved:
+                    return L.succs
+                t, unknown, _ = resolved[k]
+                inside = sorted(x for x in t if x in idx_of)
+                external = unknown or len(inside) < len(t)
+                return (inside + ([L.insn.end] if external else [])
+                        + (all_addrs if unknown else []))
             if L.indirect and k in resolved:
-                targets, unknown = resolved[k]
-                return (sorted(targets) + ([None] if unknown else [])
-                        + ([L.insn.end] if L.conditional else []))
+                t, unknown, caller = resolved[k]
+                out = sorted(x for x in t if x in idx_of)
+                if caller or len(out) < len(t):
+                    out.append(None)
+                if unknown:
+                    out += (return_sites if L.kind == "return" else all_addrs) + [None]
+                return list(dict.fromkeys(out + fall))
             return L.succs
 
         def target_idx(addr):

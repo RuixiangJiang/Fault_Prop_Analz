@@ -52,13 +52,39 @@ def mask(nbytes: int) -> int:
 class AV(NamedTuple):
     base: frozenset
     off: int | None
+    alts: frozenset | None = None    # base empty, off None: the value is one of these constants
 
 
 UNKNOWN_INT = AV(EMPTY, None)
+MAX_ALTS = 8
+# root added when a pointer-derived value meets a value with no root (a constant or
+# plain integer) at a join: the result may be an absolute address, so --noalias
+# must not separate it from anything
+ABS = frozenset({"#abs"})
+
+
+def const_set(a: AV) -> frozenset | None:
+    """Possible values of a root-free value, if known."""
+    if a.base:
+        return None
+    if a.off is not None:
+        return frozenset({a.off})
+    return a.alts
 
 
 def av_join(a: AV, b: AV) -> AV:
-    return a if a == b else AV(a.base | b.base, None)
+    if a == b:
+        return a
+    sa, sb = const_set(a), const_set(b)
+    if sa is not None and sb is not None:
+        u = sa | sb
+        return AV(EMPTY, None, u) if len(u) <= MAX_ALTS else UNKNOWN_INT
+    if not a.base and not b.base:
+        return UNKNOWN_INT
+    base = a.base | b.base
+    if not a.base or not b.base:
+        base |= ABS
+    return AV(base, None)
 
 
 class Loc(NamedTuple):
@@ -173,6 +199,7 @@ class State:
 class Env:
     cyclic_addrs: set[int]
     noalias: bool = False
+    internal_calls: frozenset = frozenset()   # call sites whose callee is inside the snippet
 
     def single_root(self, root: str) -> bool:
         if root.endswith("@in"):
@@ -324,6 +351,25 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
         r = _fold(oc, [v.off for v in vals], sizes, out_size)
         if r is not None:
             return AV(EMPTY, r & mask(out_size))
+    sets = [const_set(v) for v in vals]
+    if vals and all(x is not None for x in sets):            # small constant sets
+        combos = [[]]
+        for st_ in sets:
+            combos = [c + [x] for c in combos for x in st_]
+            if len(combos) > 4 * MAX_ALTS:
+                break
+        if len(combos) <= 4 * MAX_ALTS:
+            res = set()
+            for c in combos:
+                r = _fold(oc, c, sizes, out_size)
+                if r is None:
+                    res = None
+                    break
+                res.add(r & mask(out_size))
+            if res is not None:
+                if len(res) == 1:
+                    return AV(EMPTY, res.pop())
+                return AV(EMPTY, None, frozenset(res)) if len(res) <= MAX_ALTS else UNKNOWN_INT
     base = frozenset().union(*(v.base for v in vals)) if vals else EMPTY
     if oc in ("COPY", "INT_ZEXT") and vals:
         return vals[0]
@@ -373,6 +419,7 @@ class Effect:
     mem_writes: list[Loc] = field(default_factory=list)
     ind_targets: set[int] = field(default_factory=set)   # constant golden targets (bx r3)
     ind_unknown: bool = False                            # some visit had a non-constant target
+    ind_caller: bool = False                             # some visit returned to the caller (lr@in)
     out_tainted: bool = False        # some architectural output may differ
     decision_tainted: bool = False   # its control decision may differ
     call_tainted: bool = False       # a call whose inputs may differ
@@ -382,6 +429,7 @@ class Effect:
         self.arch_writes |= o.arch_writes
         self.ind_targets |= o.ind_targets
         self.ind_unknown |= o.ind_unknown
+        self.ind_caller |= o.ind_caller
         self.out_tainted |= o.out_tainted
         self.decision_tainted |= o.decision_tainted
         self.call_tainted |= o.call_tainted
@@ -539,6 +587,15 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             st.mem.add(TOP)
             eff.call_tainted = True
 
+    def record_target(tv: AV) -> None:
+        cs = const_set(tv)
+        if cs:
+            eff.ind_targets.update(x & ~1 for x in cs)
+        elif tv.base == frozenset({"lr@in"}):
+            eff.ind_caller = True                  # return to whoever called the snippet
+        else:
+            eff.ind_unknown = True
+
     def ident(v: V):
         """Same id => same value in the faulty run too."""
         if v.space == "const":
@@ -583,18 +640,25 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             eff.decision_tainted |= implicit()
         elif oc in ("BRANCHIND", "RETURN"):
             t, tv = rd(op.ins[0])
-            if not tv.base and tv.off is not None:
-                eff.ind_targets.add(tv.off & ~1)
-            else:
-                eff.ind_unknown = True
+            record_target(tv)
             trace.append({"sink": t, "reads": list(cur)})
             eff.decision_tainted |= t or implicit()
         elif oc in ("CALL", "CALLIND"):
-            tt = rd(op.ins[0])[0] if oc == "CALLIND" else False
+            tt, tv = rd(op.ins[0]) if oc == "CALLIND" else (False, None)
+            if tv is not None:
+                record_target(tv)
             trace.append({"sink": tt, "reads": list(cur)})
             tt = tt or implicit()
             eff.decision_tainted |= tt
-            call_effect(tt)
+            if addr in env.internal_calls:
+                # callee is analysed as part of the snippet: no AAPCS summary; still
+                # report a call whose arguments may differ
+                tainted_args = [n for n in ARG_REGS if st.reg_tainted(reg_vn(n))]
+                if tainted_args or tt:
+                    eff.call_tainted = True
+                    why.update(tainted_args)
+            else:
+                call_effect(tt)
         elif oc == "CALLOTHER":
             ins = [rd(v) for v in op.ins[1:]]
             if op.out is not None:
@@ -658,6 +722,36 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             st.rt.update(range(*_span(name)))
         eff.out_tainted = True
     return eff
+
+
+def flag_semantics(L: Lifted, env: Env | None = None) -> dict[str, list[str]]:
+    """What the instruction really does with NG/ZR/CY/OV, from its P-code.
+
+    effective_read  input flag that can change an architectural output, a store or a
+                    branch decision (LSLS #6 reads CY in P-code but cannot use it)
+    must_write      written on every execution, new value independent of the old one
+    may_write       written, but the old value can survive (LSLS Rd, Rm, Rs with a
+                    zero shift amount; any flag write under an IT condition)
+    preserved       not written
+    Each flag is corrupted on its own and the instruction's P-code is run with the
+    same transfer function as the slice (constant and identity rules included).
+    """
+    env = env or Env(set())
+    out = {"effective_read": [], "must_write": [], "may_write": [], "preserved": []}
+    for f in FLAG_REGS:
+        st = State()
+        st.rt.update(range(*_span(f)))
+        e = exec_insn(L, st, env)
+        others = [n for n in e.arch_writes if n != f]
+        if (e.decision_tainted or e.call_tainted
+                or any(st.reg_tainted(reg_vn(n)) for n in others if n in _REGMAP)
+                or any(m for m in st.mem)):
+            out["effective_read"].append(f)
+        if f in L.reg_writes:
+            out["may_write" if st.reg_tainted(reg_vn(f)) else "must_write"].append(f)
+        else:
+            out["preserved"].append(f)
+    return out
 
 
 def _span(name: str) -> tuple[int, int]:

@@ -316,6 +316,66 @@ ldr   r1, [r4]
 add.w r2, r1, #1
 """, 0x08000000, "data", {}, {0x08000002, 0x08000004}),
 
+    # ------------------------------------------------------------- review round 3 (Dec 2026)
+    # --noalias: r3 is r4 on one path and an absolute address on the other
+    "absolute_or_pointer_noalias": ("""
+ldr   r0, [r1]
+cmp   r2, #0
+beq.n absolute
+mov   r3, r4
+b.n   join
+absolute:
+mov.w r3, #0x20000000
+join:
+str   r0, [r3]
+ldr   r6, [r5]
+add.w r7, r6, #1
+""", 0x08000000, "data", {"noalias": True}, {0x0800000E, 0x08000010, 0x08000012}),
+
+    # indirect jump through a target loaded from memory: may land anywhere
+    "bx_loaded_target": ("""
+ldr   r0, [r4]
+ldr   r3, [r5]
+bx    r3
+target:
+add.w r1, r0, #1
+add.w r2, r1, #1
+""", 0x08000000, "data", {}, {0x08000006, 0x0800000A}),
+
+    # indirect jump with two constant targets after a join
+    "bx_two_constant_targets": ("""
+ldr   r0, [r4]
+cmp   r5, #0
+beq.n select_b
+adr.w r3, target_a
+b.n   dispatch
+select_b:
+adr.w r3, target_b
+dispatch:
+orr.w r3, r3, #1
+bx    r3
+target_a:
+add.w r1, r0, #1
+b.n   done
+target_b:
+add.w r2, r0, #2
+done:
+nop
+""", 0x08000000, "data", {}, {0x08000016, 0x0800001C}),
+
+    # call into the snippet: the callee body is analysed, bx lr returns to the call site
+    "internal_call": ("""
+ldr   r0, [r4]
+bl    helper
+b.n   done
+helper:
+add.w r1, r0, #1
+add.w r2, r1, #1
+bx    lr
+done:
+nop
+""", 0x08000000, "data", {}, {0x08000002, 0x08000008, 0x0800000C}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486
@@ -374,6 +434,50 @@ mla   r8, r0, r1, r2
                                                "operand_dependent", "unavailable"], got
 
 
+def _result(src, fault, model="data"):
+    insns = load_listing(src)
+    lifted = lift(insns)
+    k = next(i.idx for i in insns if i.addr == fault)
+    return run_slice(lifted, CFG.build(lifted), k, model)
+
+
+def test_flag_semantics():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import flag_table
+    res = _result("adds r0, r1, #1\nadd.w r2, r0, #1\nlsls r3, r2, #6\n"
+                  "ands.w r4, r3, #1\nadc.w r5, r4, r6\nlsls.w r7, r6, r7\n", 0x08000000)
+    f = flag_table(res)
+    assert f[2] == {"effective_read": [], "must_write": ["NG", "ZR", "CY"],
+                    "may_write": [], "preserved": ["OV"]}, f[2]               # lsls #6
+    assert "CY" in res.lifted[2].reg_reads                                     # syntactic read kept
+    assert f[4]["effective_read"] == ["CY"], f[4]                              # adc
+    assert f[5] == {"effective_read": [], "must_write": ["NG", "ZR"],
+                    "may_write": ["CY"], "preserved": ["OV"]}, f[5]            # lsls by register
+
+
+def test_conversion_check_and_fault_site():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import conversion_check, flag_table, s1
+    src = ("ldr r0, [r4]\ncmp r5, #0\nadd.w r1, r0, #1\nlsls.w r2, r6, r7\n"
+           "bcs.n target\nmov.w r3, #1\ntarget:\nnop\n")
+    res = _result(src, 0x08000000)
+    assert [res.lifted[k].insn.addr for k in res.affected()] == [0x08000004]
+    conv = conversion_check(res, flag_table(res), dead_at_exit=True)
+    c = conv[2]
+    assert c["s_form"] == "adds.w" and c["verdict"] == "UNSAFE", c
+    assert [r["flag"] for r in c["reasons"]] == ["CY"], c["reasons"]
+    r = c["reasons"][0]
+    assert r["reader"] == 0x0800000C and r["may_preserve"] == [0x08000008], r
+    assert "shift amount is zero" in r["text"], r["text"]
+    # default: leaving the snippet counts as a possible read of OV too
+    assert [r["flag"] for r in conversion_check(res, flag_table(res))[2]["reasons"]] == ["CY", "OV"]
+    # the fault site is part of the output; an arithmetic fault site is part of S1
+    res2 = _result("add.w r0, r1, #1\nadd.w r2, r0, #1\n", 0x08000000)
+    assert s1(res2) == [0, 1], s1(res2)
+
+
 def _run_case(name):
     src, fault, model, opts, expect = CASES[name]
     got, _ = affected(src, fault, model, opts.get("regs", ""), opts.get("noalias", False))
@@ -405,7 +509,9 @@ if __name__ == "__main__":
     tests = ([("objdump_input", test_objdump_input),
               ("skip_closes_loop: in_loop flags", test_skip_closes_loop_in_loop),
               ("call: mem[?] at exit", test_call_exit_memory_unknown),
-              ("s_form classes", test_s_form_classes)]
+              ("s_form classes", test_s_form_classes),
+              ("flag semantics", test_flag_semantics),
+              ("conversion check + fault site", test_conversion_check_and_fault_site)]
              + [(n, globals()[f"test_{n}"]) for n in CASES])
     for n, fn in tests:
         try:
