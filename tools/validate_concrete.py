@@ -64,7 +64,13 @@ def snapshot(uc) -> dict:
     return s
 
 
-def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000) -> Run:
+DEFAULT_STUB = bytes.fromhex("4140" "7047")      # eors r1, r0 ; bx lr
+
+
+def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000,
+        corrupt_mem=False, stub=DEFAULT_STUB) -> Run:
+    """corrupt: registers XOR-ed with flip after the faulted instruction (data/regs);
+    corrupt_mem: also XOR the bytes the faulted instruction stored (data fault on a store)."""
     lo = min(i.addr for i in insns) & ~0xFFF
     hi = (max(i.end for i in insns) + 0xFFF) & ~0xFFF
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
@@ -74,7 +80,7 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000)
         uc.mem_map(STUB & ~0xFFF, 0x1000)
     for i in insns:
         uc.mem_write(i.addr, i.raw)
-    uc.mem_write(STUB, bytes.fromhex("4140" "7047"))       # eors r1, r0 ; bx lr
+    uc.mem_write(STUB, stub)
     uc.mem_map(RAM, RAM_SZ)
     uc.mem_write(RAM, init_ram)
     for n, v in init_regs.items():
@@ -130,9 +136,17 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000)
                         elif n in FLAGBIT:
                             uc.reg_write(A.UC_ARM_REG_XPSR,
                                          uc.reg_read(A.UC_ARM_REG_XPSR) ^ (1 << FLAGBIT[n]))
+                    stored = trace[-1][2] if trace and trace[-1][0] == f.addr else []
+                    if corrupt_mem:
+                        new = []
+                        for a, size, val in stored:
+                            bad = (val ^ flip) & ((1 << (8 * size)) - 1)
+                            uc.mem_write(a, bad.to_bytes(size, "little"))
+                            new.append((a, size, bad))
+                        stored = new
                     nxt = uc.reg_read(A.UC_ARM_REG_PC) & ~1
                     if trace and trace[-1][0] == f.addr:      # the faulted step's outputs
-                        trace[-1] = (f.addr, snapshot(uc), trace[-1][2])
+                        trace[-1] = (f.addr, snapshot(uc), stored)
                 if nxt in addrs:
                     uc.emu_start(nxt | 1, NEVER, count=max_steps)
     except UcError:
@@ -193,7 +207,8 @@ def _static(src, fault_addr, model, regs, noalias):
     res = run_slice(lifted, cfg, k, model, seed_regs, noalias)
     corrupt = ([n for n in res.seed_desc if not n.startswith("mem")] if model == "data"
                else list(seed_regs))
-    return insns, lifted, k, res, corrupt
+    corrupt_mem = model == "data" and any(n.startswith("mem") for n in res.seed_desc)
+    return insns, lifted, k, res, corrupt, corrupt_mem
 
 
 def _verdict(res, lifted, observed, exit_diff):
@@ -204,17 +219,19 @@ def _verdict(res, lifted, observed, exit_diff):
 
 
 def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_regs=None,
-                   mem_words=None, flip=0x5A5A, max_steps=2000):
-    """One concrete run pair from a chosen state. mem_words: {address: 32-bit value}."""
-    insns, lifted, k, res, corrupt = _static(src, fault_addr, model, regs, noalias)
+                   mem_words=None, flip=0x5A5A, max_steps=2000, stub_hex=None):
+    """One concrete run pair from a chosen state. mem_words: {address: 32-bit value};
+    stub_hex: Thumb code for the external callee at 0x08000800 (default eors r1, r0; bx lr)."""
+    insns, lifted, k, res, corrupt, corrupt_mem = _static(src, fault_addr, model, regs, noalias)
+    stub = bytes.fromhex(stub_hex) if stub_hex else DEFAULT_STUB
     init = {f"r{i}": 0 for i in range(13)}
     init.update(init_regs or {})
     init.setdefault("sp", RAM + RAM_SZ - 0x100)
     ram = bytearray(RAM_SZ)
     for a, v in (mem_words or {}).items():
         ram[a - RAM: a - RAM + 4] = (v & 0xFFFFFFFF).to_bytes(4, "little")
-    g = run(insns, init, bytes(ram), None, model, (), 0, max_steps)
-    f = run(insns, init, bytes(ram), k, model, corrupt, flip, max_steps)
+    g = run(insns, init, bytes(ram), None, model, (), 0, max_steps, stub=stub)
+    f = run(insns, init, bytes(ram), k, model, corrupt, flip, max_steps, corrupt_mem, stub)
     observed, exit_diff = compare(g, f, lifted, fault_addr)
     return _verdict(res, lifted, observed, exit_diff)
 
@@ -222,7 +239,7 @@ def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_r
 def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, seed=1,
           max_steps=2000):
     """Many run pairs from random states."""
-    insns, lifted, k, res, corrupt = _static(src, fault_addr, model, regs, noalias)
+    insns, lifted, k, res, corrupt, corrupt_mem = _static(src, fault_addr, model, regs, noalias)
     rng = random.Random(seed)
     observed: set[int] = set()
     exit_diff: set[str] = set()
@@ -238,7 +255,7 @@ def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, see
         ram = bytes(rng.randrange(256) if rng.random() < 0.7 else 0 for _ in range(RAM_SZ))
         flip = rng.choice([1 << rng.randrange(32), rng.getrandbits(32) | 1])
         g = run(insns, init, ram, None, model, (), 0, max_steps)
-        f = run(insns, init, ram, k, model, corrupt, flip, max_steps)
+        f = run(insns, init, ram, k, model, corrupt, flip, max_steps, corrupt_mem)
         o, e = compare(g, f, lifted, fault_addr)
         observed |= o
         exit_diff |= e

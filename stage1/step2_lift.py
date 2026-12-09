@@ -84,6 +84,11 @@ class Lifted:
     def is_decision(self) -> bool:
         return len(set(self.succs)) > 1
 
+    @property
+    def indirect(self) -> bool:
+        """Target comes from a register (bx r3, pop {pc}, tbb ...)."""
+        return self.kind in ("return", "branchind")
+
 
 _REG_CTX: pypcode.Context | None = None     # only used to read the register table; never reset
 
@@ -221,7 +226,16 @@ def _classify(L: Lifted) -> None:
     else:  # return, branchind: leave the snippet (indirect targets are not followed)
         L.succs = [None] + ([fall] if L.conditional else [])
 
-    # Ghidra issue #6568: flag-setting logical ops with an immediate/shift compute
-    # shift_carry but never commit it to CY. Hardware may overwrite C here.
+    # Ghidra issue #6568: flag-setting logical ops with a shifted register or a
+    # rotated immediate compute shift_carry but never write it to CY, while the
+    # hardware sets C = shifter carry-out. Keeping the old CY would lose taint
+    # (e.g. ANDS r1, r2, r0, LSL #1 with a corrupted r0[31]), so the missing write
+    # is appended. Checked against Unicorn in tests/test_concrete.py.
     sets_nz = "NG" in L.reg_writes or "ZR" in L.reg_writes
     L.sleigh_cy_suspect = sets_nz and shift_carry_computed and not cy_written
+    if L.sleigh_cy_suspect:
+        regs = register_map()
+        cy = V("register", *regs["CY"], "CY")
+        sc = V("register", *regs["shift_carry"], "shift_carry")
+        L.ops.append(Op("COPY", cy, (sc,)))
+        L.reg_writes.add("CY")

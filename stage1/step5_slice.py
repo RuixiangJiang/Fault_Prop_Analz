@@ -49,6 +49,7 @@ class SliceResult:
     exit_mem: list[str]
     rounds: int
     warnings: list[str] = field(default_factory=list)
+    cyclic: set[int] = field(default_factory=set)    # blocks on a loop, fault edges included
 
     def is_affected(self, k: int) -> bool:
         if k == self.fault_idx:
@@ -103,71 +104,102 @@ def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, for
 
 def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data",
               seed_regs: tuple[str, ...] = (), noalias: bool = False,
-              max_visits: int = 200000) -> SliceResult:
+              max_visits: int = 200000, entry_addrs: tuple[int, ...] = ()) -> SliceResult:
     if model not in ("data", "skip", "regs"):
         raise ValueError("model must be data, skip or regs")
     if model == "regs" and not seed_regs:
         raise ValueError("model 'regs' needs a register list")
-    cyclic_addrs = {lifted[k].insn.addr for b in cfg.cyclic for k in cfg.blocks[b]}
-    env = Env(cyclic_addrs, noalias)
     idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
+    Lf = lifted[fault_idx]
+    resolved: dict[int, tuple[frozenset, bool]] = {}
+    if entry_addrs:
+        cfg = CFG.build(lifted, resolved, entry_addrs)
+
+    # outer loop: rebuild the CFG whenever an indirect jump resolves to new targets
+    while True:
+        # dataflow successors; a skipped control transfer also falls through
+        succ = {b: list(ss) for b, ss in cfg.succ.items()}
+        fault_block = cfg.block_of[fault_idx]
+        skip_extra = None
+        if model == "skip" and Lf.kind in ("branch", "return", "branchind", "cbranch"):
+            ft = idx_of.get(Lf.insn.end)
+            skip_extra = [cfg.block_of[ft] if ft is not None else EXIT]
+            succ[fault_block] = list(dict.fromkeys(succ[fault_block] + skip_extra))
+        # loops of the graph the faulty run can take (a skip can close a loop)
+        cyclic = cfg.find_cyclic(succ)
+        cyclic_addrs = {lifted[k].insn.addr for b in cyclic for k in cfg.blocks[b]}
+        env = Env(cyclic_addrs, noalias)
+
+        # a faulted IT: its predicated instructions may run unconditionally and set flags
+        it_forced: dict[int, set[int]] = {}
+        post_taint: dict[int, tuple[str, ...]] = {}
+        if model in ("skip", "data") and Lf.insn.mnem.startswith("it"):
+            k = fault_idx + 1
+            while k < len(lifted) and k - fault_idx <= 4 and lifted[k].conditional:
+                it_forced[k] = {fault_idx}
+                k += 1
+            if it_forced:
+                post_taint[max(it_forced)] = FLAG_REGS
+
+        forced: dict[int, set[int]] = dict(it_forced)
+        rounds = 0
+        while True:
+            rounds += 1
+            effects, exit_state = _fixpoint(lifted, cfg, succ, env, fault_idx, model,
+                                            seed_regs, forced, post_taint, max_visits)
+            decisions = {k for k, e in effects.items() if e.decision_tainted}
+            new_forced: dict[int, set[int]] = {k: set(v) for k, v in it_forced.items()}
+            for d in sorted(decisions):
+                L = lifted[d]
+                b = cfg.block_of[d]
+                if cfg.blocks[b][-1] != d:
+                    continue
+                extra = list(skip_extra) if (d == fault_idx and skip_extra) else []
+                if L.indirect:
+                    extra.append(EXIT)          # a corrupted target can go anywhere
+                if len(set(succ[b]) | set(extra)) < 2:
+                    continue    # one successor: nothing inside the snippet depends on it
+                for rb in cfg.region(b, extra or None):
+                    for k in cfg.blocks[rb]:
+                        new_forced.setdefault(k, set()).add(d)
+            if new_forced == forced:
+                break
+            forced = new_forced
+
+        # constant targets of indirect jumps found by the dataflow (adr; orr #1; bx r3)
+        new_resolved = dict(resolved)
+        for k, e in effects.items():
+            if lifted[k].indirect and (e.ind_targets or e.ind_unknown):
+                old_t, old_u = new_resolved.get(k, (frozenset(), False))
+                inside = {t for t in e.ind_targets if t in idx_of}
+                unknown = old_u or e.ind_unknown or bool(e.ind_targets - inside)
+                new_resolved[k] = (old_t | frozenset(inside), unknown)
+        if new_resolved == resolved:
+            break
+        resolved = new_resolved
+        cfg = CFG.build(lifted, resolved, entry_addrs)
+
     warnings = list(cfg.warnings)
-    if cfg.block_of[fault_idx] in cfg.cyclic:
+    probe = State()                              # what the seed corrupts, for the report
+    exec_insn(Lf, probe, env, model, seed_regs)
+    seed_desc = probe.tainted_names() + sorted(fmt_loc(m) for m in probe.mem)
+    if cfg.block_of[fault_idx] not in cfg.reachable(succ):
+        warnings.append("the faulted instruction is not reachable from an entry point "
+                        "(first instruction, function symbols, --entry): nothing is affected")
+    elif cfg.block_of[fault_idx] in cyclic:
         warnings.append("faulted instruction is inside a loop: the fault is assumed "
                         "possible in any iteration")
-
-    # what the seed corrupts, for the report
-    probe = State()
-    exec_insn(lifted[fault_idx], probe, env, model, seed_regs)
-    seed_desc = probe.tainted_names() + sorted(fmt_loc(m) for m in probe.mem)
-
-    # dataflow successors; a skipped control transfer also falls through
-    succ = {b: list(ss) for b, ss in cfg.succ.items()}
-    fault_block = cfg.block_of[fault_idx]
-    Lf = lifted[fault_idx]
-    skip_extra = None
-    if model == "skip" and Lf.kind in ("branch", "return", "branchind", "cbranch"):
-        ft = idx_of.get(Lf.insn.end)
-        skip_extra = [cfg.block_of[ft] if ft is not None else EXIT]
-        succ[fault_block] = list(dict.fromkeys(succ[fault_block] + skip_extra))
-
-    # a faulted IT: its predicated instructions may run unconditionally and set flags
-    it_forced: dict[int, set[int]] = {}
-    post_taint: dict[int, tuple[str, ...]] = {}
-    if model in ("skip", "data") and Lf.insn.mnem.startswith("it"):
-        k = fault_idx + 1
-        while k < len(lifted) and k - fault_idx <= 4 and lifted[k].conditional:
-            it_forced[k] = {fault_idx}
-            k += 1
-        if it_forced:
-            post_taint[max(it_forced)] = FLAG_REGS
-
-    forced: dict[int, set[int]] = dict(it_forced)
-    rounds = 0
-    while True:
-        rounds += 1
-        effects, exit_state = _fixpoint(lifted, cfg, succ, env, fault_idx, model, seed_regs,
-                                        forced, post_taint, max_visits)
-        decisions = {k for k, e in effects.items() if e.decision_tainted}
-        new_forced: dict[int, set[int]] = {k: set(v) for k, v in it_forced.items()}
-        for d in sorted(decisions):
-            L = lifted[d]
-            b = cfg.block_of[d]
-            extra = skip_extra if d == fault_idx else None
-            if cfg.blocks[b][-1] != d or not (L.is_decision or extra):
-                continue        # one successor: nothing inside the snippet depends on it
-            for rb in cfg.region(b, extra):
-                for k in cfg.blocks[rb]:
-                    new_forced.setdefault(k, set()).add(d)
-        if new_forced == forced:
-            break
-        forced = new_forced
+    for k, (targets, unknown) in sorted(resolved.items()):
+        if targets:
+            warnings.append(f"indirect jump at {lifted[k].insn.addr:#x} resolved to "
+                            + ", ".join(f"{t:#x}" for t in sorted(targets))
+                            + (" (and unknown targets)" if unknown else ""))
+    if any(L.sleigh_cy_suspect for L in lifted):
+        warnings.append("SLEIGH omits the C update of some flag-setting instructions with a "
+                        "shifted register or rotated immediate (Ghidra issue #6568); the "
+                        "missing CY = shifter-carry write was added. Marked '*' below.")
 
     exit_regs = exit_state.tainted_names() if exit_state else []
     exit_mem = sorted(fmt_loc(m) for m in exit_state.mem) if exit_state else []
-    if any(lifted[k].sleigh_cy_suspect for k in range(len(lifted))):
-        warnings.append("some flag-setting instructions compute a shifter carry that "
-                        "SLEIGH does not write to CY (Ghidra issue #6568); Stage 1 keeps "
-                        "CY's previous taint there (over-approximation). Marked '*' below.")
     return SliceResult(lifted, cfg, fault_idx, model, seed_regs, noalias, effects, forced,
-                       decisions, seed_desc, exit_regs, exit_mem, rounds, warnings)
+                       decisions, seed_desc, exit_regs, exit_mem, rounds, warnings, cyclic)

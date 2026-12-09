@@ -184,6 +184,30 @@ class Env:
         return a not in self.cyclic_addrs
 
 
+def rel(x: int, y: int) -> int:
+    """x - y as a signed 32-bit number (offsets wrap: [r4, #-2] is r4 + 0xfffffffe)."""
+    return ((x - y + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
+
+
+def overlap(a: Loc, b: Loc) -> bool:
+    d = rel(b.off, a.off)                      # b starts d bytes after a
+    return -b.size < d < a.size
+
+
+def subtract(m: Loc, cut: Loc) -> list[Loc]:
+    """Parts of m not covered by cut (same base, known offsets)."""
+    start = rel(m.off, cut.off)                # m = [start, start+size) relative to cut
+    end = start + m.size
+    if end <= 0 or start >= cut.size:
+        return [m]
+    out = []
+    if start < 0:
+        out.append(Loc(m.base, m.off, -start))
+    if end > cut.size:
+        out.append(Loc(m.base, (cut.off + cut.size) & 0xFFFFFFFF, end - cut.size))
+    return out
+
+
 def may_alias(a: Loc, b: Loc, env: Env) -> bool:
     """Can two golden locations overlap?
 
@@ -205,7 +229,7 @@ def may_alias(a: Loc, b: Loc, env: Env) -> bool:
             return True
         if not all(env.single_root(r) for r in a.base):
             return True
-        return a.off < b.off + b.size and b.off < a.off + a.size
+        return overlap(a, b)
     if not env.noalias or not a.base or not b.base:
         return True
     if not all(r.endswith("@in") for r in a.base | b.base):
@@ -317,6 +341,12 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
     return AV(base, None)
 
 
+# op(x, x) is a constant whatever x is, in the golden and the faulty run alike
+SELF_IDENTITY = {"INT_XOR": 0, "INT_SUB": 0, "BOOL_XOR": 0, "INT_NOTEQUAL": 0,
+                 "INT_LESS": 0, "INT_SLESS": 0, "INT_SBORROW": 0,
+                 "INT_EQUAL": 1, "INT_LESSEQUAL": 1, "INT_SLESSEQUAL": 1}
+
+
 def decided_by_clean_const(oc: str, ins: list[tuple[bool, AV]], out_size: int) -> bool:
     """True if a clean operand alone fixes the result (AND/MULT with 0, OR with all
     ones, BOOL_OR with true). A clean operand has its golden value in the faulty run
@@ -341,6 +371,8 @@ class Effect:
     reads_tainted: set[str] = field(default_factory=set)   # tainted architectural inputs
     arch_writes: set[str] = field(default_factory=set)
     mem_writes: list[Loc] = field(default_factory=list)
+    ind_targets: set[int] = field(default_factory=set)   # constant golden targets (bx r3)
+    ind_unknown: bool = False                            # some visit had a non-constant target
     out_tainted: bool = False        # some architectural output may differ
     decision_tainted: bool = False   # its control decision may differ
     call_tainted: bool = False       # a call whose inputs may differ
@@ -348,6 +380,8 @@ class Effect:
     def merge(self, o: "Effect") -> None:
         self.reads_tainted |= o.reads_tainted
         self.arch_writes |= o.arch_writes
+        self.ind_targets |= o.ind_targets
+        self.ind_unknown |= o.ind_unknown
         self.out_tainted |= o.out_tainted
         self.decision_tainted |= o.decision_tainted
         self.call_tainted |= o.call_tainted
@@ -379,6 +413,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
     trace: list[dict] = []
     cur: list[tuple] = []            # reads of the op being executed: (space, start, size, tainted, label)
     why: set[str] = set()
+    vid: dict[tuple, object] = {}    # value identity of varnodes written in this insn
 
     def implicit() -> bool:
         return cond["mode"] and cond["taint"]
@@ -443,10 +478,13 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             st.mem.add(loc)
             eff.out_tainted = True
         elif not cond["mode"] and is_must(loc, env):
-            st.mem.difference_update({
-                m for m in st.mem
-                if m.base == loc.base and m.off is not None
-                and loc.off <= m.off and m.off + m.size <= loc.off + loc.size})
+            # a clean store overwrites exactly its bytes: keep the rest of any
+            # tainted location it partially covers (str 4 bytes, then strb 1 byte)
+            hit = [m for m in st.mem if m.base == loc.base and m.off is not None
+                   and overlap(m, loc)]
+            for m in hit:
+                st.mem.discard(m)
+                st.mem.update(subtract(m, loc))
 
     def wr(v: V, t: bool, val: AV) -> None:
         weak = cond["mode"]
@@ -487,7 +525,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
 
     def call_effect(target_t: bool) -> None:
         tainted_args = [n for n in ARG_REGS if st.reg_tainted(reg_vn(n))]
-        tin = target_t or bool(tainted_args) or bool(st.mem)
+        tin = target_t or bool(tainted_args) or bool(st.mem) or force or implicit()
         if tin:
             why.update(tainted_args)
             if st.mem:
@@ -501,9 +539,27 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             st.mem.add(TOP)
             eff.call_tainted = True
 
+    def ident(v: V):
+        """Same id => same value in the faulty run too."""
+        if v.space == "const":
+            return ("c", v.offset)
+        key = (v.space, v.offset, v.size)
+        if key in vid:
+            return vid[key]
+        if v.space == "register" and not any(b in wrote for b in range(v.offset, v.offset + v.size)):
+            return ("in",) + key               # register as it was at instruction start
+        return ("?", key, len(trace))          # unknown: never equal to anything else
+
     for i, op in enumerate(L.ops):
         oc = op.opcode
         cur.clear()
+        if op.out is not None:
+            same_in = len(op.ins) == 2 and ident(op.ins[0]) == ident(op.ins[1])
+            copy_id = ident(op.ins[0]) if oc == "COPY" else None
+            okey = (op.out.space, op.out.offset, op.out.size)
+            for k in [k for k in vid if k[0] == okey[0] and k[1] < okey[1] + okey[2]
+                      and okey[1] < k[1] + k[2]]:
+                del vid[k]
         if oc == "LOAD":
             at, aval = rd(op.ins[1])
             loc = Loc(aval.base, aval.off, op.out.size)
@@ -526,7 +582,11 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
         elif oc == "BRANCH":
             eff.decision_tainted |= implicit()
         elif oc in ("BRANCHIND", "RETURN"):
-            t, _ = rd(op.ins[0])
+            t, tv = rd(op.ins[0])
+            if not tv.base and tv.off is not None:
+                eff.ind_targets.add(tv.off & ~1)
+            else:
+                eff.ind_unknown = True
             trace.append({"sink": t, "reads": list(cur)})
             eff.decision_tainted |= t or implicit()
         elif oc in ("CALL", "CALLIND"):
@@ -545,7 +605,11 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             if op.out is not None:
                 val = evaluate(oc, [a for _, a in ins], [v.size for v in op.ins], op.out.size)
                 t = any(t for t, _ in ins) and not decided_by_clean_const(oc, ins, op.out.size)
+                if same_in and oc in SELF_IDENTITY:
+                    t, val = False, AV(EMPTY, SELF_IDENTITY[oc])
                 wr(op.out, t, val)
+                if oc == "COPY" and not cond["mode"]:      # a predicated copy may not happen
+                    vid[okey] = copy_id
 
     # ---- why: walk the op trace backwards from tainted sinks and final arch writes
     needed: set[tuple[str, int]] = set()
@@ -572,6 +636,12 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
                 else:
                     needed.update((sp, b) for b in range(start, start + size))
     eff.reads_tainted |= why
+
+    # inside a control region the instruction may or may not run at all, so if it
+    # transfers control (beq inside a skipped IT, a nested branch) that decision
+    # differs as well
+    if force and (L.succs != [L.insn.end] or L.kind == "callind"):
+        eff.decision_tainted = True
 
     # ---- fault seeding (applied after the golden execution of the faulted insn)
     if seed in ("data", "skip") and not data_seed:

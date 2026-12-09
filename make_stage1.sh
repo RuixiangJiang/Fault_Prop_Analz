@@ -4,8 +4,8 @@
 #
 #   bash make_stage1.sh
 #   python3 -m pip install -r requirements.txt      # pypcode (+ unicorn, optional)
-#   python3 tests/test_stage1.py                      # 22 static regression cases
-#   python3 tests/test_concrete.py                    # concrete checks (needs unicorn)
+#   python3 tests/test_stage1.py                      # 35 static regression checks
+#   python3 tests/test_concrete.py                    # 43 concrete checks (needs unicorn)
 #   python3 stage1_cli.py examples/example1.s --fault 0x08000480
 set -euo pipefail
 mkdir -p stage1 tests tools examples
@@ -307,6 +307,8 @@ def assemble_plain(text: str, base: int | None = None,
               f"{len(insns)} instructions", file=sys.stderr)
     for ins, ua in zip(insns, user_addr_list):
         ins.user_addr = ua
+    for ins in insns:
+        ins.func = None      # labels in plain assembly are labels, not function entry points
     bad = [(i, i.user_addr) for i in insns if i.user_addr is not None and i.user_addr != i.addr]
     if bad:
         first = bad[0]
@@ -431,6 +433,11 @@ class Lifted:
     @property
     def is_decision(self) -> bool:
         return len(set(self.succs)) > 1
+
+    @property
+    def indirect(self) -> bool:
+        """Target comes from a register (bx r3, pop {pc}, tbb ...)."""
+        return self.kind in ("return", "branchind")
 
 
 _REG_CTX: pypcode.Context | None = None     # only used to read the register table; never reset
@@ -569,10 +576,19 @@ def _classify(L: Lifted) -> None:
     else:  # return, branchind: leave the snippet (indirect targets are not followed)
         L.succs = [None] + ([fall] if L.conditional else [])
 
-    # Ghidra issue #6568: flag-setting logical ops with an immediate/shift compute
-    # shift_carry but never commit it to CY. Hardware may overwrite C here.
+    # Ghidra issue #6568: flag-setting logical ops with a shifted register or a
+    # rotated immediate compute shift_carry but never write it to CY, while the
+    # hardware sets C = shifter carry-out. Keeping the old CY would lose taint
+    # (e.g. ANDS r1, r2, r0, LSL #1 with a corrupted r0[31]), so the missing write
+    # is appended. Checked against Unicorn in tests/test_concrete.py.
     sets_nz = "NG" in L.reg_writes or "ZR" in L.reg_writes
     L.sleigh_cy_suspect = sets_nz and shift_carry_computed and not cy_written
+    if L.sleigh_cy_suspect:
+        regs = register_map()
+        cy = V("register", *regs["CY"], "CY")
+        sc = V("register", *regs["shift_carry"], "shift_carry")
+        L.ops.append(Op("COPY", cy, (sc,)))
+        L.reg_writes.add("CY")
 STAGE1_EOF
 
 cat > stage1/step3_cfg.py <<'STAGE1_EOF'
@@ -582,8 +598,15 @@ Blocks are maximal straight-line runs. A block ends after any instruction with
 more than one successor or a non-fallthrough successor, and a new block starts at
 every branch target inside the snippet and after every gap (literal pool).
 
-EXIT (= -1) stands for "leaves the snippet": returns, indirect jumps, branches to
-addresses outside the snippet, and falling off the end.
+EXIT (= -1) stands for "leaves the snippet": returns, indirect jumps whose target
+is unknown, branches to addresses outside the snippet, and falling off the end.
+An indirect jump whose target the dataflow resolves to a constant (adr + orr +
+bx r3) gets that target as an edge; step 5 rebuilds the CFG when it finds one.
+
+Entry points: the first instruction, every symbol in objdump input that no branch
+inside the snippet targets (a targeted symbol is a loop/join label), and any
+address passed with --entry. Labels in plain-assembly input are never entries.
+Code not reachable from an entry is not analysed (a fault there affects nothing).
 
 Also computed:
     cyclic       blocks that lie on a loop (strongly connected, or self-loop);
@@ -610,14 +633,27 @@ class CFG:
     succ: dict[int, list[int]] = field(default_factory=dict)
     pred: dict[int, list[int]] = field(default_factory=dict)
     cyclic: set[int] = field(default_factory=set)
+    entry_blocks: list[int] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     # ------------------------------------------------------------------ build
     @classmethod
-    def build(cls, lifted: list[Lifted]) -> "CFG":
+    def build(cls, lifted: list[Lifted],
+              resolved: dict[int, tuple[frozenset, bool]] | None = None,
+              entry_addrs: tuple[int, ...] = ()) -> "CFG":
+        """resolved: {insn idx: (constant targets, also-unknown?)} for indirect jumps."""
         g = cls(lifted)
         idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
         n = len(lifted)
+        resolved = resolved or {}
+
+        def succs_of(k):
+            L = lifted[k]
+            if L.indirect and k in resolved:
+                targets, unknown = resolved[k]
+                return (sorted(targets) + ([None] if unknown else [])
+                        + ([L.insn.end] if L.conditional else []))
+            return L.succs
 
         def target_idx(addr):
             if addr is None:
@@ -633,12 +669,26 @@ class CFG:
         for k, L in enumerate(lifted):
             if k + 1 < n and lifted[k + 1].insn.addr != L.insn.end:
                 leaders.add(k + 1)                       # gap
-            if L.succs != [L.insn.end] and k + 1 < n:
+            if succs_of(k) != [L.insn.end] and k + 1 < n:
                 leaders.add(k + 1)                       # after any control transfer
-            for a in L.succs:
+            for a in succs_of(k):
                 t = target_idx(a)
                 if t is not None and a != L.insn.end:
                     leaders.add(t)                       # branch target
+
+        # function symbols in objdump input are entries, unless a branch inside the
+        # snippet jumps there (then it is a loop/join label of hand-written assembly)
+        branch_targets = {t for L in lifted if L.kind in ("branch", "cbranch") for t in L.targets}
+        entry_idx = {0}
+        entry_idx |= {k for k in range(1, n) if lifted[k].insn.func is not None
+                      and lifted[k].insn.func != lifted[k - 1].insn.func
+                      and lifted[k].insn.addr not in branch_targets}
+        for a in entry_addrs:
+            if a & ~1 in idx_of:
+                entry_idx.add(idx_of[a & ~1])
+            else:
+                g.warnings.append(f"--entry {a:#x} is not an instruction address")
+        leaders |= entry_idx
 
         cur: list[int] = []
         for k in range(n):
@@ -652,10 +702,11 @@ class CFG:
             for k in blk:
                 g.block_of[k] = b
 
+        g.entry_blocks = sorted({g.block_of[k] for k in entry_idx})
         for b, blk in enumerate(g.blocks):
             last = lifted[blk[-1]]
             outs: list[int] = []
-            for a in last.succs:
+            for a in succs_of(blk[-1]):
                 t = target_idx(a)
                 if t is None:
                     if a is not None and a == last.insn.end and blk[-1] + 1 < n:
@@ -669,11 +720,14 @@ class CFG:
             for s in ss:
                 if s != EXIT:
                     g.pred[s].append(b)
-        g.cyclic = g._find_cyclic()
+        g.cyclic = g.find_cyclic()
         return g
 
     # ------------------------------------------------------------------ loops
-    def _find_cyclic(self) -> set[int]:
+    def find_cyclic(self, succ: dict[int, list[int]] | None = None) -> set[int]:
+        """Blocks on a cycle of `succ` (default: the CFG; step 5 passes the graph
+        with fault-induced edges, e.g. a skipped branch that falls into a loop)."""
+        succ = succ if succ is not None else self.succ
         index, low, onstack, stack, out = {}, {}, set(), [], set()
         counter = [0]
 
@@ -682,7 +736,7 @@ class CFG:
             counter[0] += 1
             stack.append(v)
             onstack.add(v)
-            for w in self.succ[v]:
+            for w in succ[v]:
                 if w == EXIT:
                     continue
                 if w not in index:
@@ -698,7 +752,7 @@ class CFG:
                     comp.append(w)
                     if w == v:
                         break
-                if len(comp) > 1 or v in self.succ[v]:
+                if len(comp) > 1 or v in succ[v]:
                     out.update(comp)
 
         import sys
@@ -766,8 +820,18 @@ class CFG:
 
     # ------------------------------------------------------------------ helpers
     def entries(self) -> list[int]:
-        """Block 0 plus any block with no predecessor inside the snippet."""
-        return [b for b in range(len(self.blocks)) if b == 0 or not self.pred[b]]
+        return list(self.entry_blocks)
+
+    def reachable(self, succ: dict[int, list[int]] | None = None) -> set[int]:
+        succ = succ if succ is not None else self.succ
+        seen, stack = set(), list(self.entry_blocks)
+        while stack:
+            b = stack.pop()
+            if b in seen or b == EXIT:
+                continue
+            seen.add(b)
+            stack.extend(succ[b])
+        return seen
 
     def rpo(self) -> list[int]:
         seen, order = set(), []
@@ -975,6 +1039,30 @@ class Env:
         return a not in self.cyclic_addrs
 
 
+def rel(x: int, y: int) -> int:
+    """x - y as a signed 32-bit number (offsets wrap: [r4, #-2] is r4 + 0xfffffffe)."""
+    return ((x - y + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
+
+
+def overlap(a: Loc, b: Loc) -> bool:
+    d = rel(b.off, a.off)                      # b starts d bytes after a
+    return -b.size < d < a.size
+
+
+def subtract(m: Loc, cut: Loc) -> list[Loc]:
+    """Parts of m not covered by cut (same base, known offsets)."""
+    start = rel(m.off, cut.off)                # m = [start, start+size) relative to cut
+    end = start + m.size
+    if end <= 0 or start >= cut.size:
+        return [m]
+    out = []
+    if start < 0:
+        out.append(Loc(m.base, m.off, -start))
+    if end > cut.size:
+        out.append(Loc(m.base, (cut.off + cut.size) & 0xFFFFFFFF, end - cut.size))
+    return out
+
+
 def may_alias(a: Loc, b: Loc, env: Env) -> bool:
     """Can two golden locations overlap?
 
@@ -996,7 +1084,7 @@ def may_alias(a: Loc, b: Loc, env: Env) -> bool:
             return True
         if not all(env.single_root(r) for r in a.base):
             return True
-        return a.off < b.off + b.size and b.off < a.off + a.size
+        return overlap(a, b)
     if not env.noalias or not a.base or not b.base:
         return True
     if not all(r.endswith("@in") for r in a.base | b.base):
@@ -1108,6 +1196,12 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
     return AV(base, None)
 
 
+# op(x, x) is a constant whatever x is, in the golden and the faulty run alike
+SELF_IDENTITY = {"INT_XOR": 0, "INT_SUB": 0, "BOOL_XOR": 0, "INT_NOTEQUAL": 0,
+                 "INT_LESS": 0, "INT_SLESS": 0, "INT_SBORROW": 0,
+                 "INT_EQUAL": 1, "INT_LESSEQUAL": 1, "INT_SLESSEQUAL": 1}
+
+
 def decided_by_clean_const(oc: str, ins: list[tuple[bool, AV]], out_size: int) -> bool:
     """True if a clean operand alone fixes the result (AND/MULT with 0, OR with all
     ones, BOOL_OR with true). A clean operand has its golden value in the faulty run
@@ -1132,6 +1226,8 @@ class Effect:
     reads_tainted: set[str] = field(default_factory=set)   # tainted architectural inputs
     arch_writes: set[str] = field(default_factory=set)
     mem_writes: list[Loc] = field(default_factory=list)
+    ind_targets: set[int] = field(default_factory=set)   # constant golden targets (bx r3)
+    ind_unknown: bool = False                            # some visit had a non-constant target
     out_tainted: bool = False        # some architectural output may differ
     decision_tainted: bool = False   # its control decision may differ
     call_tainted: bool = False       # a call whose inputs may differ
@@ -1139,6 +1235,8 @@ class Effect:
     def merge(self, o: "Effect") -> None:
         self.reads_tainted |= o.reads_tainted
         self.arch_writes |= o.arch_writes
+        self.ind_targets |= o.ind_targets
+        self.ind_unknown |= o.ind_unknown
         self.out_tainted |= o.out_tainted
         self.decision_tainted |= o.decision_tainted
         self.call_tainted |= o.call_tainted
@@ -1170,6 +1268,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
     trace: list[dict] = []
     cur: list[tuple] = []            # reads of the op being executed: (space, start, size, tainted, label)
     why: set[str] = set()
+    vid: dict[tuple, object] = {}    # value identity of varnodes written in this insn
 
     def implicit() -> bool:
         return cond["mode"] and cond["taint"]
@@ -1234,10 +1333,13 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             st.mem.add(loc)
             eff.out_tainted = True
         elif not cond["mode"] and is_must(loc, env):
-            st.mem.difference_update({
-                m for m in st.mem
-                if m.base == loc.base and m.off is not None
-                and loc.off <= m.off and m.off + m.size <= loc.off + loc.size})
+            # a clean store overwrites exactly its bytes: keep the rest of any
+            # tainted location it partially covers (str 4 bytes, then strb 1 byte)
+            hit = [m for m in st.mem if m.base == loc.base and m.off is not None
+                   and overlap(m, loc)]
+            for m in hit:
+                st.mem.discard(m)
+                st.mem.update(subtract(m, loc))
 
     def wr(v: V, t: bool, val: AV) -> None:
         weak = cond["mode"]
@@ -1278,7 +1380,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
 
     def call_effect(target_t: bool) -> None:
         tainted_args = [n for n in ARG_REGS if st.reg_tainted(reg_vn(n))]
-        tin = target_t or bool(tainted_args) or bool(st.mem)
+        tin = target_t or bool(tainted_args) or bool(st.mem) or force or implicit()
         if tin:
             why.update(tainted_args)
             if st.mem:
@@ -1292,9 +1394,27 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             st.mem.add(TOP)
             eff.call_tainted = True
 
+    def ident(v: V):
+        """Same id => same value in the faulty run too."""
+        if v.space == "const":
+            return ("c", v.offset)
+        key = (v.space, v.offset, v.size)
+        if key in vid:
+            return vid[key]
+        if v.space == "register" and not any(b in wrote for b in range(v.offset, v.offset + v.size)):
+            return ("in",) + key               # register as it was at instruction start
+        return ("?", key, len(trace))          # unknown: never equal to anything else
+
     for i, op in enumerate(L.ops):
         oc = op.opcode
         cur.clear()
+        if op.out is not None:
+            same_in = len(op.ins) == 2 and ident(op.ins[0]) == ident(op.ins[1])
+            copy_id = ident(op.ins[0]) if oc == "COPY" else None
+            okey = (op.out.space, op.out.offset, op.out.size)
+            for k in [k for k in vid if k[0] == okey[0] and k[1] < okey[1] + okey[2]
+                      and okey[1] < k[1] + k[2]]:
+                del vid[k]
         if oc == "LOAD":
             at, aval = rd(op.ins[1])
             loc = Loc(aval.base, aval.off, op.out.size)
@@ -1317,7 +1437,11 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
         elif oc == "BRANCH":
             eff.decision_tainted |= implicit()
         elif oc in ("BRANCHIND", "RETURN"):
-            t, _ = rd(op.ins[0])
+            t, tv = rd(op.ins[0])
+            if not tv.base and tv.off is not None:
+                eff.ind_targets.add(tv.off & ~1)
+            else:
+                eff.ind_unknown = True
             trace.append({"sink": t, "reads": list(cur)})
             eff.decision_tainted |= t or implicit()
         elif oc in ("CALL", "CALLIND"):
@@ -1336,7 +1460,11 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             if op.out is not None:
                 val = evaluate(oc, [a for _, a in ins], [v.size for v in op.ins], op.out.size)
                 t = any(t for t, _ in ins) and not decided_by_clean_const(oc, ins, op.out.size)
+                if same_in and oc in SELF_IDENTITY:
+                    t, val = False, AV(EMPTY, SELF_IDENTITY[oc])
                 wr(op.out, t, val)
+                if oc == "COPY" and not cond["mode"]:      # a predicated copy may not happen
+                    vid[okey] = copy_id
 
     # ---- why: walk the op trace backwards from tainted sinks and final arch writes
     needed: set[tuple[str, int]] = set()
@@ -1363,6 +1491,12 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
                 else:
                     needed.update((sp, b) for b in range(start, start + size))
     eff.reads_tainted |= why
+
+    # inside a control region the instruction may or may not run at all, so if it
+    # transfers control (beq inside a skipped IT, a nested branch) that decision
+    # differs as well
+    if force and (L.succs != [L.insn.end] or L.kind == "callind"):
+        eff.decision_tainted = True
 
     # ---- fault seeding (applied after the golden execution of the faulted insn)
     if seed in ("data", "skip") and not data_seed:
@@ -1454,6 +1588,7 @@ class SliceResult:
     exit_mem: list[str]
     rounds: int
     warnings: list[str] = field(default_factory=list)
+    cyclic: set[int] = field(default_factory=set)    # blocks on a loop, fault edges included
 
     def is_affected(self, k: int) -> bool:
         if k == self.fault_idx:
@@ -1508,74 +1643,105 @@ def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, for
 
 def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data",
               seed_regs: tuple[str, ...] = (), noalias: bool = False,
-              max_visits: int = 200000) -> SliceResult:
+              max_visits: int = 200000, entry_addrs: tuple[int, ...] = ()) -> SliceResult:
     if model not in ("data", "skip", "regs"):
         raise ValueError("model must be data, skip or regs")
     if model == "regs" and not seed_regs:
         raise ValueError("model 'regs' needs a register list")
-    cyclic_addrs = {lifted[k].insn.addr for b in cfg.cyclic for k in cfg.blocks[b]}
-    env = Env(cyclic_addrs, noalias)
     idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
+    Lf = lifted[fault_idx]
+    resolved: dict[int, tuple[frozenset, bool]] = {}
+    if entry_addrs:
+        cfg = CFG.build(lifted, resolved, entry_addrs)
+
+    # outer loop: rebuild the CFG whenever an indirect jump resolves to new targets
+    while True:
+        # dataflow successors; a skipped control transfer also falls through
+        succ = {b: list(ss) for b, ss in cfg.succ.items()}
+        fault_block = cfg.block_of[fault_idx]
+        skip_extra = None
+        if model == "skip" and Lf.kind in ("branch", "return", "branchind", "cbranch"):
+            ft = idx_of.get(Lf.insn.end)
+            skip_extra = [cfg.block_of[ft] if ft is not None else EXIT]
+            succ[fault_block] = list(dict.fromkeys(succ[fault_block] + skip_extra))
+        # loops of the graph the faulty run can take (a skip can close a loop)
+        cyclic = cfg.find_cyclic(succ)
+        cyclic_addrs = {lifted[k].insn.addr for b in cyclic for k in cfg.blocks[b]}
+        env = Env(cyclic_addrs, noalias)
+
+        # a faulted IT: its predicated instructions may run unconditionally and set flags
+        it_forced: dict[int, set[int]] = {}
+        post_taint: dict[int, tuple[str, ...]] = {}
+        if model in ("skip", "data") and Lf.insn.mnem.startswith("it"):
+            k = fault_idx + 1
+            while k < len(lifted) and k - fault_idx <= 4 and lifted[k].conditional:
+                it_forced[k] = {fault_idx}
+                k += 1
+            if it_forced:
+                post_taint[max(it_forced)] = FLAG_REGS
+
+        forced: dict[int, set[int]] = dict(it_forced)
+        rounds = 0
+        while True:
+            rounds += 1
+            effects, exit_state = _fixpoint(lifted, cfg, succ, env, fault_idx, model,
+                                            seed_regs, forced, post_taint, max_visits)
+            decisions = {k for k, e in effects.items() if e.decision_tainted}
+            new_forced: dict[int, set[int]] = {k: set(v) for k, v in it_forced.items()}
+            for d in sorted(decisions):
+                L = lifted[d]
+                b = cfg.block_of[d]
+                if cfg.blocks[b][-1] != d:
+                    continue
+                extra = list(skip_extra) if (d == fault_idx and skip_extra) else []
+                if L.indirect:
+                    extra.append(EXIT)          # a corrupted target can go anywhere
+                if len(set(succ[b]) | set(extra)) < 2:
+                    continue    # one successor: nothing inside the snippet depends on it
+                for rb in cfg.region(b, extra or None):
+                    for k in cfg.blocks[rb]:
+                        new_forced.setdefault(k, set()).add(d)
+            if new_forced == forced:
+                break
+            forced = new_forced
+
+        # constant targets of indirect jumps found by the dataflow (adr; orr #1; bx r3)
+        new_resolved = dict(resolved)
+        for k, e in effects.items():
+            if lifted[k].indirect and (e.ind_targets or e.ind_unknown):
+                old_t, old_u = new_resolved.get(k, (frozenset(), False))
+                inside = {t for t in e.ind_targets if t in idx_of}
+                unknown = old_u or e.ind_unknown or bool(e.ind_targets - inside)
+                new_resolved[k] = (old_t | frozenset(inside), unknown)
+        if new_resolved == resolved:
+            break
+        resolved = new_resolved
+        cfg = CFG.build(lifted, resolved, entry_addrs)
+
     warnings = list(cfg.warnings)
-    if cfg.block_of[fault_idx] in cfg.cyclic:
+    probe = State()                              # what the seed corrupts, for the report
+    exec_insn(Lf, probe, env, model, seed_regs)
+    seed_desc = probe.tainted_names() + sorted(fmt_loc(m) for m in probe.mem)
+    if cfg.block_of[fault_idx] not in cfg.reachable(succ):
+        warnings.append("the faulted instruction is not reachable from an entry point "
+                        "(first instruction, function symbols, --entry): nothing is affected")
+    elif cfg.block_of[fault_idx] in cyclic:
         warnings.append("faulted instruction is inside a loop: the fault is assumed "
                         "possible in any iteration")
-
-    # what the seed corrupts, for the report
-    probe = State()
-    exec_insn(lifted[fault_idx], probe, env, model, seed_regs)
-    seed_desc = probe.tainted_names() + sorted(fmt_loc(m) for m in probe.mem)
-
-    # dataflow successors; a skipped control transfer also falls through
-    succ = {b: list(ss) for b, ss in cfg.succ.items()}
-    fault_block = cfg.block_of[fault_idx]
-    Lf = lifted[fault_idx]
-    skip_extra = None
-    if model == "skip" and Lf.kind in ("branch", "return", "branchind", "cbranch"):
-        ft = idx_of.get(Lf.insn.end)
-        skip_extra = [cfg.block_of[ft] if ft is not None else EXIT]
-        succ[fault_block] = list(dict.fromkeys(succ[fault_block] + skip_extra))
-
-    # a faulted IT: its predicated instructions may run unconditionally and set flags
-    it_forced: dict[int, set[int]] = {}
-    post_taint: dict[int, tuple[str, ...]] = {}
-    if model in ("skip", "data") and Lf.insn.mnem.startswith("it"):
-        k = fault_idx + 1
-        while k < len(lifted) and k - fault_idx <= 4 and lifted[k].conditional:
-            it_forced[k] = {fault_idx}
-            k += 1
-        if it_forced:
-            post_taint[max(it_forced)] = FLAG_REGS
-
-    forced: dict[int, set[int]] = dict(it_forced)
-    rounds = 0
-    while True:
-        rounds += 1
-        effects, exit_state = _fixpoint(lifted, cfg, succ, env, fault_idx, model, seed_regs,
-                                        forced, post_taint, max_visits)
-        decisions = {k for k, e in effects.items() if e.decision_tainted}
-        new_forced: dict[int, set[int]] = {k: set(v) for k, v in it_forced.items()}
-        for d in sorted(decisions):
-            L = lifted[d]
-            b = cfg.block_of[d]
-            extra = skip_extra if d == fault_idx else None
-            if cfg.blocks[b][-1] != d or not (L.is_decision or extra):
-                continue        # one successor: nothing inside the snippet depends on it
-            for rb in cfg.region(b, extra):
-                for k in cfg.blocks[rb]:
-                    new_forced.setdefault(k, set()).add(d)
-        if new_forced == forced:
-            break
-        forced = new_forced
+    for k, (targets, unknown) in sorted(resolved.items()):
+        if targets:
+            warnings.append(f"indirect jump at {lifted[k].insn.addr:#x} resolved to "
+                            + ", ".join(f"{t:#x}" for t in sorted(targets))
+                            + (" (and unknown targets)" if unknown else ""))
+    if any(L.sleigh_cy_suspect for L in lifted):
+        warnings.append("SLEIGH omits the C update of some flag-setting instructions with a "
+                        "shifted register or rotated immediate (Ghidra issue #6568); the "
+                        "missing CY = shifter-carry write was added. Marked '*' below.")
 
     exit_regs = exit_state.tainted_names() if exit_state else []
     exit_mem = sorted(fmt_loc(m) for m in exit_state.mem) if exit_state else []
-    if any(lifted[k].sleigh_cy_suspect for k in range(len(lifted))):
-        warnings.append("some flag-setting instructions compute a shifter carry that "
-                        "SLEIGH does not write to CY (Ghidra issue #6568); Stage 1 keeps "
-                        "CY's previous taint there (over-approximation). Marked '*' below.")
     return SliceResult(lifted, cfg, fault_idx, model, seed_regs, noalias, effects, forced,
-                       decisions, seed_desc, exit_regs, exit_mem, rounds, warnings)
+                       decisions, seed_desc, exit_regs, exit_mem, rounds, warnings, cyclic)
 STAGE1_EOF
 
 cat > stage1/step6_report.py <<'STAGE1_EOF'
@@ -1585,10 +1751,15 @@ S1 = affected instructions that are arithmetic / data-processing. For each one
 this step records what Stage 2 will need:
     op          base operation ('add', 'sub', 'and', ...)
     flags now   flags the instruction already writes (from P-code)
-    s-form      'yes'      a flag-setting variant exists (adds/subs/ands/...)
-                'already'  it already sets flags (adds, cmp, tst, ...): a free monitor
-                'mul16'    only the 16-bit MULS exists (low registers, Rd == Rm)
-                'no'       no flag-setting variant (addw, mla, umull, ubfx, ...)
+    s-form      coarse class; the exact encoding check belongs to Stage 2
+                'already'                sets flags now (adds, cmp, tst, ...): a free monitor
+                'potentially_available'  the operation has a flag-setting T32 form
+                                         (add -> adds.w, and -> ands.w, ...)
+                'operand_dependent'      depends on the operands: addw/subw/movw (only if
+                                         the immediate is a modified immediate, e.g.
+                                         #128 yes, #1665 no), mul (16-bit MULS only, low
+                                         registers, Rd == Rm), any form using sp or pc
+                'unavailable'            no flag-setting form (mla, umull, ubfx, uxtb, ...)
     IT-cond     executes under an IT condition (16-bit forms do not set flags there)
 """
 from __future__ import annotations
@@ -1635,12 +1806,18 @@ def classify_mnemonic(mnem: str) -> dict:
     return {"arith": False, "op": m, "group": "", "s_suffix": False, "cond": "", "width": width}
 
 
-def s_form(cls: dict, flags_now: list[str]) -> str:
+OPERAND_DEPENDENT = {"addw", "subw", "movw", "mul"}
+_SP_PC = re.compile(r"\b(sp|pc|r13|r15)\b")
+
+
+def s_form(cls: dict, flags_now: list[str], ops: str = "") -> str:
     if cls["group"] == "compare" or flags_now:
         return "already"
+    if cls["op"] in OPERAND_DEPENDENT:
+        return "operand_dependent"
     if cls["group"] == "with_s":
-        return "mul16" if cls["op"] == "mul" else "yes"
-    return "no"
+        return "operand_dependent" if _SP_PC.search(ops.lower()) else "potentially_available"
+    return "unavailable"
 
 
 def s1(res: SliceResult) -> list[int]:
@@ -1674,7 +1851,7 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
     print(f"  corrupts    : {' '.join(res.seed_desc) or '(nothing architectural)'}")
     print(f"  alias model : {alias}")
     print(f"  blocks/loops: {len(res.cfg.blocks)} blocks, "
-          f"{len(res.cfg.cyclic)} in loops, {res.rounds} control round(s)")
+          f"{len(res.cyclic)} in loops, {res.rounds} control round(s)")
     print()
 
     aff = res.affected()
@@ -1698,14 +1875,14 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
     if s:
         w = max(len(L[k].insn.text) for k in s)
         print(f"  {'idx':>4}  {'address':<10}  {'instruction':<{w}}  {'op':<6} "
-              f"{'flags now':<12} {'s-form':<8} IT-cond")
+              f"{'flags now':<12} {'s-form':<22} IT-cond")
         for k in s:
             ins = L[k].insn
             cls = classify_mnemonic(ins.mnem)
             fl = L[k].flags_written
             mark = "*" if L[k].sleigh_cy_suspect else " "
             print(f" {mark}{k:>4}  {ins.addr:#010x}  {ins.text:<{w}}  {cls['op']:<6} "
-                  f"{(','.join(fl) or '-'):<12} {s_form(cls, fl):<8} "
+                  f"{(','.join(fl) or '-'):<12} {s_form(cls, fl, ins.ops):<22} "
                   f"{'yes' if L[k].conditional else 'no'}")
     print()
     print(f"Tainted at snippet exit: {' '.join(res.exit_regs) or '-'}"
@@ -1732,11 +1909,11 @@ def to_json(res: SliceResult, path: str) -> None:
                 "decision_tainted": bool(e and e.decision_tainted),
                 "call_tainted": bool(e and e.call_tainted),
             },
-            "arith": cls, "s_form": s_form(cls, Lk.flags_written),
+            "arith": cls, "s_form": s_form(cls, Lk.flags_written, ins.ops),
             "flags_written_now": Lk.flags_written,
             "reg_reads": sorted(Lk.reg_reads), "reg_writes": sorted(Lk.reg_writes),
             "kind": Lk.kind, "conditional": Lk.conditional,
-            "block": res.cfg.block_of[k], "in_loop": res.cfg.block_of[k] in res.cfg.cyclic,
+            "block": res.cfg.block_of[k], "in_loop": res.cfg.block_of[k] in res.cyclic,
             "sleigh_cy_suspect": Lk.sleigh_cy_suspect,
             "pcode": [str(op) for op in Lk.ops],
         })
@@ -1807,6 +1984,9 @@ def main(argv=None) -> int:
                     help="data: loaded value / result corrupted (default); skip: instruction "
                          "skipped; regs: corrupt the registers given with --regs")
     ap.add_argument("--regs", default="", help="for --model regs, e.g. 'r0' or 'r0,flags' or 'ZR'")
+    ap.add_argument("--entry", type=lambda s: int(s, 16), action="append", default=[],
+                    metavar="ADDR", help="extra entry point (hex); repeatable. Default entries: "
+                    "the first instruction and every function symbol in objdump input")
     ap.add_argument("--noalias", action="store_true",
                     help="assume pointers with different provenance never overlap")
     ap.add_argument("--json", metavar="PATH", help="write the full result for Stage 2")
@@ -1830,7 +2010,8 @@ def main(argv=None) -> int:
     cfg = CFG.build(lifted)                                                # step 3
     fault_idx = find_fault(insns, a.fault, a.fault_index)
     regs = expand_regs(a.regs) if a.model == "regs" else ()
-    res = run_slice(lifted, cfg, fault_idx, a.model, regs, a.noalias)      # steps 4+5
+    res = run_slice(lifted, cfg, fault_idx, a.model, regs, a.noalias,
+                    entry_addrs=tuple(a.entry))                            # steps 4+5
     print_report(res, show_all=a.all, show_pcode=a.pcode)                  # step 6
     if a.json:
         to_json(res, a.json)
@@ -2061,6 +2242,106 @@ CASES = {
 0x0800048A: ADD.W R3, R4, #1
 """, 0x08000482, "skip", {}, {0x08000484, 0x08000486}),
 
+    # ------------------------------------------------------------- review round 2 (Dec 2026)
+    # [r4, #-2] is r4 + 0xfffffffe: a 4-byte store there covers the byte at [r4]
+    "negative_offset_overlap": ("""
+ldr   r0, [r1]
+str.w r0, [r4, #-2]
+ldrb  r2, [r4]
+add.w r3, r2, #1
+""", 0x08000000, "data", {}, {0x08000002, 0x08000006, 0x08000008}),
+
+    # ANDS with a shifted register: C = r0[31]; SLEIGH omits that write (Ghidra #6568)
+    "ands_shifter_carry": ("""
+ldr    r0, [r4]
+cmp    r3, r3
+ands.w r1, r2, r0, lsl #1
+adc.w  r5, r6, r7
+add.w  r8, r5, #1
+""", 0x08000000, "data", {}, {0x08000004, 0x08000008, 0x0800000C}),
+
+    # a call that runs or not depending on a corrupted branch may write any memory
+    "call_under_corrupted_branch": ("""
+ldr    r4, [r0]
+cmp    r4, #0
+beq.n  join
+bl     0x08000800
+join:
+ldr.w  r5, [r8]
+add.w  r6, r5, #1
+""", 0x08000000, "data", {}, {0x08000002, 0x08000004, 0x08000006, 0x0800000A, 0x0800000E}),
+
+    # indirect jump to a constant target inside the snippet
+    "bx_constant_target": ("""
+ldr   r0, [r4]
+adr.w r3, target
+orr.w r3, r3, #1
+bx    r3
+target:
+add.w r1, r0, #1
+add.w r2, r1, #1
+""", 0x08000000, "data", {}, {0x0800000C, 0x08000010}),
+
+    # skipped IT: the predicated beq becomes an unconditional b
+    "skip_it_with_branch": ("""
+cmp    r0, #0
+it     eq
+beq.n  target
+mov.w  r4, #1
+target:
+add.w  r5, r4, #1
+""", 0x08000002, "skip", {}, {0x08000004, 0x08000006, 0x0800000A}),
+
+    # skipped branch closes a loop (start -> b.n done skipped -> add -> b.n start)
+    "skip_closes_loop": ("""
+start:
+ldr   r4, [r0]
+b.n   done
+add.w r0, r0, #4
+b.n   start
+done:
+ldr   r5, [r4]
+add.w r6, r5, #1
+""", 0x08000002, "skip", {}, {0x08000000, 0x08000004, 0x08000008, 0x0800000A, 0x0800000C}),
+
+    # the faulted instruction cannot run: nothing is affected
+    "unreachable_fault": ("""
+b.n   done
+dead:
+ldr   r0, [r4]
+done:
+add.w r1, r0, #1
+""", 0x08000002, "data", {}, set()),
+
+    # strb overwrites byte 0 of the corrupted word with a clean value
+    "partial_overwrite": ("""
+ldr   r0, [r1]
+str   r0, [r4]
+movs  r2, #0
+strb  r2, [r4]
+ldrb  r5, [r4]
+ldrb  r6, [r4, #1]
+add.w r7, r5, #1
+add.w r8, r6, #1
+""", 0x08000000, "data", {}, {0x08000002, 0x0800000A, 0x08000010}),
+
+    # x ^ x and x - x are 0 whatever x is
+    "self_cancelling": ("""
+ldr   r0, [r4]
+eor.w r1, r0, r0
+sub.w r2, r0, r0
+add.w r3, r1, #1
+add.w r5, r2, #1
+add.w r6, r0, #1
+""", 0x08000000, "data", {}, {0x08000012}),
+
+    # data fault on a store corrupts the stored word
+    "store_data_fault": ("""
+str   r0, [r4]
+ldr   r1, [r4]
+add.w r2, r1, #1
+""", 0x08000000, "data", {}, {0x08000002, 0x08000004}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486
@@ -2079,6 +2360,44 @@ OBJDUMP_EXAMPLE = """
  800048e:	f04f 050a 	mov.w	r5, #10
  8000492:	eb01 0602 	add.w	r6, r1, r2
 """
+
+
+def test_skip_closes_loop_in_loop():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    src, fault, model, _, _ = CASES["skip_closes_loop"]
+    _, res = affected(src, fault, model)
+    in_loop = [res.cfg.block_of[k] in res.cyclic for k in range(len(res.lifted))]
+    assert in_loop == [True, True, True, True, False, False], in_loop
+
+
+def test_call_exit_memory_unknown():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    src, fault, model, _, _ = CASES["call_under_corrupted_branch"]
+    _, res = affected(src, fault, model)
+    assert "mem[?]" in res.exit_mem, res.exit_mem
+
+
+def test_s_form_classes():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import classify_mnemonic, s_form
+    src = """
+ldr   r0, [r4]
+addw  r1, r0, #128
+addw  r2, r0, #1665
+subw  r3, r0, #128
+add.w r5, r0, #1
+adds  r6, r0, #1
+add   r7, sp, #8
+mla   r8, r0, r1, r2
+"""
+    got = []
+    for L in lift(load_listing(src))[1:]:
+        got.append(s_form(classify_mnemonic(L.insn.mnem), L.flags_written, L.insn.ops))
+    assert got == ["operand_dependent"] * 3 + ["potentially_available", "already",
+                                               "operand_dependent", "unavailable"], got
 
 
 def _run_case(name):
@@ -2109,7 +2428,11 @@ for _n in CASES:
 
 if __name__ == "__main__":
     fails = skips = 0
-    tests = [("objdump_input", test_objdump_input)] + [(n, globals()[f"test_{n}"]) for n in CASES]
+    tests = ([("objdump_input", test_objdump_input),
+              ("skip_closes_loop: in_loop flags", test_skip_closes_loop_in_loop),
+              ("call: mem[?] at exit", test_call_exit_memory_unknown),
+              ("s_form classes", test_s_form_classes)]
+             + [(n, globals()[f"test_{n}"]) for n in CASES])
     for n, fn in tests:
         try:
             fn()
@@ -2204,7 +2527,78 @@ SCENARIOS = {
 0x08000486: ADD.W R2, R1, #1
 0x0800048A: ADD.W R3, R4, #1
 """, 0x08000482, "skip", False, {"r0": 1, "r1": 9}, {}),
+
+    # [r4, #-2] covers [r4]
+    "negative_offset_overlap": ("""
+ldr   r0, [r1]
+str.w r0, [r4, #-2]
+ldrb  r2, [r4]
+add.w r3, r2, #1
+""", 0x08000000, "data", False, {"r1": RAM + 0x100, "r4": RAM + 0x402},
+        {RAM + 0x100: 0x11223344}),
+
+    # ANDS ... LSL #1: C comes from r0[31], which the fault flips
+    "ands_shifter_carry": ("""
+ldr    r0, [r4]
+cmp    r3, r3
+ands.w r1, r2, r0, lsl #1
+adc.w  r5, r6, r7
+add.w  r8, r5, #1
+""", 0x08000000, "data", False, {"r4": RAM + 0x100, "r2": 0xFFFFFFFF}, {RAM + 0x100: 0x00000005}),
+
+    # golden: r4 == 0 skips the call; faulted: the callee runs and writes [r8]
+    "call_under_corrupted_branch": ("""
+ldr    r4, [r0]
+cmp    r4, #0
+beq.n  join
+bl     0x08000800
+join:
+ldr.w  r5, [r8]
+add.w  r6, r5, #1
+""", 0x08000000, "data", False, {"r0": RAM + 0x100, "r8": RAM + 0x500}, {RAM + 0x100: 0}),
+
+    "bx_constant_target": ("""
+ldr   r0, [r4]
+adr.w r3, target
+orr.w r3, r3, #1
+bx    r3
+target:
+add.w r1, r0, #1
+add.w r2, r1, #1
+""", 0x08000000, "data", False, {"r4": RAM + 0x100}, {RAM + 0x100: 0x77}),
+
+    # golden: r0 != 0, beq not taken, r4 = 1; skipped IT: b taken, r4 unchanged
+    "skip_it_with_branch": ("""
+cmp    r0, #0
+it     eq
+beq.n  target
+mov.w  r4, #1
+target:
+add.w  r5, r4, #1
+""", 0x08000002, "skip", False, {"r0": 3, "r4": 9}, {}),
+
+    # golden: r4 = [r0]; skipped b.n: one more iteration, r4 = [r0 + 4]
+    "skip_closes_loop": ("""
+start:
+ldr   r4, [r0]
+b.n   done
+add.w r0, r0, #4
+b.n   start
+done:
+ldr   r5, [r4]
+add.w r6, r5, #1
+""", 0x08000002, "skip", False, {"r0": RAM + 0x100},
+        {RAM + 0x100: RAM + 0x700, RAM + 0x104: RAM + 0x710, RAM + 0x700: 0x11, RAM + 0x710: 0x22}),
+
+    "store_data_fault": ("""
+str   r0, [r4]
+ldr   r1, [r4]
+add.w r2, r1, #1
+""", 0x08000000, "data", False, {"r0": 0x1234, "r4": RAM + 0x600}, {}),
 }
+
+# callee stub per scenario (default: eors r1, r0 ; bx lr)
+STUBS = {"call_under_corrupted_branch": "0921" "c8f80010" "7047"}   # movs r1,#9; str.w r1,[r8]; bx lr
 
 
 def _need():
@@ -2218,7 +2612,9 @@ def _scenario(name):
     def t():
         _need()
         src, fault, model, noalias, regs, mem = SCENARIOS[name]
-        ok, static, observed, missed_exit = check_scenario(src, fault, model, "", noalias, regs, mem)
+        ok, static, observed, missed_exit = check_scenario(src, fault, model, "", noalias, regs, mem,
+                                                           flip=0xFFFFFFFF if name == "negative_offset_overlap"
+                                                           else 0x80005A5A, stub_hex=STUBS.get(name))
         assert observed, f"{name}: scenario produced no difference (test is not exercising anything)"
         assert ok, (f"{name}: missed {sorted(map(hex, observed - static))}"
                     + (f", exit {sorted(missed_exit)}" if missed_exit else ""))
@@ -2240,12 +2636,68 @@ def _random(name):
 
 for _n in SCENARIOS:
     globals()[f"test_scenario_{_n}"] = _scenario(_n)
+
+
+# SLEIGH flag semantics vs the Cortex-M4 model in Unicorn, after the CY patch
+SLEIGH_FLAG_INSNS = [
+    "ands.w r1, r2, r0, lsl #1", "ands.w r1, r2, r0, lsr #3", "ands.w r1, r2, r0, asr #5",
+    "ands.w r1, r2, r0, ror #7", "ands.w r1, r2, r0, rrx", "ands.w r1, r2, r0",
+    "ands.w r1, r0, #0xff", "ands.w r1, r0, #0xff00", "ands.w r1, r0, #0x00ff00ff",
+    "ands.w r1, r0, #0xff000000", "orrs.w r1, r2, r0, lsl #4", "eors.w r1, r2, r0, lsr #1",
+    "bics.w r1, r2, r0, asr #31", "orns r1, r2, r0, lsl #2", "mvns.w r1, r0, lsl #2",
+    "movs.w r1, #0xff00", "movs.w r1, #0x80000000", "mvns.w r1, #0xff00",
+    "tst.w r0, #0xff00", "tst.w r0, r2, lsl #3", "teq.w r0, #0x80000000",
+    "teq.w r0, r2, ror #4", "lsls.w r1, r0, #3", "asrs.w r1, r0, #31", "adds.w r1, r0, r2",
+    "subs.w r1, r0, r2", "adcs.w r1, r0, r2", "sbcs.w r1, r0, r2"]
+
+
+def test_sleigh_flags_match_hardware():
+    _need()
+    import random
+    from unicorn import Uc, UC_ARCH_ARM, UC_MODE_MCLASS, UC_MODE_THUMB
+    from unicorn import arm_const as A
+    from stage1.step1_listing import load_listing
+    from stage1.step2_lift import lift, register_map
+    from stage1.step4_domain import _fold, mask
+    reg = register_map()
+    fl = {"NG": 31, "ZR": 30, "CY": 29, "OV": 28}
+    rng = random.Random(9)
+    bad = []
+    for text in SLEIGH_FLAG_INSNS:
+        L = lift(load_listing(f"0x08000000: {text}\n"))[0]
+        for _ in range(100):
+            regs = {f"r{i}": rng.getrandbits(32) for i in range(8)}
+            nzcv = rng.getrandbits(4)
+            st = {reg[n]: v for n, v in regs.items()}
+            st.update({reg[f]: (nzcv >> (b - 28)) & 1 for f, b in fl.items()})
+            u = {}
+            for op in L.ops:
+                vals = [v.offset & mask(v.size) if v.space == "const" else
+                        (u if v.space == "unique" else st).get((v.offset, v.size), 0) for v in op.ins]
+                r = _fold(op.opcode, vals, [v.size for v in op.ins], op.out.size) & mask(op.out.size)
+                (u if op.out.space == "unique" else st)[(op.out.offset, op.out.size)] = r
+            uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+            uc.ctl_set_cpu_model(A.UC_CPU_ARM_CORTEX_M4)
+            uc.mem_map(0x08000000, 0x1000)
+            uc.mem_write(0x08000000, L.insn.raw)
+            for n, v in regs.items():
+                uc.reg_write(getattr(A, f"UC_ARM_REG_{n.upper()}"), v)
+            uc.reg_write(A.UC_ARM_REG_XPSR, (nzcv << 28) | (1 << 24))
+            uc.emu_start(0x08000001, 0x08000000 + L.insn.size)
+            x = uc.reg_read(A.UC_ARM_REG_XPSR)
+            hw = {f: (x >> b) & 1 for f, b in fl.items()}
+            if any(st[reg[f]] != hw[f] for f in fl) or (
+                    not text.startswith(("tst", "teq")) and st[reg["r1"]] != uc.reg_read(A.UC_ARM_REG_R1)):
+                bad.append(text)
+                break
+    assert not bad, f"P-code flags differ from hardware for: {bad}"
 for _n in CASES:
     globals()[f"test_random_{_n}"] = _random(_n)
 
 
 if __name__ == "__main__":
-    tests = ([(f"scenario {n}", globals()[f"test_scenario_{n}"]) for n in SCENARIOS]
+    tests = ([("sleigh flags vs hardware", test_sleigh_flags_match_hardware)]
+             + [(f"scenario {n}", globals()[f"test_scenario_{n}"]) for n in SCENARIOS]
              + [(f"random   {n}", globals()[f"test_random_{n}"]) for n in CASES])
     fails = skips = 0
     for n, fn in tests:
@@ -2330,7 +2782,13 @@ def snapshot(uc) -> dict:
     return s
 
 
-def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000) -> Run:
+DEFAULT_STUB = bytes.fromhex("4140" "7047")      # eors r1, r0 ; bx lr
+
+
+def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000,
+        corrupt_mem=False, stub=DEFAULT_STUB) -> Run:
+    """corrupt: registers XOR-ed with flip after the faulted instruction (data/regs);
+    corrupt_mem: also XOR the bytes the faulted instruction stored (data fault on a store)."""
     lo = min(i.addr for i in insns) & ~0xFFF
     hi = (max(i.end for i in insns) + 0xFFF) & ~0xFFF
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
@@ -2340,7 +2798,7 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000)
         uc.mem_map(STUB & ~0xFFF, 0x1000)
     for i in insns:
         uc.mem_write(i.addr, i.raw)
-    uc.mem_write(STUB, bytes.fromhex("4140" "7047"))       # eors r1, r0 ; bx lr
+    uc.mem_write(STUB, stub)
     uc.mem_map(RAM, RAM_SZ)
     uc.mem_write(RAM, init_ram)
     for n, v in init_regs.items():
@@ -2396,9 +2854,17 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000)
                         elif n in FLAGBIT:
                             uc.reg_write(A.UC_ARM_REG_XPSR,
                                          uc.reg_read(A.UC_ARM_REG_XPSR) ^ (1 << FLAGBIT[n]))
+                    stored = trace[-1][2] if trace and trace[-1][0] == f.addr else []
+                    if corrupt_mem:
+                        new = []
+                        for a, size, val in stored:
+                            bad = (val ^ flip) & ((1 << (8 * size)) - 1)
+                            uc.mem_write(a, bad.to_bytes(size, "little"))
+                            new.append((a, size, bad))
+                        stored = new
                     nxt = uc.reg_read(A.UC_ARM_REG_PC) & ~1
                     if trace and trace[-1][0] == f.addr:      # the faulted step's outputs
-                        trace[-1] = (f.addr, snapshot(uc), trace[-1][2])
+                        trace[-1] = (f.addr, snapshot(uc), stored)
                 if nxt in addrs:
                     uc.emu_start(nxt | 1, NEVER, count=max_steps)
     except UcError:
@@ -2459,7 +2925,8 @@ def _static(src, fault_addr, model, regs, noalias):
     res = run_slice(lifted, cfg, k, model, seed_regs, noalias)
     corrupt = ([n for n in res.seed_desc if not n.startswith("mem")] if model == "data"
                else list(seed_regs))
-    return insns, lifted, k, res, corrupt
+    corrupt_mem = model == "data" and any(n.startswith("mem") for n in res.seed_desc)
+    return insns, lifted, k, res, corrupt, corrupt_mem
 
 
 def _verdict(res, lifted, observed, exit_diff):
@@ -2470,17 +2937,19 @@ def _verdict(res, lifted, observed, exit_diff):
 
 
 def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_regs=None,
-                   mem_words=None, flip=0x5A5A, max_steps=2000):
-    """One concrete run pair from a chosen state. mem_words: {address: 32-bit value}."""
-    insns, lifted, k, res, corrupt = _static(src, fault_addr, model, regs, noalias)
+                   mem_words=None, flip=0x5A5A, max_steps=2000, stub_hex=None):
+    """One concrete run pair from a chosen state. mem_words: {address: 32-bit value};
+    stub_hex: Thumb code for the external callee at 0x08000800 (default eors r1, r0; bx lr)."""
+    insns, lifted, k, res, corrupt, corrupt_mem = _static(src, fault_addr, model, regs, noalias)
+    stub = bytes.fromhex(stub_hex) if stub_hex else DEFAULT_STUB
     init = {f"r{i}": 0 for i in range(13)}
     init.update(init_regs or {})
     init.setdefault("sp", RAM + RAM_SZ - 0x100)
     ram = bytearray(RAM_SZ)
     for a, v in (mem_words or {}).items():
         ram[a - RAM: a - RAM + 4] = (v & 0xFFFFFFFF).to_bytes(4, "little")
-    g = run(insns, init, bytes(ram), None, model, (), 0, max_steps)
-    f = run(insns, init, bytes(ram), k, model, corrupt, flip, max_steps)
+    g = run(insns, init, bytes(ram), None, model, (), 0, max_steps, stub=stub)
+    f = run(insns, init, bytes(ram), k, model, corrupt, flip, max_steps, corrupt_mem, stub)
     observed, exit_diff = compare(g, f, lifted, fault_addr)
     return _verdict(res, lifted, observed, exit_diff)
 
@@ -2488,7 +2957,7 @@ def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_r
 def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, seed=1,
           max_steps=2000):
     """Many run pairs from random states."""
-    insns, lifted, k, res, corrupt = _static(src, fault_addr, model, regs, noalias)
+    insns, lifted, k, res, corrupt, corrupt_mem = _static(src, fault_addr, model, regs, noalias)
     rng = random.Random(seed)
     observed: set[int] = set()
     exit_diff: set[str] = set()
@@ -2504,7 +2973,7 @@ def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, see
         ram = bytes(rng.randrange(256) if rng.random() < 0.7 else 0 for _ in range(RAM_SZ))
         flip = rng.choice([1 << rng.randrange(32), rng.getrandbits(32) | 1])
         g = run(insns, init, ram, None, model, (), 0, max_steps)
-        f = run(insns, init, ram, k, model, corrupt, flip, max_steps)
+        f = run(insns, init, ram, k, model, corrupt, flip, max_steps, corrupt_mem)
         o, e = compare(g, f, lifted, fault_addr)
         observed |= o
         exit_diff |= e

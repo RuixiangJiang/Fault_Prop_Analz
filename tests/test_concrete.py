@@ -1,0 +1,263 @@
+"""Concrete soundness tests (optional: needs `pip install unicorn`).
+
+Run:  python3 tests/test_concrete.py      (or pytest tests/)
+
+1. Fixed scenarios: register and memory contents chosen so that a specific
+   imprecise assumption would miss a real difference (equal pointers loaded from
+   different places, a loop that re-reads what it wrote through a reloaded
+   pointer, code reached only when a branch or IT is skipped).
+2. Random states for every case of test_stage1.py.
+Each check: every instruction that behaves differently in the faulted run, and
+every register that differs at exit, must be reported by Stage 1.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+sys.path.insert(0, HERE)
+
+try:
+    from validate_concrete import RAM, check, check_scenario     # noqa: E402
+    HAVE_UNICORN = True
+except ImportError:
+    HAVE_UNICORN = False
+
+from test_stage1 import CASES, HAVE_BINUTILS                      # noqa: E402
+
+P = 0x20000800                    # a pointer value placed in memory by the scenarios
+
+SCENARIOS = {
+    # loop reloads a pointer each iteration; iteration 2 reads [P-4+4] = [P],
+    # which iteration 1 wrote with the corrupted r6
+    "loop_reloaded_pointer": ("""
+0x08000480: LDR   R6, [R1]
+0x08000482: LDR.W R4, [R0], #4
+0x08000486: LDR   R5, [R4, #4]
+0x08000488: STR   R6, [R4]
+0x0800048A: SUBS  R7, #1
+0x0800048C: BNE   0x08000482
+0x0800048E: ADD.W R8, R5, #0
+""", 0x08000480, "data", True,
+        {"r0": RAM + 0x100, "r1": RAM + 0x200, "r7": 2},
+        {RAM + 0x100: P, RAM + 0x104: P - 4, RAM + 0x200: 0x1111}),
+
+    # two pointers loaded from different places are equal
+    "equal_loaded_pointers": ("""
+0x08000480: LDR R2, [R6]
+0x08000482: LDR R4, [R0]
+0x08000484: LDR R5, [R1]
+0x08000486: STR R2, [R4]
+0x08000488: LDR R3, [R5]
+""", 0x08000480, "data", True,
+        {"r0": RAM + 0x100, "r1": RAM + 0x200, "r6": RAM + 0x300},
+        {RAM + 0x100: P, RAM + 0x200: P, RAM + 0x300: 0x2222}),
+
+    # skipping `b join` falls into a loop that is otherwise unreachable
+    "skip_branch_into_loop": ("""
+0x08000480: B.N   0x0800048A
+0x08000482: MOVS  R0, #1
+0x08000484: CMP   R2, #0
+0x08000486: BNE   0x08000482
+0x08000488: B.N   0x0800048A
+0x0800048A: ADD.W R3, R0, #1
+""", 0x08000480, "skip", False, {"r0": 7, "r2": 0}, {}),
+
+    # skipping IT makes the predicated MOVS unconditional
+    "skip_it": ("""
+0x08000480: CMP   R0, #0
+0x08000482: IT    EQ
+0x08000484: MOVEQ R1, #5
+0x08000486: ADD.W R2, R1, #1
+0x0800048A: ADD.W R3, R4, #1
+""", 0x08000482, "skip", False, {"r0": 1, "r1": 9}, {}),
+
+    # [r4, #-2] covers [r4]
+    "negative_offset_overlap": ("""
+ldr   r0, [r1]
+str.w r0, [r4, #-2]
+ldrb  r2, [r4]
+add.w r3, r2, #1
+""", 0x08000000, "data", False, {"r1": RAM + 0x100, "r4": RAM + 0x402},
+        {RAM + 0x100: 0x11223344}),
+
+    # ANDS ... LSL #1: C comes from r0[31], which the fault flips
+    "ands_shifter_carry": ("""
+ldr    r0, [r4]
+cmp    r3, r3
+ands.w r1, r2, r0, lsl #1
+adc.w  r5, r6, r7
+add.w  r8, r5, #1
+""", 0x08000000, "data", False, {"r4": RAM + 0x100, "r2": 0xFFFFFFFF}, {RAM + 0x100: 0x00000005}),
+
+    # golden: r4 == 0 skips the call; faulted: the callee runs and writes [r8]
+    "call_under_corrupted_branch": ("""
+ldr    r4, [r0]
+cmp    r4, #0
+beq.n  join
+bl     0x08000800
+join:
+ldr.w  r5, [r8]
+add.w  r6, r5, #1
+""", 0x08000000, "data", False, {"r0": RAM + 0x100, "r8": RAM + 0x500}, {RAM + 0x100: 0}),
+
+    "bx_constant_target": ("""
+ldr   r0, [r4]
+adr.w r3, target
+orr.w r3, r3, #1
+bx    r3
+target:
+add.w r1, r0, #1
+add.w r2, r1, #1
+""", 0x08000000, "data", False, {"r4": RAM + 0x100}, {RAM + 0x100: 0x77}),
+
+    # golden: r0 != 0, beq not taken, r4 = 1; skipped IT: b taken, r4 unchanged
+    "skip_it_with_branch": ("""
+cmp    r0, #0
+it     eq
+beq.n  target
+mov.w  r4, #1
+target:
+add.w  r5, r4, #1
+""", 0x08000002, "skip", False, {"r0": 3, "r4": 9}, {}),
+
+    # golden: r4 = [r0]; skipped b.n: one more iteration, r4 = [r0 + 4]
+    "skip_closes_loop": ("""
+start:
+ldr   r4, [r0]
+b.n   done
+add.w r0, r0, #4
+b.n   start
+done:
+ldr   r5, [r4]
+add.w r6, r5, #1
+""", 0x08000002, "skip", False, {"r0": RAM + 0x100},
+        {RAM + 0x100: RAM + 0x700, RAM + 0x104: RAM + 0x710, RAM + 0x700: 0x11, RAM + 0x710: 0x22}),
+
+    "store_data_fault": ("""
+str   r0, [r4]
+ldr   r1, [r4]
+add.w r2, r1, #1
+""", 0x08000000, "data", False, {"r0": 0x1234, "r4": RAM + 0x600}, {}),
+}
+
+# callee stub per scenario (default: eors r1, r0 ; bx lr)
+STUBS = {"call_under_corrupted_branch": "0921" "c8f80010" "7047"}   # movs r1,#9; str.w r1,[r8]; bx lr
+
+
+def _need():
+    if not HAVE_UNICORN:
+        raise unittest.SkipTest("unicorn not installed")
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+
+
+def _scenario(name):
+    def t():
+        _need()
+        src, fault, model, noalias, regs, mem = SCENARIOS[name]
+        ok, static, observed, missed_exit = check_scenario(src, fault, model, "", noalias, regs, mem,
+                                                           flip=0xFFFFFFFF if name == "negative_offset_overlap"
+                                                           else 0x80005A5A, stub_hex=STUBS.get(name))
+        assert observed, f"{name}: scenario produced no difference (test is not exercising anything)"
+        assert ok, (f"{name}: missed {sorted(map(hex, observed - static))}"
+                    + (f", exit {sorted(missed_exit)}" if missed_exit else ""))
+    t.__name__ = f"test_scenario_{name}"
+    return t
+
+
+def _random(name):
+    def t():
+        _need()
+        src, fault, model, opts, _ = CASES[name]
+        ok, static, observed, missed_exit = check(src, fault, model, opts.get("regs", ""),
+                                                  opts.get("noalias", False), trials=60)
+        assert ok, (f"{name}: missed {sorted(map(hex, observed - static))}"
+                    + (f", exit {sorted(missed_exit)}" if missed_exit else ""))
+    t.__name__ = f"test_random_{name}"
+    return t
+
+
+for _n in SCENARIOS:
+    globals()[f"test_scenario_{_n}"] = _scenario(_n)
+
+
+# SLEIGH flag semantics vs the Cortex-M4 model in Unicorn, after the CY patch
+SLEIGH_FLAG_INSNS = [
+    "ands.w r1, r2, r0, lsl #1", "ands.w r1, r2, r0, lsr #3", "ands.w r1, r2, r0, asr #5",
+    "ands.w r1, r2, r0, ror #7", "ands.w r1, r2, r0, rrx", "ands.w r1, r2, r0",
+    "ands.w r1, r0, #0xff", "ands.w r1, r0, #0xff00", "ands.w r1, r0, #0x00ff00ff",
+    "ands.w r1, r0, #0xff000000", "orrs.w r1, r2, r0, lsl #4", "eors.w r1, r2, r0, lsr #1",
+    "bics.w r1, r2, r0, asr #31", "orns r1, r2, r0, lsl #2", "mvns.w r1, r0, lsl #2",
+    "movs.w r1, #0xff00", "movs.w r1, #0x80000000", "mvns.w r1, #0xff00",
+    "tst.w r0, #0xff00", "tst.w r0, r2, lsl #3", "teq.w r0, #0x80000000",
+    "teq.w r0, r2, ror #4", "lsls.w r1, r0, #3", "asrs.w r1, r0, #31", "adds.w r1, r0, r2",
+    "subs.w r1, r0, r2", "adcs.w r1, r0, r2", "sbcs.w r1, r0, r2"]
+
+
+def test_sleigh_flags_match_hardware():
+    _need()
+    import random
+    from unicorn import Uc, UC_ARCH_ARM, UC_MODE_MCLASS, UC_MODE_THUMB
+    from unicorn import arm_const as A
+    from stage1.step1_listing import load_listing
+    from stage1.step2_lift import lift, register_map
+    from stage1.step4_domain import _fold, mask
+    reg = register_map()
+    fl = {"NG": 31, "ZR": 30, "CY": 29, "OV": 28}
+    rng = random.Random(9)
+    bad = []
+    for text in SLEIGH_FLAG_INSNS:
+        L = lift(load_listing(f"0x08000000: {text}\n"))[0]
+        for _ in range(100):
+            regs = {f"r{i}": rng.getrandbits(32) for i in range(8)}
+            nzcv = rng.getrandbits(4)
+            st = {reg[n]: v for n, v in regs.items()}
+            st.update({reg[f]: (nzcv >> (b - 28)) & 1 for f, b in fl.items()})
+            u = {}
+            for op in L.ops:
+                vals = [v.offset & mask(v.size) if v.space == "const" else
+                        (u if v.space == "unique" else st).get((v.offset, v.size), 0) for v in op.ins]
+                r = _fold(op.opcode, vals, [v.size for v in op.ins], op.out.size) & mask(op.out.size)
+                (u if op.out.space == "unique" else st)[(op.out.offset, op.out.size)] = r
+            uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+            uc.ctl_set_cpu_model(A.UC_CPU_ARM_CORTEX_M4)
+            uc.mem_map(0x08000000, 0x1000)
+            uc.mem_write(0x08000000, L.insn.raw)
+            for n, v in regs.items():
+                uc.reg_write(getattr(A, f"UC_ARM_REG_{n.upper()}"), v)
+            uc.reg_write(A.UC_ARM_REG_XPSR, (nzcv << 28) | (1 << 24))
+            uc.emu_start(0x08000001, 0x08000000 + L.insn.size)
+            x = uc.reg_read(A.UC_ARM_REG_XPSR)
+            hw = {f: (x >> b) & 1 for f, b in fl.items()}
+            if any(st[reg[f]] != hw[f] for f in fl) or (
+                    not text.startswith(("tst", "teq")) and st[reg["r1"]] != uc.reg_read(A.UC_ARM_REG_R1)):
+                bad.append(text)
+                break
+    assert not bad, f"P-code flags differ from hardware for: {bad}"
+for _n in CASES:
+    globals()[f"test_random_{_n}"] = _random(_n)
+
+
+if __name__ == "__main__":
+    tests = ([("sleigh flags vs hardware", test_sleigh_flags_match_hardware)]
+             + [(f"scenario {n}", globals()[f"test_scenario_{n}"]) for n in SCENARIOS]
+             + [(f"random   {n}", globals()[f"test_random_{n}"]) for n in CASES])
+    fails = skips = 0
+    for n, fn in tests:
+        try:
+            fn()
+            print(f"PASS  {n}")
+        except unittest.SkipTest as e:
+            skips += 1
+            print(f"SKIP  {n}: {e}")
+        except AssertionError as e:
+            fails += 1
+            print(f"FAIL  {n}: {e}")
+    ran = len(tests) - skips
+    print(f"\n{ran - fails}/{ran} passed" + (f", {skips} skipped" if skips else ""))
+    sys.exit(1 if fails else 0)

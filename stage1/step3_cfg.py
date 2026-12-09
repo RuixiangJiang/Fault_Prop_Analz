@@ -4,8 +4,15 @@ Blocks are maximal straight-line runs. A block ends after any instruction with
 more than one successor or a non-fallthrough successor, and a new block starts at
 every branch target inside the snippet and after every gap (literal pool).
 
-EXIT (= -1) stands for "leaves the snippet": returns, indirect jumps, branches to
-addresses outside the snippet, and falling off the end.
+EXIT (= -1) stands for "leaves the snippet": returns, indirect jumps whose target
+is unknown, branches to addresses outside the snippet, and falling off the end.
+An indirect jump whose target the dataflow resolves to a constant (adr + orr +
+bx r3) gets that target as an edge; step 5 rebuilds the CFG when it finds one.
+
+Entry points: the first instruction, every symbol in objdump input that no branch
+inside the snippet targets (a targeted symbol is a loop/join label), and any
+address passed with --entry. Labels in plain-assembly input are never entries.
+Code not reachable from an entry is not analysed (a fault there affects nothing).
 
 Also computed:
     cyclic       blocks that lie on a loop (strongly connected, or self-loop);
@@ -32,14 +39,27 @@ class CFG:
     succ: dict[int, list[int]] = field(default_factory=dict)
     pred: dict[int, list[int]] = field(default_factory=dict)
     cyclic: set[int] = field(default_factory=set)
+    entry_blocks: list[int] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     # ------------------------------------------------------------------ build
     @classmethod
-    def build(cls, lifted: list[Lifted]) -> "CFG":
+    def build(cls, lifted: list[Lifted],
+              resolved: dict[int, tuple[frozenset, bool]] | None = None,
+              entry_addrs: tuple[int, ...] = ()) -> "CFG":
+        """resolved: {insn idx: (constant targets, also-unknown?)} for indirect jumps."""
         g = cls(lifted)
         idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
         n = len(lifted)
+        resolved = resolved or {}
+
+        def succs_of(k):
+            L = lifted[k]
+            if L.indirect and k in resolved:
+                targets, unknown = resolved[k]
+                return (sorted(targets) + ([None] if unknown else [])
+                        + ([L.insn.end] if L.conditional else []))
+            return L.succs
 
         def target_idx(addr):
             if addr is None:
@@ -55,12 +75,26 @@ class CFG:
         for k, L in enumerate(lifted):
             if k + 1 < n and lifted[k + 1].insn.addr != L.insn.end:
                 leaders.add(k + 1)                       # gap
-            if L.succs != [L.insn.end] and k + 1 < n:
+            if succs_of(k) != [L.insn.end] and k + 1 < n:
                 leaders.add(k + 1)                       # after any control transfer
-            for a in L.succs:
+            for a in succs_of(k):
                 t = target_idx(a)
                 if t is not None and a != L.insn.end:
                     leaders.add(t)                       # branch target
+
+        # function symbols in objdump input are entries, unless a branch inside the
+        # snippet jumps there (then it is a loop/join label of hand-written assembly)
+        branch_targets = {t for L in lifted if L.kind in ("branch", "cbranch") for t in L.targets}
+        entry_idx = {0}
+        entry_idx |= {k for k in range(1, n) if lifted[k].insn.func is not None
+                      and lifted[k].insn.func != lifted[k - 1].insn.func
+                      and lifted[k].insn.addr not in branch_targets}
+        for a in entry_addrs:
+            if a & ~1 in idx_of:
+                entry_idx.add(idx_of[a & ~1])
+            else:
+                g.warnings.append(f"--entry {a:#x} is not an instruction address")
+        leaders |= entry_idx
 
         cur: list[int] = []
         for k in range(n):
@@ -74,10 +108,11 @@ class CFG:
             for k in blk:
                 g.block_of[k] = b
 
+        g.entry_blocks = sorted({g.block_of[k] for k in entry_idx})
         for b, blk in enumerate(g.blocks):
             last = lifted[blk[-1]]
             outs: list[int] = []
-            for a in last.succs:
+            for a in succs_of(blk[-1]):
                 t = target_idx(a)
                 if t is None:
                     if a is not None and a == last.insn.end and blk[-1] + 1 < n:
@@ -91,11 +126,14 @@ class CFG:
             for s in ss:
                 if s != EXIT:
                     g.pred[s].append(b)
-        g.cyclic = g._find_cyclic()
+        g.cyclic = g.find_cyclic()
         return g
 
     # ------------------------------------------------------------------ loops
-    def _find_cyclic(self) -> set[int]:
+    def find_cyclic(self, succ: dict[int, list[int]] | None = None) -> set[int]:
+        """Blocks on a cycle of `succ` (default: the CFG; step 5 passes the graph
+        with fault-induced edges, e.g. a skipped branch that falls into a loop)."""
+        succ = succ if succ is not None else self.succ
         index, low, onstack, stack, out = {}, {}, set(), [], set()
         counter = [0]
 
@@ -104,7 +142,7 @@ class CFG:
             counter[0] += 1
             stack.append(v)
             onstack.add(v)
-            for w in self.succ[v]:
+            for w in succ[v]:
                 if w == EXIT:
                     continue
                 if w not in index:
@@ -120,7 +158,7 @@ class CFG:
                     comp.append(w)
                     if w == v:
                         break
-                if len(comp) > 1 or v in self.succ[v]:
+                if len(comp) > 1 or v in succ[v]:
                     out.update(comp)
 
         import sys
@@ -188,8 +226,18 @@ class CFG:
 
     # ------------------------------------------------------------------ helpers
     def entries(self) -> list[int]:
-        """Block 0 plus any block with no predecessor inside the snippet."""
-        return [b for b in range(len(self.blocks)) if b == 0 or not self.pred[b]]
+        return list(self.entry_blocks)
+
+    def reachable(self, succ: dict[int, list[int]] | None = None) -> set[int]:
+        succ = succ if succ is not None else self.succ
+        seen, stack = set(), list(self.entry_blocks)
+        while stack:
+            b = stack.pop()
+            if b in seen or b == EXIT:
+                continue
+            seen.add(b)
+            stack.extend(succ[b])
+        return seen
 
     def rpo(self) -> list[int]:
         seen, order = set(), []

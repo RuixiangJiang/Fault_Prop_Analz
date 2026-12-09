@@ -274,6 +274,8 @@ def assemble_plain(text: str, base: int | None = None,
               f"{len(insns)} instructions", file=sys.stderr)
     for ins, ua in zip(insns, user_addr_list):
         ins.user_addr = ua
+    for ins in insns:
+        ins.func = None      # labels in plain assembly are labels, not function entry points
     bad = [(i, i.user_addr) for i in insns if i.user_addr is not None and i.user_addr != i.addr]
     if bad:
         first = bad[0]

@@ -48,6 +48,9 @@ def main(argv=None) -> int:
                     help="data: loaded value / result corrupted (default); skip: instruction "
                          "skipped; regs: corrupt the registers given with --regs")
     ap.add_argument("--regs", default="", help="for --model regs, e.g. 'r0' or 'r0,flags' or 'ZR'")
+    ap.add_argument("--entry", type=lambda s: int(s, 16), action="append", default=[],
+                    metavar="ADDR", help="extra entry point (hex); repeatable. Default entries: "
+                    "the first instruction and every function symbol in objdump input")
     ap.add_argument("--noalias", action="store_true",
                     help="assume pointers with different provenance never overlap")
     ap.add_argument("--json", metavar="PATH", help="write the full result for Stage 2")
@@ -71,7 +74,8 @@ def main(argv=None) -> int:
     cfg = CFG.build(lifted)                                                # step 3
     fault_idx = find_fault(insns, a.fault, a.fault_index)
     regs = expand_regs(a.regs) if a.model == "regs" else ()
-    res = run_slice(lifted, cfg, fault_idx, a.model, regs, a.noalias)      # steps 4+5
+    res = run_slice(lifted, cfg, fault_idx, a.model, regs, a.noalias,
+                    entry_addrs=tuple(a.entry))                            # steps 4+5
     print_report(res, show_all=a.all, show_pcode=a.pcode)                  # step 6
     if a.json:
         to_json(res, a.json)

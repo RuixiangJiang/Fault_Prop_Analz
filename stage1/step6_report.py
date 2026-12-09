@@ -4,10 +4,15 @@ S1 = affected instructions that are arithmetic / data-processing. For each one
 this step records what Stage 2 will need:
     op          base operation ('add', 'sub', 'and', ...)
     flags now   flags the instruction already writes (from P-code)
-    s-form      'yes'      a flag-setting variant exists (adds/subs/ands/...)
-                'already'  it already sets flags (adds, cmp, tst, ...): a free monitor
-                'mul16'    only the 16-bit MULS exists (low registers, Rd == Rm)
-                'no'       no flag-setting variant (addw, mla, umull, ubfx, ...)
+    s-form      coarse class; the exact encoding check belongs to Stage 2
+                'already'                sets flags now (adds, cmp, tst, ...): a free monitor
+                'potentially_available'  the operation has a flag-setting T32 form
+                                         (add -> adds.w, and -> ands.w, ...)
+                'operand_dependent'      depends on the operands: addw/subw/movw (only if
+                                         the immediate is a modified immediate, e.g.
+                                         #128 yes, #1665 no), mul (16-bit MULS only, low
+                                         registers, Rd == Rm), any form using sp or pc
+                'unavailable'            no flag-setting form (mla, umull, ubfx, uxtb, ...)
     IT-cond     executes under an IT condition (16-bit forms do not set flags there)
 """
 from __future__ import annotations
@@ -54,12 +59,18 @@ def classify_mnemonic(mnem: str) -> dict:
     return {"arith": False, "op": m, "group": "", "s_suffix": False, "cond": "", "width": width}
 
 
-def s_form(cls: dict, flags_now: list[str]) -> str:
+OPERAND_DEPENDENT = {"addw", "subw", "movw", "mul"}
+_SP_PC = re.compile(r"\b(sp|pc|r13|r15)\b")
+
+
+def s_form(cls: dict, flags_now: list[str], ops: str = "") -> str:
     if cls["group"] == "compare" or flags_now:
         return "already"
+    if cls["op"] in OPERAND_DEPENDENT:
+        return "operand_dependent"
     if cls["group"] == "with_s":
-        return "mul16" if cls["op"] == "mul" else "yes"
-    return "no"
+        return "operand_dependent" if _SP_PC.search(ops.lower()) else "potentially_available"
+    return "unavailable"
 
 
 def s1(res: SliceResult) -> list[int]:
@@ -93,7 +104,7 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
     print(f"  corrupts    : {' '.join(res.seed_desc) or '(nothing architectural)'}")
     print(f"  alias model : {alias}")
     print(f"  blocks/loops: {len(res.cfg.blocks)} blocks, "
-          f"{len(res.cfg.cyclic)} in loops, {res.rounds} control round(s)")
+          f"{len(res.cyclic)} in loops, {res.rounds} control round(s)")
     print()
 
     aff = res.affected()
@@ -117,14 +128,14 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
     if s:
         w = max(len(L[k].insn.text) for k in s)
         print(f"  {'idx':>4}  {'address':<10}  {'instruction':<{w}}  {'op':<6} "
-              f"{'flags now':<12} {'s-form':<8} IT-cond")
+              f"{'flags now':<12} {'s-form':<22} IT-cond")
         for k in s:
             ins = L[k].insn
             cls = classify_mnemonic(ins.mnem)
             fl = L[k].flags_written
             mark = "*" if L[k].sleigh_cy_suspect else " "
             print(f" {mark}{k:>4}  {ins.addr:#010x}  {ins.text:<{w}}  {cls['op']:<6} "
-                  f"{(','.join(fl) or '-'):<12} {s_form(cls, fl):<8} "
+                  f"{(','.join(fl) or '-'):<12} {s_form(cls, fl, ins.ops):<22} "
                   f"{'yes' if L[k].conditional else 'no'}")
     print()
     print(f"Tainted at snippet exit: {' '.join(res.exit_regs) or '-'}"
@@ -151,11 +162,11 @@ def to_json(res: SliceResult, path: str) -> None:
                 "decision_tainted": bool(e and e.decision_tainted),
                 "call_tainted": bool(e and e.call_tainted),
             },
-            "arith": cls, "s_form": s_form(cls, Lk.flags_written),
+            "arith": cls, "s_form": s_form(cls, Lk.flags_written, ins.ops),
             "flags_written_now": Lk.flags_written,
             "reg_reads": sorted(Lk.reg_reads), "reg_writes": sorted(Lk.reg_writes),
             "kind": Lk.kind, "conditional": Lk.conditional,
-            "block": res.cfg.block_of[k], "in_loop": res.cfg.block_of[k] in res.cfg.cyclic,
+            "block": res.cfg.block_of[k], "in_loop": res.cfg.block_of[k] in res.cyclic,
             "sleigh_cy_suspect": Lk.sleigh_cy_suspect,
             "pcode": [str(op) for op in Lk.ops],
         })

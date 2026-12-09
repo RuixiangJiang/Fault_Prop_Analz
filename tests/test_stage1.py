@@ -216,6 +216,106 @@ CASES = {
 0x0800048A: ADD.W R3, R4, #1
 """, 0x08000482, "skip", {}, {0x08000484, 0x08000486}),
 
+    # ------------------------------------------------------------- review round 2 (Dec 2026)
+    # [r4, #-2] is r4 + 0xfffffffe: a 4-byte store there covers the byte at [r4]
+    "negative_offset_overlap": ("""
+ldr   r0, [r1]
+str.w r0, [r4, #-2]
+ldrb  r2, [r4]
+add.w r3, r2, #1
+""", 0x08000000, "data", {}, {0x08000002, 0x08000006, 0x08000008}),
+
+    # ANDS with a shifted register: C = r0[31]; SLEIGH omits that write (Ghidra #6568)
+    "ands_shifter_carry": ("""
+ldr    r0, [r4]
+cmp    r3, r3
+ands.w r1, r2, r0, lsl #1
+adc.w  r5, r6, r7
+add.w  r8, r5, #1
+""", 0x08000000, "data", {}, {0x08000004, 0x08000008, 0x0800000C}),
+
+    # a call that runs or not depending on a corrupted branch may write any memory
+    "call_under_corrupted_branch": ("""
+ldr    r4, [r0]
+cmp    r4, #0
+beq.n  join
+bl     0x08000800
+join:
+ldr.w  r5, [r8]
+add.w  r6, r5, #1
+""", 0x08000000, "data", {}, {0x08000002, 0x08000004, 0x08000006, 0x0800000A, 0x0800000E}),
+
+    # indirect jump to a constant target inside the snippet
+    "bx_constant_target": ("""
+ldr   r0, [r4]
+adr.w r3, target
+orr.w r3, r3, #1
+bx    r3
+target:
+add.w r1, r0, #1
+add.w r2, r1, #1
+""", 0x08000000, "data", {}, {0x0800000C, 0x08000010}),
+
+    # skipped IT: the predicated beq becomes an unconditional b
+    "skip_it_with_branch": ("""
+cmp    r0, #0
+it     eq
+beq.n  target
+mov.w  r4, #1
+target:
+add.w  r5, r4, #1
+""", 0x08000002, "skip", {}, {0x08000004, 0x08000006, 0x0800000A}),
+
+    # skipped branch closes a loop (start -> b.n done skipped -> add -> b.n start)
+    "skip_closes_loop": ("""
+start:
+ldr   r4, [r0]
+b.n   done
+add.w r0, r0, #4
+b.n   start
+done:
+ldr   r5, [r4]
+add.w r6, r5, #1
+""", 0x08000002, "skip", {}, {0x08000000, 0x08000004, 0x08000008, 0x0800000A, 0x0800000C}),
+
+    # the faulted instruction cannot run: nothing is affected
+    "unreachable_fault": ("""
+b.n   done
+dead:
+ldr   r0, [r4]
+done:
+add.w r1, r0, #1
+""", 0x08000002, "data", {}, set()),
+
+    # strb overwrites byte 0 of the corrupted word with a clean value
+    "partial_overwrite": ("""
+ldr   r0, [r1]
+str   r0, [r4]
+movs  r2, #0
+strb  r2, [r4]
+ldrb  r5, [r4]
+ldrb  r6, [r4, #1]
+add.w r7, r5, #1
+add.w r8, r6, #1
+""", 0x08000000, "data", {}, {0x08000002, 0x0800000A, 0x08000010}),
+
+    # x ^ x and x - x are 0 whatever x is
+    "self_cancelling": ("""
+ldr   r0, [r4]
+eor.w r1, r0, r0
+sub.w r2, r0, r0
+add.w r3, r1, #1
+add.w r5, r2, #1
+add.w r6, r0, #1
+""", 0x08000000, "data", {}, {0x08000012}),
+
+    # data fault on a store corrupts the stored word
+    "store_data_fault": ("""
+str   r0, [r4]
+ldr   r1, [r4]
+add.w r2, r1, #1
+""", 0x08000000, "data", {}, {0x08000002, 0x08000004}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486
@@ -234,6 +334,44 @@ OBJDUMP_EXAMPLE = """
  800048e:	f04f 050a 	mov.w	r5, #10
  8000492:	eb01 0602 	add.w	r6, r1, r2
 """
+
+
+def test_skip_closes_loop_in_loop():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    src, fault, model, _, _ = CASES["skip_closes_loop"]
+    _, res = affected(src, fault, model)
+    in_loop = [res.cfg.block_of[k] in res.cyclic for k in range(len(res.lifted))]
+    assert in_loop == [True, True, True, True, False, False], in_loop
+
+
+def test_call_exit_memory_unknown():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    src, fault, model, _, _ = CASES["call_under_corrupted_branch"]
+    _, res = affected(src, fault, model)
+    assert "mem[?]" in res.exit_mem, res.exit_mem
+
+
+def test_s_form_classes():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import classify_mnemonic, s_form
+    src = """
+ldr   r0, [r4]
+addw  r1, r0, #128
+addw  r2, r0, #1665
+subw  r3, r0, #128
+add.w r5, r0, #1
+adds  r6, r0, #1
+add   r7, sp, #8
+mla   r8, r0, r1, r2
+"""
+    got = []
+    for L in lift(load_listing(src))[1:]:
+        got.append(s_form(classify_mnemonic(L.insn.mnem), L.flags_written, L.insn.ops))
+    assert got == ["operand_dependent"] * 3 + ["potentially_available", "already",
+                                               "operand_dependent", "unavailable"], got
 
 
 def _run_case(name):
@@ -264,7 +402,11 @@ for _n in CASES:
 
 if __name__ == "__main__":
     fails = skips = 0
-    tests = [("objdump_input", test_objdump_input)] + [(n, globals()[f"test_{n}"]) for n in CASES]
+    tests = ([("objdump_input", test_objdump_input),
+              ("skip_closes_loop: in_loop flags", test_skip_closes_loop_in_loop),
+              ("call: mem[?] at exit", test_call_exit_memory_unknown),
+              ("s_form classes", test_s_form_classes)]
+             + [(n, globals()[f"test_{n}"]) for n in CASES])
     for n, fn in tests:
         try:
             fn()
