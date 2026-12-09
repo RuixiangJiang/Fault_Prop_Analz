@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Stage 1 driver: listing + faulted instruction -> potentially affected instructions.
+
+Examples
+  python3 stage1_cli.py examples/example1.s --fault 0x08000480
+  python3 stage1_cli.py examples/poly_tomsg_O0.dis --fault 0x2a --noalias --json s1.json
+  arm-none-eabi-objdump -d fw.elf --disassemble=poly_tomsg | python3 stage1_cli.py - --fault 0x0800124c
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+
+from stage1.step1_listing import ListingError, load_listing
+from stage1.step2_lift import lift
+from stage1.step3_cfg import CFG
+from stage1.step4_domain import expand_regs
+from stage1.step5_slice import run_slice
+from stage1.step6_report import print_report, to_json
+
+
+def find_fault(insns, addr: int | None, index: int | None) -> int:
+    if index is not None:
+        if not 0 <= index < len(insns):
+            raise SystemExit(f"--fault-index {index} out of range 0..{len(insns) - 1}")
+        return index
+    addr &= ~1                                            # accept Thumb-bit addresses
+    for i in insns:
+        if i.addr == addr:
+            return i.idx
+    for i in insns:
+        if i.user_addr == addr:
+            print(f"[stage1] note: {addr:#x} is the written address of '{i.text}', "
+                  f"assembled at {i.addr:#x}", file=sys.stderr)
+            return i.idx
+    near = min(insns, key=lambda i: abs(i.addr - addr))
+    raise SystemExit(f"no instruction at {addr:#x} (nearest: {near.addr:#x} '{near.text}')")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("listing", help="objdump -d output or plain assembly ('-' = stdin)")
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--fault", type=lambda s: int(s, 16), help="address of the faulted instruction (hex)")
+    g.add_argument("--fault-index", type=int, help="0-based position of the faulted instruction")
+    ap.add_argument("--model", choices=["data", "skip", "regs"], default="data",
+                    help="data: loaded value / result corrupted (default); skip: instruction "
+                         "skipped; regs: corrupt the registers given with --regs")
+    ap.add_argument("--regs", default="", help="for --model regs, e.g. 'r0' or 'r0,flags' or 'ZR'")
+    ap.add_argument("--noalias", action="store_true",
+                    help="assume pointers with different provenance never overlap")
+    ap.add_argument("--json", metavar="PATH", help="write the full result for Stage 2")
+    ap.add_argument("--all", action="store_true", help="list every instruction, not only affected ones")
+    ap.add_argument("--pcode", action="store_true", help="print P-code of fault site and affected instructions")
+    ap.add_argument("--base", type=lambda s: int(s, 16), help="base address for plain assembly without addresses")
+    ap.add_argument("--prefix", default="arm-none-eabi-", help="binutils prefix for plain-assembly input")
+    ap.add_argument("--toolchain-dir", metavar="DIR",
+                    help="directory containing arm-none-eabi-as/ld/objdump (default: PATH, "
+                         "$ARM_TOOLCHAIN_BIN, then the usual install locations)")
+    a = ap.parse_args(argv)
+
+    text = sys.stdin.read() if a.listing == "-" else open(a.listing).read()
+    try:
+        insns = load_listing(text, base=a.base, prefix=a.prefix,
+                             tool_dir=a.toolchain_dir)                     # step 1
+        lifted = lift(insns)                                               # step 2
+    except ListingError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    cfg = CFG.build(lifted)                                                # step 3
+    fault_idx = find_fault(insns, a.fault, a.fault_index)
+    regs = expand_regs(a.regs) if a.model == "regs" else ()
+    res = run_slice(lifted, cfg, fault_idx, a.model, regs, a.noalias)      # steps 4+5
+    print_report(res, show_all=a.all, show_pcode=a.pcode)                  # step 6
+    if a.json:
+        to_json(res, a.json)
+        print(f"\nwrote {a.json}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

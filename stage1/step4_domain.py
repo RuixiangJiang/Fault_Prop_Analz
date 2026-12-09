@@ -1,0 +1,594 @@
+"""Step 4 - abstract state and the per-instruction transfer function.
+
+The state carries two things at every program point:
+
+1. TAINT ("may differ from the fault-free run")
+     rt   : set of tainted register-space BYTE offsets. Byte granularity makes
+            NG/ZR/CY/OV independent and handles s0/s1 vs d0 aliasing.
+     mem  : set of tainted memory locations Loc(base, off, size).
+            Loc(None, ...) = TOP = "some unknown address" (aliases everything).
+
+2. GOLDEN ADDRESS VALUES (to decide whether two memory accesses can overlap)
+     vals : register -> AV(base, off). `base` is the set of provenance roots the
+            value was computed from (e.g. {'r4@in'} = r4 at snippet entry,
+            {'ld@8000482.3'} = a value loaded by that instruction), `off` is the
+            exact constant offset from that root, or None if not affine.
+            Constants are AV(frozenset(), c).
+     mv   : must-location -> AV stored there (store-to-load forwarding). At -O0
+            every pointer is spilled to the stack and reloaded before each use;
+            forwarding keeps the reloaded pointer's provenance (e.g. 'r0@in')
+            instead of a fresh root per reload, which --noalias relies on.
+
+Taint propagates at P-code-op granularity (not instruction granularity), so
+`ldr r1, [r2], #4` with tainted memory taints r1 but not r2, and `ands` leaves
+the taint of OV alone because it does not write OV.
+
+Rules that matter for soundness:
+  * a P-code output is tainted if any input is tainted; LOAD also checks the
+    memory taint at every location the address may alias
+  * a store through a tainted address taints TOP (the value went somewhere
+    unknown) and the golden location (it was not written as expected)
+  * after `if (!cond) goto <next insn>` (IT-block predication) all writes are
+    weak (old taint OR new taint); if cond itself is tainted they are tainted
+  * a clean store kills taint only for a must-location: exact offset, single
+    root, and that root is not re-defined inside a loop
+  * calls follow AAPCS: the callee depends on r0-r3, s0-s15 and memory, and
+    clobbers r0-r3, r12, flags, s0-s15 (and memory, when an input is tainted)
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import NamedTuple
+
+from .step2_lift import FLAG_REGS, LOCAL_REGS, Lifted, V, register_map
+
+EMPTY: frozenset = frozenset()
+
+
+def mask(nbytes: int) -> int:
+    return (1 << (8 * nbytes)) - 1
+
+
+class AV(NamedTuple):
+    base: frozenset
+    off: int | None
+
+
+UNKNOWN_INT = AV(EMPTY, None)
+
+
+def av_join(a: AV, b: AV) -> AV:
+    return a if a == b else AV(a.base | b.base, None)
+
+
+class Loc(NamedTuple):
+    base: frozenset | None
+    off: int | None
+    size: int
+
+
+TOP = Loc(None, None, 0)
+
+
+def fmt_loc(loc: Loc) -> str:
+    if loc.base is None:
+        return "mem[?]"
+    if loc.off is None:
+        off = "+?"
+    else:
+        so = loc.off - (1 << 32) if loc.off >= 1 << 31 else loc.off      # signed for display
+        off = f"-{-so:#x}" if so < 0 else f"+{so:#x}"
+    if not loc.base:
+        return f"mem[{loc.off:#x}:{loc.size}]" if loc.off is not None else f"mem[?:{loc.size}]"
+    return f"mem[{'+'.join(sorted(loc.base))}{off}:{loc.size}]"
+
+
+# --------------------------------------------------------------------------- registers
+
+_REGMAP = register_map()
+_NAME_OF = {}
+for _n, (_o, _s) in _REGMAP.items():
+    _NAME_OF.setdefault((_o, _s), _n)
+
+ARG_REGS = ["r0", "r1", "r2", "r3"] + [f"s{i}" for i in range(16)]
+CALL_CLOBBER = (["r0", "r1", "r2", "r3", "r12"] + list(FLAG_REGS) +
+                ["Q", "GE1", "GE2", "GE3", "GE4"] + [f"s{i}" for i in range(16)])
+
+
+def reg_vn(name: str) -> V:
+    off, size = _REGMAP[name]
+    return V("register", off, size, name)
+
+
+def default_root(key: tuple[int, int]) -> AV:
+    name = _NAME_OF.get(key, f"reg{key[0]:x}_{key[1]}")
+    return AV(frozenset({f"{name}@in"}), 0)
+
+
+# --------------------------------------------------------------------------- state
+
+class State:
+    __slots__ = ("rt", "vals", "mem", "mv")
+
+    def __init__(self, rt=None, vals=None, mem=None, mv=None):
+        self.rt: set[int] = rt if rt is not None else set()
+        self.vals: dict[tuple[int, int], AV] = vals if vals is not None else {}
+        self.mem: set[Loc] = mem if mem is not None else set()
+        self.mv: dict[Loc, AV] = mv if mv is not None else {}
+
+    def copy(self) -> "State":
+        return State(set(self.rt), dict(self.vals), set(self.mem), dict(self.mv))
+
+    def __eq__(self, o) -> bool:
+        return (self.rt == o.rt and self.mem == o.mem and self.vals == o.vals
+                and self.mv == o.mv)
+
+    def join(self, o: "State") -> "State":
+        vals = {}
+        for k in self.vals.keys() | o.vals.keys():
+            a = self.vals.get(k) or default_root(k)
+            b = o.vals.get(k) or default_root(k)
+            j = av_join(a, b)
+            if j != default_root(k):
+                vals[k] = j
+        mv = {k: av_join(v, o.mv[k]) for k, v in self.mv.items() if k in o.mv}
+        return State(self.rt | o.rt, vals, self.mem | o.mem, mv)
+
+    # register helpers
+    def reg_tainted(self, v: V) -> bool:
+        return any(b in self.rt for b in range(v.offset, v.offset + v.size))
+
+    def get_val(self, v: V, insn_addr: int) -> AV:
+        key = (v.offset, v.size)
+        if key in self.vals:
+            return self.vals[key]
+        for (o, s) in self.vals:
+            if o < v.offset + v.size and v.offset < o + s:       # overlapping, other shape
+                return AV(frozenset({f"mix@{insn_addr:x}.{v.offset:x}"}), 0)
+        return default_root(key)
+
+    def set_val(self, v: V, val: AV) -> None:
+        key = (v.offset, v.size)
+        for k in [k for k in self.vals if k != key and k[0] < v.offset + v.size
+                  and v.offset < k[0] + k[1]]:
+            del self.vals[k]
+        if val == default_root(key):
+            self.vals.pop(key, None)
+        else:
+            self.vals[key] = val
+
+    def tainted_names(self) -> list[str]:
+        out = []
+        for n, (o, s) in _REGMAP.items():
+            if n in LOCAL_REGS or s > 4:
+                continue
+            if any(b in self.rt for b in range(o, o + s)):
+                out.append(n)
+        return out
+
+
+# --------------------------------------------------------------------------- aliasing
+
+@dataclass
+class Env:
+    cyclic_addrs: set[int]
+    noalias: bool = False
+
+    def single_root(self, root: str) -> bool:
+        if root.endswith("@in"):
+            return True
+        try:
+            a = int(root.split("@", 1)[1].split(".", 1)[0], 16)
+        except (IndexError, ValueError):
+            return False
+        return a not in self.cyclic_addrs
+
+
+def may_alias(a: Loc, b: Loc, noalias: bool) -> bool:
+    if a.base is None or b.base is None:
+        return True
+    if a.base == b.base:
+        if a.off is None or b.off is None:
+            return True
+        return a.off < b.off + b.size and b.off < a.off + a.size
+    if not noalias:
+        return True
+    return bool(a.base & b.base)
+
+
+def is_must(loc: Loc, env: Env) -> bool:
+    return (loc.base is not None and loc.off is not None and len(loc.base) <= 1
+            and all(env.single_root(r) for r in loc.base))
+
+
+# --------------------------------------------------------------------------- constant folding
+
+def _sx(v: int, n: int) -> int:
+    v &= mask(n)
+    return v - (1 << (8 * n)) if v >> (8 * n - 1) else v
+
+
+def _fold(oc: str, a: list[int], s: list[int], o: int) -> int | None:
+    x = a[0] if a else 0
+    y = a[1] if len(a) > 1 else 0
+    if oc == "COPY":
+        return x
+    if oc == "INT_ADD":
+        return x + y
+    if oc == "INT_SUB":
+        return x - y
+    if oc == "INT_MULT":
+        return x * y
+    if oc == "INT_AND":
+        return x & y
+    if oc == "INT_OR":
+        return x | y
+    if oc == "INT_XOR":
+        return x ^ y
+    if oc == "INT_LEFT":
+        return x << y if y < 8 * o else 0
+    if oc == "INT_RIGHT":
+        return x >> y if y < 8 * s[0] else 0
+    if oc == "INT_SRIGHT":
+        return _sx(x, s[0]) >> min(y, 8 * s[0])
+    if oc == "INT_NEGATE":
+        return ~x
+    if oc == "INT_2COMP":
+        return -x
+    if oc == "INT_ZEXT":
+        return x
+    if oc == "INT_SEXT":
+        return _sx(x, s[0])
+    if oc == "INT_EQUAL":
+        return int(x == y)
+    if oc == "INT_NOTEQUAL":
+        return int(x != y)
+    if oc == "INT_LESS":
+        return int(x < y)
+    if oc == "INT_LESSEQUAL":
+        return int(x <= y)
+    if oc == "INT_SLESS":
+        return int(_sx(x, s[0]) < _sx(y, s[1]))
+    if oc == "INT_SLESSEQUAL":
+        return int(_sx(x, s[0]) <= _sx(y, s[1]))
+    if oc == "INT_CARRY":
+        return int(x + y > mask(s[0]))
+    if oc == "INT_SCARRY":
+        r = _sx(x, s[0]) + _sx(y, s[1])
+        return int(r != _sx(r, s[0]))
+    if oc == "INT_SBORROW":
+        r = _sx(x, s[0]) - _sx(y, s[1])
+        return int(r != _sx(r, s[0]))
+    if oc == "BOOL_NEGATE":
+        return int(not x)
+    if oc == "BOOL_AND":
+        return int(bool(x) and bool(y))
+    if oc == "BOOL_OR":
+        return int(bool(x) or bool(y))
+    if oc == "BOOL_XOR":
+        return int(bool(x) != bool(y))
+    if oc == "SUBPIECE":
+        return x >> (8 * y)
+    if oc == "PIECE":
+        return (x << (8 * s[1])) | y
+    if oc == "POPCOUNT":
+        return bin(x & mask(s[0])).count("1")
+    if oc in ("INT_DIV", "INT_REM") and y:
+        return x // y if oc == "INT_DIV" else x % y
+    return None
+
+
+def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
+    if vals and all(not v.base and v.off is not None for v in vals):
+        r = _fold(oc, [v.off for v in vals], sizes, out_size)
+        if r is not None:
+            return AV(EMPTY, r & mask(out_size))
+    base = frozenset().union(*(v.base for v in vals)) if vals else EMPTY
+    if oc in ("COPY", "INT_ZEXT") and vals:
+        return vals[0]
+    if oc == "INT_ADD" and len(vals) == 2:
+        a, b = vals
+        if not (a.base and b.base) and a.off is not None and b.off is not None:
+            return AV(base, (a.off + b.off) & mask(out_size))
+    if oc == "INT_SUB" and len(vals) == 2:
+        a, b = vals
+        if a.off is not None and b.off is not None:
+            if not b.base:
+                return AV(a.base, (a.off - b.off) & mask(out_size))
+            if a.base == b.base:
+                return AV(EMPTY, (a.off - b.off) & mask(out_size))
+    return AV(base, None)
+
+
+def decided_by_clean_const(oc: str, ins: list[tuple[bool, AV]], out_size: int) -> bool:
+    """True if a clean operand alone fixes the result (AND/MULT with 0, OR with all
+    ones, BOOL_OR with true). A clean operand has its golden value in the faulty run
+    too, so the result cannot differ. Needed because SLEIGH writes e.g. the LSLS carry
+    as `((n == 0) && CY) || ...`: with n = 3 the old CY never reaches the new CY."""
+    for t, a in ins:
+        if t or a.base or a.off is None:
+            continue
+        if oc in ("BOOL_AND", "INT_AND", "INT_MULT") and a.off == 0:
+            return True
+        if oc == "BOOL_OR" and a.off != 0:
+            return True
+        if oc == "INT_OR" and a.off == mask(out_size):
+            return True
+    return False
+
+
+# --------------------------------------------------------------------------- transfer
+
+@dataclass
+class Effect:
+    reads_tainted: set[str] = field(default_factory=set)   # tainted architectural inputs
+    arch_writes: set[str] = field(default_factory=set)
+    mem_writes: list[Loc] = field(default_factory=list)
+    out_tainted: bool = False        # some architectural output may differ
+    decision_tainted: bool = False   # its control decision may differ
+    call_tainted: bool = False       # a call whose inputs may differ
+
+    def merge(self, o: "Effect") -> None:
+        self.reads_tainted |= o.reads_tainted
+        self.arch_writes |= o.arch_writes
+        self.out_tainted |= o.out_tainted
+        self.decision_tainted |= o.decision_tainted
+        self.call_tainted |= o.call_tainted
+
+
+def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
+              seed_regs: tuple[str, ...] = (), force: bool = False) -> Effect:
+    """Apply one instruction to `st` in place and return what it did.
+
+    seed  None   ordinary instruction
+          'data' faulted instruction, data-fault model: values it loads from memory
+                 are corrupted (for an instruction without loads: all destinations)
+          'skip' faulted instruction, skip model: every destination keeps a stale
+                 value; a skipped branch may also fall through
+          'regs' faulted instruction executes, then `seed_regs` are corrupted
+    force  True  instruction is control-dependent on a tainted decision: all of
+                 its architectural writes are tainted (implicit flow)
+    """
+    eff = Effect()
+    addr = L.insn.addr
+    ut: set[int] = set()                         # tainted bytes of unique-space temporaries
+    uv: dict[tuple[int, int], AV] = {}           # their golden values
+    cond = {"mode": False, "taint": False}
+    data_seed = seed == "data" and L.has_load
+    wrote: set[int] = set()          # register bytes written so far by this instruction
+    # Per-op record for the "why" column: which tainted inputs each op read and what
+    # it wrote. A backward pass at the end keeps only inputs that reach a tainted
+    # architectural output, a tainted store, or a tainted decision.
+    trace: list[dict] = []
+    cur: list[tuple] = []            # reads of the op being executed: (space, start, size, tainted, label)
+    why: set[str] = set()
+
+    def implicit() -> bool:
+        return cond["mode"] and cond["taint"]
+
+    def rd(v: V) -> tuple[bool, AV]:
+        if v.space == "const":
+            return False, AV(EMPTY, v.offset & mask(v.size))
+        if v.space == "unique":
+            # byte-granular: SLEIGH often writes a 4-byte temporary and reads 2-byte
+            # pieces of it (uadd16, usub16, sadd16, ...)
+            t = any(b in ut for b in range(v.offset, v.offset + v.size))
+            cur.append(("unique", v.offset, v.size, t, None))
+            val = uv.get((v.offset, v.size))
+            if val is None:
+                over = [a for (o, sz), a in uv.items() if o < v.offset + v.size and v.offset < o + sz]
+                val = AV(frozenset().union(*(a.base for a in over)), None) if over else UNKNOWN_INT
+            return t, val
+        if v.space == "register":
+            t = st.reg_tainted(v)
+            true_input = v.name not in LOCAL_REGS and not any(
+                b in wrote for b in range(v.offset, v.offset + v.size))
+            cur.append(("register", v.offset, v.size, t, v.label() if true_input else None))
+            return t, st.get_val(v, addr)
+        if v.space == "ram":                                   # direct memory read
+            loc = Loc(EMPTY, v.offset, v.size)
+            hits = [m for m in st.mem if may_alias(m, loc, env.noalias)]
+            cur.append(("ram", v.offset, v.size, bool(hits), fmt_loc(loc)))
+            return bool(hits) or data_seed, loaded_value(loc, f"{v.offset:x}")
+        return False, UNKNOWN_INT
+
+    def loaded_value(loc: Loc, tag: str) -> AV:
+        if is_must(loc, env) and loc in st.mv:
+            return st.mv[loc]                      # forwarded from an earlier store
+        return AV(frozenset({f"ld@{addr:x}.{tag}"}), 0)
+
+    def remember(loc: Loc, val: AV) -> None:
+        """Golden memory values: what this store leaves in memory (taint is separate)."""
+        clobbered = [k for k in st.mv if may_alias(k, loc, env.noalias)]
+        if is_must(loc, env) and not cond["mode"]:
+            for k in clobbered:
+                del st.mv[k]
+            st.mv[loc] = val
+        elif is_must(loc, env) and loc in st.mv:     # predicated store: either value
+            old = st.mv[loc]
+            for k in clobbered:
+                del st.mv[k]
+            st.mv[loc] = av_join(old, val)
+        else:
+            for k in clobbered:
+                del st.mv[k]
+
+    def store(aval: AV, size: int, vt: bool, at: bool, val: AV = UNKNOWN_INT) -> None:
+        vt = vt or force or implicit()
+        loc = Loc(aval.base, aval.off, size)
+        remember(loc, val)
+        eff.mem_writes.append(loc)
+        trace.append({"sink": at or vt, "reads": list(cur)})
+        if at:
+            st.mem.update((TOP, loc))
+            eff.out_tainted = True
+        elif vt:
+            st.mem.add(loc)
+            eff.out_tainted = True
+        elif not cond["mode"] and is_must(loc, env):
+            st.mem.difference_update({
+                m for m in st.mem
+                if m.base == loc.base and m.off is not None
+                and loc.off <= m.off and m.off + m.size <= loc.off + loc.size})
+
+    def wr(v: V, t: bool, val: AV) -> None:
+        weak = cond["mode"]
+        if v.space == "unique":
+            key = (v.offset, v.size)
+            rng = range(v.offset, v.offset + v.size)
+            t = t or implicit()
+            if weak and key in uv:
+                val = av_join(uv[key], val)
+            trace.append({"w": ("unique", v.offset, v.size), "t": t, "weak": weak,
+                          "arch": False, "reads": list(cur)})
+            if t:
+                ut.update(rng)
+            elif not weak:
+                ut.difference_update(rng)
+            for k in [k for k in uv if k != key and k[0] < v.offset + v.size and v.offset < k[0] + k[1]]:
+                del uv[k]
+            uv[key] = val
+            return
+        if v.space == "register":
+            arch = v.name not in LOCAL_REGS
+            t = t or implicit() or (force and arch)
+            rng = range(v.offset, v.offset + v.size)
+            trace.append({"w": ("register", v.offset, v.size), "t": t, "weak": weak,
+                          "arch": arch, "reads": list(cur)})
+            wrote.update(rng)
+            if t:
+                st.rt.update(rng)
+            elif not weak:
+                st.rt.difference_update(rng)
+            st.set_val(v, av_join(st.get_val(v, addr), val) if weak else val)
+            if arch:
+                eff.arch_writes.add(v.label())
+                eff.out_tainted |= t
+            return
+        if v.space == "ram":
+            store(AV(EMPTY, v.offset), v.size, t, False, val)
+
+    def call_effect(target_t: bool) -> None:
+        tainted_args = [n for n in ARG_REGS if st.reg_tainted(reg_vn(n))]
+        tin = target_t or bool(tainted_args) or bool(st.mem)
+        if tin:
+            why.update(tainted_args)
+            if st.mem:
+                why.add("memory")
+        for n in CALL_CLOBBER:
+            v = reg_vn(n)
+            val = AV(frozenset({f"ret@{addr:x}.{n}"}), 0) if n.startswith("r") else UNKNOWN_INT
+            wr(v, tin, val)
+        st.mv.clear()                              # callee may write any memory
+        if tin:
+            st.mem.add(TOP)
+            eff.call_tainted = True
+
+    for i, op in enumerate(L.ops):
+        oc = op.opcode
+        cur.clear()
+        if oc == "LOAD":
+            at, aval = rd(op.ins[1])
+            loc = Loc(aval.base, aval.off, op.out.size)
+            hits = [m for m in st.mem if may_alias(m, loc, env.noalias)]
+            cur.append(("ram", 0, 0, bool(hits), fmt_loc(loc)))
+            wr(op.out, at or bool(hits) or data_seed, loaded_value(loc, f"{i}"))
+        elif oc == "STORE":
+            at, aval = rd(op.ins[1])
+            vt, vval = rd(op.ins[2])
+            store(aval, op.ins[2].size, vt, at, vval)
+        elif oc == "CBRANCH":
+            t, _ = rd(op.ins[1])
+            tgt = op.ins[0]
+            trace.append({"sink": t, "reads": list(cur)})
+            if tgt.space == "ram" and tgt.offset != L.insn.end:
+                eff.decision_tainted |= t or implicit()
+            else:                                  # predication / internal skip
+                cond["mode"] = True
+                cond["taint"] |= t
+        elif oc == "BRANCH":
+            eff.decision_tainted |= implicit()
+        elif oc in ("BRANCHIND", "RETURN"):
+            t, _ = rd(op.ins[0])
+            trace.append({"sink": t, "reads": list(cur)})
+            eff.decision_tainted |= t or implicit()
+        elif oc in ("CALL", "CALLIND"):
+            tt = rd(op.ins[0])[0] if oc == "CALLIND" else False
+            trace.append({"sink": tt, "reads": list(cur)})
+            tt = tt or implicit()
+            eff.decision_tainted |= tt
+            call_effect(tt)
+        elif oc == "CALLOTHER":
+            ins = [rd(v) for v in op.ins[1:]]
+            if op.out is not None:
+                base = frozenset().union(*(a.base for _, a in ins)) if ins else EMPTY
+                wr(op.out, any(t for t, _ in ins), AV(base, None))
+        else:
+            ins = [rd(v) for v in op.ins]
+            if op.out is not None:
+                val = evaluate(oc, [a for _, a in ins], [v.size for v in op.ins], op.out.size)
+                t = any(t for t, _ in ins) and not decided_by_clean_const(oc, ins, op.out.size)
+                wr(op.out, t, val)
+
+    # ---- why: walk the op trace backwards from tainted sinks and final arch writes
+    needed: set[tuple[str, int]] = set()
+    last_seen: set[int] = set()
+    for e in reversed(trace):
+        if "w" in e:
+            sp, start, size = e["w"]
+            nb = [(sp, b) for b in range(start, start + size)]
+            final_arch = (sp == "register" and e["arch"]
+                          and not any(b in last_seen for b in range(start, start + size)))
+            if sp == "register":
+                last_seen.update(range(start, start + size))
+            matters = e["t"] and (final_arch or any(x in needed for x in nb))
+            if not e["weak"]:
+                needed.difference_update(nb)
+        else:
+            matters = e["sink"]
+        if matters:
+            for (sp, start, size, t, label) in e["reads"]:
+                if not t:
+                    continue
+                if label:
+                    why.add(label)
+                else:
+                    needed.update((sp, b) for b in range(start, start + size))
+    eff.reads_tainted |= why
+
+    # ---- fault seeding (applied after the golden execution of the faulted insn)
+    if seed in ("data", "skip") and not data_seed:
+        for name in eff.arch_writes:
+            st.rt.update(range(*_span(name)))
+        st.mem.update(eff.mem_writes)
+        if L.kind in ("call", "callind"):
+            st.mem.add(TOP)                         # callee's stores did not happen
+        eff.out_tainted |= bool(eff.arch_writes or eff.mem_writes)
+        if L.kind in ("cbranch", "branch", "return", "branchind", "callind") or L.is_decision:
+            eff.decision_tainted = True
+    elif seed == "regs":
+        for name in seed_regs:
+            st.rt.update(range(*_span(name)))
+        eff.out_tainted = True
+    return eff
+
+
+def _span(name: str) -> tuple[int, int]:
+    off, size = _REGMAP[name]
+    return off, off + size
+
+
+def expand_regs(spec: str) -> tuple[str, ...]:
+    """'r0,flags,ZR' -> ('r0','NG','ZR','CY','OV')"""
+    out: list[str] = []
+    lookup = {n.lower(): n for n in _REGMAP}
+    for tok in (t.strip() for t in spec.split(",") if t.strip()):
+        if tok.lower() in ("flags", "nzcv", "apsr"):
+            out += list(FLAG_REGS)
+        elif tok.lower() in lookup:
+            out.append(lookup[tok.lower()])
+        elif tok.lower() in ("n", "z", "c", "v"):
+            out.append({"n": "NG", "z": "ZR", "c": "CY", "v": "OV"}[tok.lower()])
+        else:
+            raise ValueError(f"unknown register '{tok}'")
+    return tuple(dict.fromkeys(out))

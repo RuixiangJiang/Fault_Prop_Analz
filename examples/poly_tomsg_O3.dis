@@ -1,0 +1,94 @@
+
+tomsg_O3.o:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00000000 <poly_tomsg>:
+   0:	b510      	push	{r4, lr}
+   2:	1e42      	subs	r2, r0, #1
+   4:	f501 7c00 	add.w	ip, r1, #512	@ 0x200
+   8:	2000      	movs	r0, #0
+   a:	f802 0f01 	strb.w	r0, [r2, #1]!
+   e:	f9b1 3000 	ldrsh.w	r3, [r1]
+  12:	005b      	lsls	r3, r3, #1
+  14:	f203 6381 	addw	r3, r3, #1665	@ 0x681
+  18:	ebc3 1483 	rsb	r4, r3, r3, lsl #6
+  1c:	ebc3 2304 	rsb	r3, r3, r4, lsl #8
+  20:	eb03 0383 	add.w	r3, r3, r3, lsl #2
+  24:	f3c3 7300 	ubfx	r3, r3, #28, #1
+  28:	7013      	strb	r3, [r2, #0]
+  2a:	f9b1 e002 	ldrsh.w	lr, [r1, #2]
+  2e:	ea4f 0e4e 	mov.w	lr, lr, lsl #1
+  32:	f20e 6e81 	addw	lr, lr, #1665	@ 0x681
+  36:	ebce 148e 	rsb	r4, lr, lr, lsl #6
+  3a:	ebce 2e04 	rsb	lr, lr, r4, lsl #8
+  3e:	eb0e 0e8e 	add.w	lr, lr, lr, lsl #2
+  42:	ea4f 6ede 	mov.w	lr, lr, lsr #27
+  46:	f00e 0e02 	and.w	lr, lr, #2
+  4a:	ea43 030e 	orr.w	r3, r3, lr
+  4e:	7013      	strb	r3, [r2, #0]
+  50:	f9b1 e004 	ldrsh.w	lr, [r1, #4]
+  54:	ea4f 0e4e 	mov.w	lr, lr, lsl #1
+  58:	f20e 6e81 	addw	lr, lr, #1665	@ 0x681
+  5c:	ebce 148e 	rsb	r4, lr, lr, lsl #6
+  60:	ebce 2e04 	rsb	lr, lr, r4, lsl #8
+  64:	eb0e 0e8e 	add.w	lr, lr, lr, lsl #2
+  68:	ea4f 6e9e 	mov.w	lr, lr, lsr #26
+  6c:	f00e 0e04 	and.w	lr, lr, #4
+  70:	ea43 030e 	orr.w	r3, r3, lr
+  74:	7013      	strb	r3, [r2, #0]
+  76:	f9b1 e006 	ldrsh.w	lr, [r1, #6]
+  7a:	ea4f 0e4e 	mov.w	lr, lr, lsl #1
+  7e:	f20e 6e81 	addw	lr, lr, #1665	@ 0x681
+  82:	ebce 148e 	rsb	r4, lr, lr, lsl #6
+  86:	ebce 2e04 	rsb	lr, lr, r4, lsl #8
+  8a:	eb0e 0e8e 	add.w	lr, lr, lr, lsl #2
+  8e:	ea4f 6e5e 	mov.w	lr, lr, lsr #25
+  92:	f00e 0e08 	and.w	lr, lr, #8
+  96:	ea43 030e 	orr.w	r3, r3, lr
+  9a:	7013      	strb	r3, [r2, #0]
+  9c:	f9b1 e008 	ldrsh.w	lr, [r1, #8]
+  a0:	ea4f 0e4e 	mov.w	lr, lr, lsl #1
+  a4:	f20e 6e81 	addw	lr, lr, #1665	@ 0x681
+  a8:	ebce 148e 	rsb	r4, lr, lr, lsl #6
+  ac:	ebce 2e04 	rsb	lr, lr, r4, lsl #8
+  b0:	eb0e 0e8e 	add.w	lr, lr, lr, lsl #2
+  b4:	ea4f 6e1e 	mov.w	lr, lr, lsr #24
+  b8:	f00e 0e10 	and.w	lr, lr, #16
+  bc:	ea43 030e 	orr.w	r3, r3, lr
+  c0:	7013      	strb	r3, [r2, #0]
+  c2:	f9b1 e00a 	ldrsh.w	lr, [r1, #10]
+  c6:	ea4f 0e4e 	mov.w	lr, lr, lsl #1
+  ca:	f20e 6e81 	addw	lr, lr, #1665	@ 0x681
+  ce:	ebce 148e 	rsb	r4, lr, lr, lsl #6
+  d2:	ebce 2e04 	rsb	lr, lr, r4, lsl #8
+  d6:	eb0e 0e8e 	add.w	lr, lr, lr, lsl #2
+  da:	ea4f 5ede 	mov.w	lr, lr, lsr #23
+  de:	f00e 0e20 	and.w	lr, lr, #32
+  e2:	3110      	adds	r1, #16
+  e4:	ea43 030e 	orr.w	r3, r3, lr
+  e8:	7013      	strb	r3, [r2, #0]
+  ea:	f931 ec04 	ldrsh.w	lr, [r1, #-4]
+  ee:	ea4f 0e4e 	mov.w	lr, lr, lsl #1
+  f2:	f20e 6e81 	addw	lr, lr, #1665	@ 0x681
+  f6:	ebce 148e 	rsb	r4, lr, lr, lsl #6
+  fa:	ebce 2e04 	rsb	lr, lr, r4, lsl #8
+  fe:	eb0e 0e8e 	add.w	lr, lr, lr, lsl #2
+ 102:	ea4f 5e9e 	mov.w	lr, lr, lsr #22
+ 106:	f00e 0e40 	and.w	lr, lr, #64	@ 0x40
+ 10a:	ea43 030e 	orr.w	r3, r3, lr
+ 10e:	7013      	strb	r3, [r2, #0]
+ 110:	f931 ec02 	ldrsh.w	lr, [r1, #-2]
+ 114:	ea4f 0e4e 	mov.w	lr, lr, lsl #1
+ 118:	f20e 6e81 	addw	lr, lr, #1665	@ 0x681
+ 11c:	ebce 148e 	rsb	r4, lr, lr, lsl #6
+ 120:	ebce 2e04 	rsb	lr, lr, r4, lsl #8
+ 124:	eb0e 0e8e 	add.w	lr, lr, lr, lsl #2
+ 128:	ea4f 7e1e 	mov.w	lr, lr, lsr #28
+ 12c:	ea43 13ce 	orr.w	r3, r3, lr, lsl #7
+ 130:	458c      	cmp	ip, r1
+ 132:	7013      	strb	r3, [r2, #0]
+ 134:	f47f af69 	bne.w	a <poly_tomsg+0xa>
+ 138:	bd10      	pop	{r4, pc}
+ 13a:	bf00      	nop

@@ -1,0 +1,210 @@
+"""Step 3 - control-flow graph of the snippet.
+
+Blocks are maximal straight-line runs. A block ends after any instruction with
+more than one successor or a non-fallthrough successor, and a new block starts at
+every branch target inside the snippet and after every gap (literal pool).
+
+EXIT (= -1) stands for "leaves the snippet": returns, indirect jumps, branches to
+addresses outside the snippet, and falling off the end.
+
+Also computed:
+    cyclic       blocks that lie on a loop (strongly connected, or self-loop);
+                 used to decide when a memory location denotes a single address
+    postdoms     post-dominator sets, with EXIT as the root
+    region(b)    blocks control-dependent on the decision that ends block b:
+                 everything reachable from b's successors before reaching b's
+                 immediate post-dominator (the reconvergence point)
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from .step2_lift import Lifted
+
+EXIT = -1
+
+
+@dataclass
+class CFG:
+    lifted: list[Lifted]
+    blocks: list[list[int]] = field(default_factory=list)   # instruction indices
+    block_of: dict[int, int] = field(default_factory=dict)  # insn idx -> block id
+    succ: dict[int, list[int]] = field(default_factory=dict)
+    pred: dict[int, list[int]] = field(default_factory=dict)
+    cyclic: set[int] = field(default_factory=set)
+    warnings: list[str] = field(default_factory=list)
+
+    # ------------------------------------------------------------------ build
+    @classmethod
+    def build(cls, lifted: list[Lifted]) -> "CFG":
+        g = cls(lifted)
+        idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
+        n = len(lifted)
+
+        def target_idx(addr):
+            if addr is None:
+                return None
+            k = idx_of.get(addr)
+            if k is None:
+                inside = any(L.insn.addr < addr < L.insn.end for L in lifted)
+                if inside:
+                    g.warnings.append(f"branch target {addr:#x} is inside an instruction")
+            return k
+
+        leaders = {0}
+        for k, L in enumerate(lifted):
+            if k + 1 < n and lifted[k + 1].insn.addr != L.insn.end:
+                leaders.add(k + 1)                       # gap
+            if L.succs != [L.insn.end] and k + 1 < n:
+                leaders.add(k + 1)                       # after any control transfer
+            for a in L.succs:
+                t = target_idx(a)
+                if t is not None and a != L.insn.end:
+                    leaders.add(t)                       # branch target
+
+        cur: list[int] = []
+        for k in range(n):
+            if k in leaders and cur:
+                g.blocks.append(cur)
+                cur = []
+            cur.append(k)
+        if cur:
+            g.blocks.append(cur)
+        for b, blk in enumerate(g.blocks):
+            for k in blk:
+                g.block_of[k] = b
+
+        for b, blk in enumerate(g.blocks):
+            last = lifted[blk[-1]]
+            outs: list[int] = []
+            for a in last.succs:
+                t = target_idx(a)
+                if t is None:
+                    if a is not None and a == last.insn.end and blk[-1] + 1 < n:
+                        g.warnings.append(f"{last.insn.addr:#x} falls through into a gap")
+                    outs.append(EXIT)
+                else:
+                    outs.append(g.block_of[t])
+            g.succ[b] = list(dict.fromkeys(outs))
+        g.pred = {b: [] for b in range(len(g.blocks))}
+        for b, ss in g.succ.items():
+            for s in ss:
+                if s != EXIT:
+                    g.pred[s].append(b)
+        g.cyclic = g._find_cyclic()
+        return g
+
+    # ------------------------------------------------------------------ loops
+    def _find_cyclic(self) -> set[int]:
+        index, low, onstack, stack, out = {}, {}, set(), [], set()
+        counter = [0]
+
+        def strong(v):                       # iterative Tarjan would be nicer; snippets are small
+            index[v] = low[v] = counter[0]
+            counter[0] += 1
+            stack.append(v)
+            onstack.add(v)
+            for w in self.succ[v]:
+                if w == EXIT:
+                    continue
+                if w not in index:
+                    strong(w)
+                    low[v] = min(low[v], low[w])
+                elif w in onstack:
+                    low[v] = min(low[v], index[w])
+            if low[v] == index[v]:
+                comp = []
+                while True:
+                    w = stack.pop()
+                    onstack.discard(w)
+                    comp.append(w)
+                    if w == v:
+                        break
+                if len(comp) > 1 or v in self.succ[v]:
+                    out.update(comp)
+
+        import sys
+        sys.setrecursionlimit(max(10000, 4 * len(self.blocks)))
+        for v in range(len(self.blocks)):
+            if v not in index:
+                strong(v)
+        return out
+
+    # ------------------------------------------------------------------ post-dominators
+    def postdoms(self, extra: dict[int, list[int]] | None = None) -> dict[int, set[int]]:
+        succ = {b: list(s) for b, s in self.succ.items()}
+        for b, more in (extra or {}).items():
+            succ[b] = list(dict.fromkeys(succ[b] + more))
+        nodes = list(range(len(self.blocks)))
+        # blocks that cannot reach EXIT (infinite loops) get a virtual edge to EXIT
+        reach = {EXIT}
+        changed = True
+        while changed:
+            changed = False
+            for b in nodes:
+                if b not in reach and any(s in reach for s in succ[b]):
+                    reach.add(b)
+                    changed = True
+        for b in nodes:
+            if b not in reach:
+                succ[b] = succ[b] + [EXIT]
+        allset = set(nodes) | {EXIT}
+        pd = {b: set(allset) for b in nodes}
+        pd[EXIT] = {EXIT}
+        changed = True
+        while changed:
+            changed = False
+            for b in reversed(nodes):
+                new = set.intersection(*(pd[s] for s in succ[b])) | {b}
+                if new != pd[b]:
+                    pd[b] = new
+                    changed = True
+        self._succ_aug = succ
+        return pd
+
+    @staticmethod
+    def ipdom(pd: dict[int, set[int]], b: int) -> int:
+        strict = pd[b] - {b}
+        for d in strict:
+            if pd[d] == strict:
+                return d
+        return EXIT
+
+    def region(self, b: int, extra_succs: list[int] | None = None) -> set[int]:
+        """Blocks whose execution depends on the decision at the end of block b."""
+        extra = {b: extra_succs} if extra_succs else None
+        pd = self.postdoms(extra)
+        succ = self._succ_aug
+        ip = self.ipdom(pd, b)
+        seen: set[int] = set()
+        stack = [s for s in succ[b] if s not in (ip, EXIT)]
+        while stack:
+            x = stack.pop()
+            if x in seen or x == ip or x == EXIT:
+                continue
+            seen.add(x)
+            stack.extend(succ[x])
+        return seen
+
+    # ------------------------------------------------------------------ helpers
+    def entries(self) -> list[int]:
+        """Block 0 plus any block with no predecessor inside the snippet."""
+        return [b for b in range(len(self.blocks)) if b == 0 or not self.pred[b]]
+
+    def rpo(self) -> list[int]:
+        seen, order = set(), []
+
+        def dfs(v):
+            seen.add(v)
+            for w in self.succ[v]:
+                if w != EXIT and w not in seen:
+                    dfs(w)
+            order.append(v)
+
+        for e in self.entries():
+            if e not in seen:
+                dfs(e)
+        for b in range(len(self.blocks)):
+            if b not in seen:
+                dfs(b)
+        return list(reversed(order))

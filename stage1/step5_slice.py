@@ -1,0 +1,142 @@
+"""Step 5 - seed the fault and run the analysis to a fixpoint.
+
+Inner loop: a standard forward worklist over basic blocks (reverse post-order
+priority). Block in-states are joined (union of taint, join of golden values)
+until nothing changes. The faulted instruction is re-seeded every time it is
+visited, so a fault inside a loop is modelled as "may happen in any iteration".
+
+Outer loop: control dependence. After each inner fixpoint, every instruction
+whose control decision is tainted (a branch reading a tainted flag/register, a
+return through a tainted pc, or the faulted branch itself) contributes its
+control region from step 3. Every instruction in those regions is re-run with
+force=True (all of its writes are tainted, because whether and how it executes
+depends on the corrupted decision). Regions only grow, so this terminates.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from heapq import heappop, heappush
+
+from .step2_lift import Lifted
+from .step3_cfg import CFG, EXIT
+from .step4_domain import Effect, Env, State, exec_insn, fmt_loc
+
+
+@dataclass
+class SliceResult:
+    lifted: list[Lifted]
+    cfg: CFG
+    fault_idx: int
+    model: str
+    seed_regs: tuple[str, ...]
+    noalias: bool
+    effects: dict[int, Effect]
+    control_from: dict[int, set[int]]
+    decisions: set[int]
+    seed_desc: list[str]
+    exit_regs: list[str]
+    exit_mem: list[str]
+    rounds: int
+    warnings: list[str] = field(default_factory=list)
+
+    def is_affected(self, k: int) -> bool:
+        if k == self.fault_idx:
+            return False
+        e = self.effects.get(k)
+        return bool(k in self.control_from or
+                    (e and (e.out_tainted or e.decision_tainted or e.call_tainted)))
+
+    def affected(self) -> list[int]:
+        return [k for k in range(len(self.lifted)) if self.is_affected(k)]
+
+
+def _fixpoint(lifted, cfg: CFG, env: Env, fault_idx, model, seed_regs, forced, max_visits):
+    rpo = cfg.rpo()
+    prio = {b: i for i, b in enumerate(rpo)}
+    in_state: dict[int, State] = {}
+    heap: list[tuple[int, int]] = []
+    queued: set[int] = set()
+    for e in cfg.entries():
+        in_state[e] = State()
+        heappush(heap, (prio[e], e))
+        queued.add(e)
+    effects: dict[int, Effect] = {}
+    exit_state: State | None = None
+    visits = 0
+    while heap:
+        _, b = heappop(heap)
+        queued.discard(b)
+        visits += 1
+        if visits > max_visits:
+            raise RuntimeError(f"fixpoint did not converge after {max_visits} block visits")
+        st = in_state[b].copy()
+        for k in cfg.blocks[b]:
+            seed = model if k == fault_idx else None
+            eff = exec_insn(lifted[k], st, env, seed, seed_regs, force=k in forced)
+            effects.setdefault(k, Effect()).merge(eff)
+        for s in cfg.succ[b]:
+            if s == EXIT:
+                exit_state = st.copy() if exit_state is None else exit_state.join(st)
+                continue
+            new = st.copy() if s not in in_state else in_state[s].join(st)
+            if s not in in_state or new != in_state[s]:
+                in_state[s] = new
+                if s not in queued:
+                    heappush(heap, (prio[s], s))
+                    queued.add(s)
+    return effects, exit_state
+
+
+def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data",
+              seed_regs: tuple[str, ...] = (), noalias: bool = False,
+              max_visits: int = 200000) -> SliceResult:
+    if model not in ("data", "skip", "regs"):
+        raise ValueError("model must be data, skip or regs")
+    if model == "regs" and not seed_regs:
+        raise ValueError("model 'regs' needs a register list")
+    cyclic_addrs = {lifted[k].insn.addr for b in cfg.cyclic for k in cfg.blocks[b]}
+    env = Env(cyclic_addrs, noalias)
+    idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
+    warnings = list(cfg.warnings)
+    if cfg.block_of[fault_idx] in cfg.cyclic:
+        warnings.append("faulted instruction is inside a loop: the fault is assumed "
+                        "possible in any iteration")
+
+    # what the seed corrupts, for the report
+    probe = State()
+    exec_insn(lifted[fault_idx], probe, env, model, seed_regs)
+    seed_desc = probe.tainted_names() + sorted(fmt_loc(m) for m in probe.mem)
+
+    forced: dict[int, set[int]] = {}
+    rounds = 0
+    while True:
+        rounds += 1
+        effects, exit_state = _fixpoint(lifted, cfg, env, fault_idx, model, seed_regs,
+                                        forced, max_visits)
+        decisions = {k for k, e in effects.items() if e.decision_tainted}
+        new_forced: dict[int, set[int]] = {}
+        for d in sorted(decisions):
+            L = lifted[d]
+            b = cfg.block_of[d]
+            extra = None
+            if d == fault_idx and model == "skip" and L.kind in (
+                    "branch", "return", "branchind", "cbranch"):
+                ft = idx_of.get(L.insn.end)
+                extra = [cfg.block_of[ft] if ft is not None else EXIT]
+            if cfg.blocks[b][-1] != d or not (L.is_decision or extra):
+                continue        # one successor: nothing inside the snippet depends on it
+            for rb in cfg.region(b, extra):
+                for k in cfg.blocks[rb]:
+                    new_forced.setdefault(k, set()).add(d)
+        if new_forced == forced:
+            break
+        forced = new_forced
+
+    exit_regs = exit_state.tainted_names() if exit_state else []
+    exit_mem = sorted(fmt_loc(m) for m in exit_state.mem) if exit_state else []
+    if any(lifted[k].sleigh_cy_suspect for k in range(len(lifted))):
+        warnings.append("some flag-setting instructions compute a shifter carry that "
+                        "SLEIGH does not write to CY (Ghidra issue #6568); Stage 1 keeps "
+                        "CY's previous taint there (over-approximation). Marked '*' below.")
+    return SliceResult(lifted, cfg, fault_idx, model, seed_regs, noalias, effects, forced,
+                       decisions, seed_desc, exit_regs, exit_mem, rounds, warnings)
