@@ -376,6 +376,47 @@ done:
 nop
 """, 0x08000000, "data", {}, {0x08000002, 0x08000008, 0x0800000C}),
 
+    # ------------------------------------------------------------- review round 4 (Dec 2026)
+    # r3 = (r4 & 0) | 0x20000000 is an absolute address: it may alias [r5] under --noalias
+    "and_zero_absolute_noalias": ("""
+ldr   r0, [r1]
+and.w r3, r4, #0
+orr.w r3, r3, #0x20000000
+str   r0, [r3]
+ldr   r6, [r5]
+add.w r7, r6, #1
+""", 0x08000000, "data", {"noalias": True}, {0x0800000A, 0x0800000C, 0x0800000E}),
+
+    # corrupted target: the faulty run may land on target_b, which the golden run never runs
+    "corrupted_indirect_target": ("""
+adr.w r3, target_a
+orr.w r3, r3, #1
+bx    r3
+target_a:
+mov.w r1, #10
+b.n   done
+target_b:
+mov.w r2, #20
+done:
+add.w r4, r2, #1
+""", 0x08000000, "data", {},
+        {0x08000004, 0x08000008, 0x0800000A, 0x0800000E, 0x08000010, 0x08000014}),
+
+    # conditional call into the snippet: when it is not taken, add.w reads the faulted r0
+    "conditional_internal_call": ("""
+ldr   r0, [r4]
+cmp   r5, #0
+it    eq
+bleq  helper
+add.w r1, r0, #1
+b.n   done
+helper:
+mov.w r0, #0
+bx    lr
+done:
+nop
+""", 0x08000000, "data", {}, {0x08000006, 0x0800000A}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486
@@ -413,25 +454,117 @@ def test_call_exit_memory_unknown():
     assert "mem[?]" in res.exit_mem, res.exit_mem
 
 
-def test_s_form_classes():
+def _gas(lines: list[str]) -> set[int]:
+    """Assemble one line per entry with GNU as (warnings are errors); return the
+    indices of the lines it rejects."""
+    import re
+    import subprocess
+    import tempfile
+    head = [".syntax unified", ".thumb", ".cpu cortex-m4", ".text"]
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "a.s")
+        with open(path, "w") as fh:
+            fh.write("\n".join(head + lines) + "\n")
+        r = subprocess.run([find_tool("arm-none-eabi-as"), "-mthumb", "-mcpu=cortex-m4",
+                            "--fatal-warnings", path, "-o", os.path.join(d, "a.o")],
+                           capture_output=True, text=True)
+    return {int(m.group(1)) - len(head) - 1 for m in re.finditer(r"a\.s:(\d+): (?:Error|Warning)", r.stderr)}
+
+
+def test_modified_immediates_match_gas():
+    """modified_imm() against GNU as for 0..4095 and a few hundred wider constants."""
     if not HAVE_BINUTILS:
         raise unittest.SkipTest("arm-none-eabi binutils not found")
-    from stage1.step6_report import classify_mnemonic, s_form
-    src = """
-ldr   r0, [r4]
-addw  r1, r0, #128
-addw  r2, r0, #1665
-subw  r3, r0, #128
-add.w r5, r0, #1
-adds  r6, r0, #1
-add   r7, sp, #8
-mla   r8, r0, r1, r2
-"""
-    got = []
-    for L in lift(load_listing(src))[1:]:
-        got.append(s_form(classify_mnemonic(L.insn.mnem), L.flags_written, L.insn.ops))
-    assert got == ["operand_dependent"] * 3 + ["potentially_available", "already",
-                                               "operand_dependent", "unavailable"], got
+    import random
+    from stage1.step6_report import modified_imm
+    rng = random.Random(4)
+    vals = list(range(4096)) + [rng.getrandbits(32) for _ in range(300)]
+    vals += [(b << k) & 0xFFFFFFFF for b in (0x81, 0xFF, 0xA5) for k in range(0, 32)]
+    vals += [b * m for b in (1, 0x5A, 0xFF) for m in (0x00010001, 0x01000100, 0x01010101)]
+    rejected = _gas([f"teq.w r0, #{v}" for v in vals])          # teq has no substitute form
+    bad = [hex(v) for n, v in enumerate(vals) if modified_imm(v)[0] == (n in rejected)]
+    assert not bad, f"modified_imm disagrees with GNU as for {bad[:10]}"
+    assert modified_imm(128) == (True, False) and modified_imm(1665) == (False, False)
+    assert modified_imm(0x20000000) == (True, True) and modified_imm(0xFF00FF00) == (True, False)
+
+
+# (original instruction, IT condition or None, expected s-form name or None = unavailable)
+S_FORMS = [
+    ("mov r1, r0", None, "movs"), ("mov r9, r8", None, "movs.w"), ("mov.w r1, r0", None, "movs.w"),
+    ("movne r1, r0", "ne", "movs.w"), ("mov.w r1, #0xff00", None, "movs.w"),
+    ("mov.w r1, #0x20000000", None, "movs.w"), ("movne r1, #5", "ne", "movs.w"),
+    ("movw r1, #128", None, "movs.w"), ("movw r1, #0x8000", None, "movs.w"), ("movw r1, #0x1234", None, None),
+    ("mvn.w r1, r0", None, "mvns.w"), ("mvn r1, #0xff", None, "mvns.w"), ("mvn.w r1, r0, lsl #3", None, "mvns.w"),
+    ("lsl.w r1, r0, #3", None, "lsls.w"), ("lsr.w r1, r0, #32", None, "lsrs.w"), ("asr.w r1, r0, #5", None, "asrs.w"),
+    ("ror.w r1, r0, #7", None, "rors.w"), ("rrx r1, r0", None, "rrxs.w"), ("lsl.w r2, r6, r7", None, "lsls.w"),
+    ("lslne r1, r1, r2", "ne", "lsls.w"), ("lslne r1, r0, #3", "ne", "lsls.w"),
+    ("add.w r1, r0, #1", None, "adds.w"), ("addw r1, r0, #128", None, "adds.w"),
+    ("addw r2, r0, #1665", None, None), ("subw r3, r0, #128", None, "subs.w"),
+    ("subw r3, r0, #1665", None, None), ("add r8, r1", None, "adds.w"), ("add r1, r0", None, "adds"),
+    ("add r0, sp, #8", None, "adds.w"), ("sub sp, #8", None, "subs.w"), ("add r1, sp", None, "adds.w"),
+    ("add sp, r1", None, "adds.w"), ("add.w r1, r0, r2, lsl #2", None, "adds.w"),
+    ("addeq r1, r1, r2", "eq", "adds.w"), ("addne r1, #200", "ne", "adds.w"), ("add r0, pc, #8", None, None),
+    ("addw r1, sp, #16", None, "adds.w"), ("addw r1, sp, #1665", None, None),
+    ("sub.w r1, r0, r2, asr #3", None, "subs.w"), ("adc.w r5, r4, r6", None, "adcs.w"),
+    ("adceq r1, r1, r2", "eq", "adcs.w"), ("sbc.w r1, r2, #255", None, "sbcs.w"),
+    ("rsb r1, r0, #0", None, "rsbs.w"), ("rsb r1, r0, #100", None, "rsbs.w"),
+    ("rsbne r1, r0, #0", "ne", "rsbs.w"), ("rsb r1, r0, r2, lsl #4", None, "rsbs.w"),
+    ("and.w r1, r2, r0, lsl #1", None, "ands.w"), ("and.w r1, r2, #0xff", None, "ands.w"),
+    ("and.w r1, r2, #0xff000000", None, "ands.w"), ("orr.w r3, r3, #0x20000000", None, "orrs.w"),
+    ("eor.w r1, r2, r3", None, "eors.w"), ("bic.w r1, r2, #3", None, "bics.w"), ("orn r1, r2, r3", None, "orns.w"),
+    ("andeq r1, r1, r2", "eq", "ands.w"), ("orr.w r1, r2, r3, rrx", None, "orrs.w"),
+    ("mul.w r0, r1, r0", None, "muls"), ("mul.w r0, r0, r1", None, "muls"), ("mul.w r0, r1, r2", None, None),
+    ("mul.w r8, r1, r8", None, None), ("muleq r0, r1, r0", "eq", None), ("mla r8, r0, r1, r2", None, None),
+]
+
+
+def test_s_forms_match_gas_and_pcode():
+    """For every case: the s-form name; GNU as accepts the s-form text (warnings are
+    errors) and gives the stated size; the lifted s-form writes exactly the stated
+    must/may flags and the same registers as the original. For the unavailable ones,
+    GNU as rejects the obvious s-form spelling or encodes something that sets no flags."""
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step4_domain import flag_semantics
+    from stage1.step6_report import classify_mnemonic, s_form_info
+
+    def prog(text, cond):
+        return f"it {cond}\n{text}" if cond else text
+
+    problems, naive = [], []
+    for text, cond, name in S_FORMS:
+        L = lift(load_listing(prog(text, cond)))[-1]
+        info = s_form_info(L)
+        if info["name"] != name:
+            problems.append(f"{text}: s-form {info['name']} ({info['note']}), expected {name}")
+            continue
+        if name is None:
+            cls = classify_mnemonic(L.insn.mnem)
+            base = {"addw": "add", "subw": "sub", "movw": "mov"}.get(cls["op"], cls["op"])
+            naive.append((text, prog(f"{base}s{cls['cond']}.w {L.insn.ops}", cond)))
+            continue
+        S = lift(load_listing(prog(info["text"], cond)))[-1]
+        fs = flag_semantics(S)
+        flags = {"NG", "ZR", "CY", "OV"}
+        if len(S.insn.raw) != info["size"]:
+            problems.append(f"{text}: {info['text']} is {len(S.insn.raw)} bytes, stated {info['size']}")
+        if (fs["must_write"], fs["may_write"]) != (info["must"], info["may"]):
+            problems.append(f"{text}: {S.insn.text} writes must {fs['must_write']} may "
+                            f"{fs['may_write']}, stated {info['must']} {info['may']}")
+        if S.reg_writes - flags != L.reg_writes - flags:
+            problems.append(f"{text}: {S.insn.text} writes {sorted(S.reg_writes - flags)}")
+    rejected = _gas([line for _, p in naive for line in p.split("\n")])
+    rows, n = [], 0
+    for text, p in naive:                     # line indices of each naive program
+        k = p.count("\n") + 1
+        rows.append((text, set(range(n, n + k))))
+        n += k
+    for (text, p), (_, idx) in zip(naive, rows):
+        if not idx & rejected:                # accepted: it must not have become flag-setting
+            got = lift(load_listing(p))[-1]   # (as turns adds.w r0, pc, #8 into addw)
+            if got.flags_written:
+                problems.append(f"{text}: stated unavailable, but GNU as encodes {got.insn.text}")
+    assert not problems, "\n".join(problems)
 
 
 def _result(src, fault, model="data"):
@@ -446,7 +579,8 @@ def test_flag_semantics():
         raise unittest.SkipTest("arm-none-eabi binutils not found")
     from stage1.step6_report import flag_table
     res = _result("adds r0, r1, #1\nadd.w r2, r0, #1\nlsls r3, r2, #6\n"
-                  "ands.w r4, r3, #1\nadc.w r5, r4, r6\nlsls.w r7, r6, r7\n", 0x08000000)
+                  "ands.w r4, r3, #1\nadc.w r5, r4, r6\nlsls.w r7, r6, r7\n"
+                  "eors.w r1, r2, r3\nadcs.w r1, r2, r3\n", 0x08000000)
     f = flag_table(res)
     assert f[2] == {"effective_read": [], "must_write": ["NG", "ZR", "CY"],
                     "may_write": [], "preserved": ["OV"]}, f[2]               # lsls #6
@@ -454,6 +588,11 @@ def test_flag_semantics():
     assert f[4]["effective_read"] == ["CY"], f[4]                              # adc
     assert f[5] == {"effective_read": [], "must_write": ["NG", "ZR"],
                     "may_write": ["CY"], "preserved": ["OV"]}, f[5]            # lsls by register
+    # SLEIGH writes CY = CY and OV = OV for EORS: written back unchanged = preserved
+    assert f[6] == {"effective_read": [], "must_write": ["NG", "ZR"],
+                    "may_write": [], "preserved": ["CY", "OV"]}, f[6]
+    assert f[7] == {"effective_read": ["CY"], "must_write": ["NG", "ZR", "OV"],
+                    "may_write": ["CY"], "preserved": []}, f[7]               # adcs: carry in
 
 
 def test_conversion_check_and_fault_site():
@@ -464,18 +603,95 @@ def test_conversion_check_and_fault_site():
            "bcs.n target\nmov.w r3, #1\ntarget:\nnop\n")
     res = _result(src, 0x08000000)
     assert [res.lifted[k].insn.addr for k in res.affected()] == [0x08000004]
-    conv = conversion_check(res, flag_table(res), dead_at_exit=True)
+    conv = conversion_check(res, flag_table(res))
     c = conv[2]
     assert c["s_form"] == "adds.w" and c["verdict"] == "UNSAFE", c
     assert [r["flag"] for r in c["reasons"]] == ["CY"], c["reasons"]
     r = c["reasons"][0]
     assert r["reader"] == 0x0800000C and r["may_preserve"] == [0x08000008], r
     assert "shift amount is zero" in r["text"], r["text"]
-    # default: leaving the snippet counts as a possible read of OV too
-    assert [r["flag"] for r in conversion_check(res, flag_table(res))[2]["reasons"]] == ["CY", "OV"]
+    # --flags-live-at-exit: leaving the snippet counts as a possible read of OV too
+    assert [r["flag"] for r in conversion_check(res, flag_table(res), live_at_exit=True)[2]["reasons"]] \
+        == ["CY", "OV"]
     # the fault site is part of the output; an arithmetic fault site is part of S1
     res2 = _result("add.w r0, r1, #1\nadd.w r2, r0, #1\n", 0x08000000)
     assert s1(res2) == [0, 1], s1(res2)
+
+
+def test_unreachable_fault_site_not_output():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    import json
+    import tempfile
+    from stage1.step6_report import s1, to_json
+    res = _result("b.n done\nadd.w r0, r1, #1\ndone:\nnop\n", 0x08000002)
+    assert not res.fault_reachable and s1(res) == [] and res.affected() == []
+    with tempfile.TemporaryDirectory() as d:
+        to_json(res, os.path.join(d, "o.json"))
+        out = json.load(open(os.path.join(d, "o.json")))
+    assert out["output"] == [] and out["S1"] == [], (out["output"], out["S1"])
+
+
+def test_conditional_internal_call_cfg():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    src = CASES["conditional_internal_call"][0]
+    res = _result(src, 0x08000000)
+    cfg, L = res.cfg, res.lifted
+    b = cfg.block_of[3]                                       # bleq helper
+    firsts = [L[cfg.blocks[x][0]].insn.addr for x in cfg.succ[b]]
+    assert firsts == [0x08000010, 0x0800000A], [hex(a) for a in firsts]   # helper, add.w
+    assert not any("unknown target" in w for w in res.warnings), res.warnings   # bx lr resolved
+
+
+def test_conditional_external_call_flags():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import conversion_check, flag_table
+    src = ("ldr r0, [r4]\ncmp r5, r6\nmov.w r1, r0\nit vs\nblvs 0x08000800\n"
+           "beq.n target\nmov.w r2, #1\ntarget:\nnop\n")
+    res = _result(src, 0x08000000)
+    f = flag_table(res)
+    assert f[4] == {"effective_read": ["OV"], "must_write": [],
+                    "may_write": ["NG", "ZR", "CY", "OV"], "preserved": []}, f[4]
+    c = conversion_check(res, f)[2]
+    assert c["s_form"] == "movs.w" and c["verdict"] == "UNSAFE", c
+    assert [(r["flag"], r["reader"], r["may_preserve"]) for r in c["reasons"]] == \
+        [("ZR", 0x0800000E, [0x0800000A])], c["reasons"]
+
+
+def test_conditional_return_keeps_fall_through():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import conversion_check, flag_table
+    src = ("ldr r0, [r4]\ncmp r5, r6\nmov.w r1, r0\nit vs\nbxvs lr\n"
+           "beq.n target\nmov.w r2, #1\ntarget:\nbx lr\n")
+    res = _result(src, 0x08000000)
+    c = conversion_check(res, flag_table(res), live_at_exit=True)[2]
+    assert c["verdict"] == "UNSAFE" and [(r["flag"], r["reader"]) for r in c["reasons"]] == \
+        [("ZR", 0x0800000C)], c
+
+
+def test_addw_and_mov_conversions():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import conversion_check, flag_table
+    res = _result("ldr r0, [r4]\naddw r1, r0, #128\naddw r2, r0, #1665\ncmp r5, #0\nbx lr\n",
+                  0x08000000)
+    conv = conversion_check(res, flag_table(res))
+    assert (conv[1]["s_form"], conv[1]["verdict"]) == ("adds.w", "SAFE"), conv[1]
+    assert conv[2]["verdict"] == "UNAVAILABLE" and "modified immediate" in conv[2]["note"], conv[2]
+    res = _result("ldr r0, [r4]\ncmp r5, #0\nmov r1, r0\nbcs.n target\nmov.w r2, #1\n"
+                  "target:\nnop\n", 0x08000000)
+    c = conversion_check(res, flag_table(res))[2]
+    assert (c["s_form"], c["verdict"], c["writes"]) == ("movs", "SAFE", ["NG", "ZR"]), c
+
+
+def test_lsr32_patch():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    L = lift(load_listing("lsrs.w r1, r0, #32\nlsrs r1, r0, #32\nands.w r1, r2, r0, lsr #32\n"))
+    assert [x.sleigh_lsr32_fixed for x in L] == [True, False, False]
 
 
 def _run_case(name):
@@ -509,9 +725,16 @@ if __name__ == "__main__":
     tests = ([("objdump_input", test_objdump_input),
               ("skip_closes_loop: in_loop flags", test_skip_closes_loop_in_loop),
               ("call: mem[?] at exit", test_call_exit_memory_unknown),
-              ("s_form classes", test_s_form_classes),
+              ("modified immediates vs GNU as", test_modified_immediates_match_gas),
+              ("s-forms vs GNU as and P-code", test_s_forms_match_gas_and_pcode),
               ("flag semantics", test_flag_semantics),
-              ("conversion check + fault site", test_conversion_check_and_fault_site)]
+              ("conversion check + fault site", test_conversion_check_and_fault_site),
+              ("unreachable fault site not output", test_unreachable_fault_site_not_output),
+              ("conditional internal call: CFG", test_conditional_internal_call_cfg),
+              ("conditional external call: flags", test_conditional_external_call_flags),
+              ("conditional return: fall-through", test_conditional_return_keeps_fall_through),
+              ("addw / mov conversions", test_addw_and_mov_conversions),
+              ("LSR #32 patch", test_lsr32_patch)]
              + [(n, globals()[f"test_{n}"]) for n in CASES])
     for n, fn in tests:
         try:

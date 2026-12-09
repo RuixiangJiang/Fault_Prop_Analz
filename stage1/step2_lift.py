@@ -17,6 +17,7 @@ Per instruction this step also classifies the control behaviour:
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 import pypcode
@@ -75,6 +76,7 @@ class Lifted:
     has_load: bool = False
     has_store: bool = False
     sleigh_cy_suspect: bool = False
+    sleigh_lsr32_fixed: bool = False
 
     @property
     def flags_written(self) -> list[str]:
@@ -164,8 +166,29 @@ def lift(insns: list[Insn]) -> list[Lifted]:
 
     out = [lifted[i.addr] for i in insns]
     for L in out:
+        _fix_lsr32(L)
         _classify(L)
     return out
+
+
+_LSR32 = re.compile(r",\s*lsr\s+#32$")
+
+
+def _fix_lsr32(L: Lifted) -> None:
+    """SLEIGH decodes the 32-bit MOV(S).W Rd, Rm, LSR #32 (= LSR(S).W Rd, Rm, #32;
+    imm5 = 0 means 32) with a shift amount of 0: Rd = Rm and C unchanged, while the
+    hardware gives Rd = 0 and C = Rm[31]. The amount constant is patched to 32
+    (checked against Unicorn in tests/test_concrete.py). Shifted operands of other
+    instructions (ands.w r1, r2, r0, lsr #32) and the 16-bit LSRS are decoded right."""
+    if len(L.insn.raw) != 4 or not L.insn.mnem.lower().startswith("mov") \
+            or not _LSR32.search(L.insn.ops.lower()):
+        return
+    amount = {op.ins[1] for op in L.ops if op.opcode == "INT_RIGHT" and op.ins[1].space == "unique"}
+    for n, op in enumerate(L.ops):
+        if (op.opcode == "COPY" and op.out in amount and op.ins[0].space == "const"
+                and op.ins[0].offset == 0):
+            L.ops[n] = Op("COPY", op.out, (V("const", 32, op.ins[0].size, ""),), op.userop)
+            L.sleigh_lsr32_fixed = True
 
 
 def _classify(L: Lifted) -> None:

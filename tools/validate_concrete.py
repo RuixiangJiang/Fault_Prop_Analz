@@ -11,14 +11,21 @@ actually differed:
   * every register that differs when the snippet exits must be in the static
     "tainted at exit" set
 
-When both runs leave the snippet normally, executions are matched per instruction
-occurrence (k-th execution against k-th execution), so code after a control
-divergence is checked too. When a run crashes or hits the step limit, only the
-common prefix up to the first divergence is compared.
+When both runs leave the snippet normally (a fully comparable trial), executions
+are matched per instruction occurrence (k-th execution against k-th execution), so
+code after a control divergence is checked too. When a run raises an exception or
+hits the step limit (a partial-trace trial), only the common prefix up to the first
+divergence is compared; an instruction that raises only in the faulty run counts as
+behaving differently.
 
 A trial counts only if the faulty run reached the fault site and the fault changed
-the state there (activated). With no such trial the verdict is INCONCLUSIVE, never
-SOUND.
+the state there (activated). The verdict is
+    PASS          no counterexample observed in any activated trial (evidence, not a proof)
+    UNSOUND       an instruction or exit register differed but is not in the static result
+    INCONCLUSIVE  no activated trial
+
+External calls (bl to an address outside the snippet) run a stub placed at the call
+target: eors r1, r0 ; bx lr by default, so r1 depends on r0.
 
 Two ways to use it:
   random states   python3 tools/validate_concrete.py LISTING --fault ADDR [--model ...] [--trials N]
@@ -30,6 +37,8 @@ from __future__ import annotations
 import argparse
 import os
 import random
+import re
+from array import array
 import sys
 from dataclasses import dataclass
 
@@ -47,7 +56,6 @@ from stage1.step5_slice import run_slice                                        
 
 RAM, RAM_SZ = 0x20000000, 0x20000
 NEVER = 0x0BAD0000           # "until" address that is never reached (also the fake LR)
-STUB = 0x08000800            # external call target: eors r1, r0 ; bx lr  (r1 depends on r0)
 REGS = {f"r{i}": getattr(A, f"UC_ARM_REG_R{i}") for i in range(13)}
 REGS.update(sp=A.UC_ARM_REG_SP, lr=A.UC_ARM_REG_LR)
 FLAGBIT = {"NG": 31, "ZR": 30, "CY": 29, "OV": 28}
@@ -60,29 +68,52 @@ class Run:
     final: dict            # register/flag state when the run stopped
     normal: bool           # left the snippet (not a crash, not the step limit)
     reached: bool = False  # faulty run: the fault site was reached
+    crashed: bool = False  # an exception (bad memory access, undefined instruction)
+    hung: bool = False     # stopped by the step limit
 
 
 @dataclass
 class Result:
-    verdict: str           # SOUND | UNSOUND | INCONCLUSIVE
+    verdict: str           # PASS | UNSOUND | INCONCLUSIVE
     static: set
     observed: set
     missed: set            # observed but not static
     missed_exit: set       # registers differing at exit but not in the static exit taint
     trials: int = 0
     reached: int = 0
-    activated: int = 0
-    valid: int = 0
+    activated: int = 0     # = trials that count
+    full: int = 0          # activated, both runs left the snippet normally
+    partial: int = 0       # activated, a run raised or hit the step limit: prefix compared
+    exceptions: int = 0    # the faulty run raised and the golden run did not
+    hangs: int = 0         # the faulty run hit the step limit and the golden run did not
+
+    @property
+    def valid(self) -> int:
+        return self.activated
 
     @property
     def ok(self) -> bool:
-        return self.verdict == "SOUND"
+        return self.verdict == "PASS"
 
     def summary(self) -> str:
-        return (f"Total trials:        {self.trials:6d}\n"
-                f"Fault site reached:  {self.reached:6d}\n"
-                f"Fault activated:     {self.activated:6d}\n"
-                f"Valid fault trials:  {self.valid:6d}")
+        s = (f"Total trials:              {self.trials:6d}\n"
+             f"Fault site reached:        {self.reached:6d}\n"
+             f"Fault activated:           {self.activated:6d}\n"
+             f"Fully comparable trials:   {self.full:6d}\n"
+             f"Partial-trace trials:      {self.partial:6d}\n"
+             f"Fault-induced exceptions:  {self.exceptions:6d}")
+        if self.hangs:
+            s += f"\nFault-induced step-limit:  {self.hangs:6d}"
+        return s
+
+    def verdict_line(self) -> str:
+        if self.verdict == "PASS":
+            return "PASS: No counterexample observed"
+        if self.verdict == "UNSOUND":
+            return ("UNSOUND: observed but not static: " + str(sorted(map(hex, self.missed)))
+                    + (f"; differ at exit but not tainted: {sorted(self.missed_exit)}"
+                       if self.missed_exit else ""))
+        return "INCONCLUSIVE"
 
 
 def snapshot(uc) -> dict:
@@ -96,7 +127,27 @@ def snapshot(uc) -> dict:
 DEFAULT_STUB = bytes.fromhex("4140" "7047")      # eors r1, r0 ; bx lr
 
 
-def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000,
+_BL = re.compile(r"^bl(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?(\.w)?$")
+
+
+def stub_sites(insns) -> list[int]:
+    """Targets of direct calls that leave the snippet: a stub runs there."""
+    code = {i.addr for i in insns}
+    lo, hi = min(i.addr for i in insns), max(i.end for i in insns)
+    out = set()
+    for i in insns:
+        if _BL.match(i.mnem.lower()):          # bl / bleq (not bls, ble, blt: branches)
+            tok = i.ops.split()[0] if i.ops else ""
+            try:
+                t = int(tok, 16) & ~1
+            except ValueError:
+                continue
+            if t not in code and not lo <= t < hi:
+                out.add(t)
+    return sorted(out)
+
+
+def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=20000,
         corrupt_mem=False, stub=DEFAULT_STUB) -> Run:
     """corrupt: registers XOR-ed with flip after the faulted instruction (data/regs);
     corrupt_mem: also XOR the bytes the faulted instruction stored (data fault on a store)."""
@@ -105,11 +156,15 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000,
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     uc.ctl_set_cpu_model(A.UC_CPU_ARM_CORTEX_M4)        # DSP + FPU instructions
     uc.mem_map(lo, max(hi - lo, 0x1000))
-    if not lo <= STUB < hi:
-        uc.mem_map(STUB & ~0xFFF, 0x1000)
+    stubs = stub_sites(insns)
+    for page in sorted({a & ~0xFFF for a in stubs} | {(a + len(stub)) & ~0xFFF for a in stubs}):
+        if not lo <= page < hi:
+            uc.mem_map(page, 0x1000)
     for i in insns:
         uc.mem_write(i.addr, i.raw)
-    uc.mem_write(STUB, stub)
+    for a in stubs:                                      # never on top of the snippet
+        uc.mem_write(a, stub)
+    in_stub = lambda a: any(s <= a < s + len(stub) for s in stubs)  # noqa: E731
     uc.mem_map(RAM, RAM_SZ)
     uc.mem_write(RAM, init_ram)
     for n, v in init_regs.items():
@@ -127,7 +182,7 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000,
     def on_code(uc_, addr, size, _):
         if addr in addrs:
             finish(snapshot(uc_))
-        if addr not in addrs and not STUB <= addr < STUB + 4:
+        if addr not in addrs and not in_stub(addr):
             uc_.emu_stop()
             return
         if addr in addrs:
@@ -184,8 +239,9 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=2000,
         crashed = True
     finish(snapshot(uc))
     pc = uc.reg_read(A.UC_ARM_REG_PC) & ~1
-    normal = not crashed and pc not in addrs and len(trace) <= max_steps
-    return Run(trace, snapshot(uc), normal, reached)
+    hung = not crashed and (len(trace) > max_steps or pc in addrs)
+    normal = not crashed and not hung
+    return Run(trace, snapshot(uc), normal, reached, crashed, hung)
 
 
 def activated(g: Run, f: Run, fault_addr) -> bool:
@@ -236,15 +292,23 @@ def compare(g: Run, f: Run, lifted, fault_addr) -> tuple[set[int], set[str]]:
     else:
         start = next((n for n, (a, _, _) in enumerate(f.trace) if a == fault_addr), None)
         if start is not None:
+            diverged = False
             for n in range(start + 1, min(len(g.trace), len(f.trace))):
                 ga, gs, gw = g.trace[n]
                 fa, fs, fw = f.trace[n]
                 if ga != fa:
                     prev = g.trace[n - 1][0]
                     observed.add(min(ga, fa) if mnem[prev].startswith("it") else prev)
+                    diverged = True
                     break
                 if differs(ga, gs, gw, fs, fw):
                     observed.add(ga)
+            # the instruction that raised only in the faulty run behaved differently
+            last = len(f.trace) - 1
+            if (f.crashed and not diverged and last > start and last < len(g.trace)
+                    and g.trace[last][0] == f.trace[last][0]
+                    and not (g.crashed and last == len(g.trace) - 1)):
+                observed.add(f.trace[last][0])
     observed.discard(fault_addr)
     return observed, exit_diff
 
@@ -262,23 +326,49 @@ def _static(src, fault_addr, model, regs, noalias):
     return insns, lifted, k, res, corrupt, corrupt_mem
 
 
-def _verdict(res, lifted, observed, exit_diff, trials, reached, act, valid) -> Result:
-    static = {lifted[j].insn.addr for j in res.affected()}
-    missed = observed - static
-    missed_exit = exit_diff - set(res.exit_regs)
-    if missed or missed_exit:
-        verdict = "UNSOUND"
-    elif valid == 0:
-        verdict = "INCONCLUSIVE"
-    else:
-        verdict = "SOUND"
-    return Result(verdict, static, observed, missed, missed_exit, trials, reached, act, valid)
+class _Stats:
+    def __init__(self):
+        self.trials = self.reached = self.act = self.full = self.partial = 0
+        self.exc = self.hangs = 0
+        self.observed: set[int] = set()
+        self.exit_diff: set[str] = set()
+
+    def add(self, g: Run, f: Run, lifted, fault_addr) -> None:
+        self.trials += 1
+        if not f.reached:
+            return
+        self.reached += 1
+        if not activated(g, f, fault_addr):
+            return
+        self.act += 1
+        if g.normal and f.normal:
+            self.full += 1
+        else:
+            self.partial += 1
+            self.exc += f.crashed and not g.crashed
+            self.hangs += f.hung and not g.hung
+        o, e = compare(g, f, lifted, fault_addr)
+        self.observed |= o
+        self.exit_diff |= e
+
+    def result(self, res, lifted) -> Result:
+        static = {lifted[j].insn.addr for j in res.affected()}
+        missed = self.observed - static
+        missed_exit = self.exit_diff - set(res.exit_regs)
+        if missed or missed_exit:
+            verdict = "UNSOUND"
+        elif self.act == 0:
+            verdict = "INCONCLUSIVE"
+        else:
+            verdict = "PASS"
+        return Result(verdict, static, self.observed, missed, missed_exit, self.trials,
+                      self.reached, self.act, self.full, self.partial, self.exc, self.hangs)
 
 
 def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_regs=None,
-                   mem_words=None, flip=0x5A5A, max_steps=2000, stub_hex=None):
+                   mem_words=None, flip=0x5A5A, max_steps=20000, stub_hex=None):
     """One concrete run pair from a chosen state. mem_words: {address: 32-bit value};
-    stub_hex: Thumb code for the external callee at 0x08000800 (default eors r1, r0; bx lr)."""
+    stub_hex: Thumb code run at every external call target (default eors r1, r0; bx lr)."""
     insns, lifted, k, res, corrupt, corrupt_mem = _static(src, fault_addr, model, regs, noalias)
     stub = bytes.fromhex(stub_hex) if stub_hex else DEFAULT_STUB
     init = {f"r{i}": 0 for i in range(13)}
@@ -289,20 +379,32 @@ def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_r
         ram[a - RAM: a - RAM + 4] = (v & 0xFFFFFFFF).to_bytes(4, "little")
     g = run(insns, init, bytes(ram), None, model, (), 0, max_steps, stub=stub)
     f = run(insns, init, bytes(ram), k, model, corrupt, flip, max_steps, corrupt_mem, stub)
-    act = f.reached and activated(g, f, fault_addr)
-    observed, exit_diff = compare(g, f, lifted, fault_addr) if act else (set(), set())
-    return _verdict(res, lifted, observed, exit_diff, 1, int(f.reached), int(act), int(act))
+    st = _Stats()
+    st.add(g, f, lifted, fault_addr)
+    return st.result(res, lifted)
+
+
+def random_ram(rng) -> bytes:
+    """Random memory with plenty of valid pointers, so that pointer-chasing code runs
+    in the golden run: 40% of the words point into RAM, 15% are small integers,
+    10% are zero, the rest random."""
+    words = array("I", rng.randbytes(RAM_SZ))
+    n = len(words)
+    for i in rng.sample(range(n), n * 65 // 100):
+        r = rng.random()
+        words[i] = (RAM + 4 * rng.randrange(n - 64) if r < 0.615 else
+                    rng.randrange(16) if r < 0.846 else 0)
+    return words.tobytes()
 
 
 def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, seed=1,
-          max_steps=2000):
+          max_steps=20000):
     """Many run pairs from random states."""
     insns, lifted, k, res, corrupt, corrupt_mem = _static(src, fault_addr, model, regs, noalias)
     rng = random.Random(seed)
-    observed: set[int] = set()
-    exit_diff: set[str] = set()
-    reached = act = 0
-    for _ in range(trials):
+    st = _Stats()
+    rams = [random_ram(rng) for _ in range(min(trials, 8))]     # memory images, reused
+    for t in range(trials):
         if noalias:                               # disjoint buffers per base register
             init = {f"r{i}": RAM + i * 0x1000 + 4 * rng.randrange(256) for i in range(13)}
         else:
@@ -311,20 +413,12 @@ def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, see
             if rng.random() < 0.5:
                 init[f"r{i}"] = rng.randrange(8)
         init["sp"] = RAM + RAM_SZ - 0x100
-        ram = bytes(rng.randrange(256) if rng.random() < 0.7 else 0 for _ in range(RAM_SZ))
+        ram = rams[t % len(rams)]
         flip = rng.choice([1 << rng.randrange(32), rng.getrandbits(32) | 1])
         g = run(insns, init, ram, None, model, (), 0, max_steps)
         f = run(insns, init, ram, k, model, corrupt, flip, max_steps, corrupt_mem)
-        if not f.reached:
-            continue
-        reached += 1
-        if not activated(g, f, fault_addr):
-            continue
-        act += 1
-        o, e = compare(g, f, lifted, fault_addr)
-        observed |= o
-        exit_diff |= e
-    return _verdict(res, lifted, observed, exit_diff, trials, reached, act, act)
+        st.add(g, f, lifted, fault_addr)
+    return st.result(res, lifted)
 
 
 def main():
@@ -336,7 +430,8 @@ def main():
     ap.add_argument("--noalias", action="store_true")
     ap.add_argument("--trials", type=int, default=300)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--max-steps", type=int, default=2000)
+    ap.add_argument("--max-steps", type=int, default=20000,
+                    help="instructions per run before it counts as hung (partial trace)")
     a = ap.parse_args()
     r = check(open(a.listing).read(), a.fault, a.model, a.regs, a.noalias, a.trials, a.seed,
               a.max_steps)
@@ -344,12 +439,8 @@ def main():
     print(f"observed differ : {sorted(map(hex, r.observed))}")
     print(r.summary())
     print()
-    if r.verdict == "UNSOUND":
-        print(f"UNSOUND: observed but not static: {sorted(map(hex, r.missed))}"
-              + (f"; differ at exit but not tainted: {sorted(r.missed_exit)}" if r.missed_exit else ""))
-    else:
-        print(r.verdict)
-    sys.exit({"SOUND": 0, "UNSOUND": 1, "INCONCLUSIVE": 2}[r.verdict])
+    print(r.verdict_line())
+    sys.exit({"PASS": 0, "UNSOUND": 1, "INCONCLUSIVE": 2}[r.verdict])
 
 
 if __name__ == "__main__":

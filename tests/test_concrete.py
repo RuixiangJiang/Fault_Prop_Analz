@@ -2,13 +2,15 @@
 
 Run:  python3 tests/test_concrete.py      (or pytest tests/)
 
-1. SLEIGH flag semantics (after the CY patch) against Unicorn's Cortex-M4 model.
+1. SLEIGH semantics (after the CY and LSR #32 patches) against Unicorn's Cortex-M4
+   model, and every flag-setting form that step 6 proposes against the original
+   instruction (same results, only the stated flags change).
 2. Fixed scenarios: registers and memory chosen so the faulted run really differs at
    the instructions the scenario is about. Each one checks
        required <= observed <= static      (and registers at exit)
    so a scenario that stops exercising its case fails instead of passing quietly.
 3. Random states for every case of test_stage1.py: never UNSOUND; INCONCLUSIVE
-   (fault never reached or never activated) only where expected.
+   (fault never reached or never activated) only where expected, PASS otherwise.
 """
 from __future__ import annotations
 
@@ -28,7 +30,7 @@ except ImportError:
     HAVE_UNICORN = False
 
 from stage1.step1_listing import load_listing                     # noqa: E402
-from test_stage1 import CASES, HAVE_BINUTILS                      # noqa: E402
+from test_stage1 import CASES, HAVE_BINUTILS, S_FORMS             # noqa: E402
 
 P = 0x20000800                    # a pointer value placed in memory by the scenarios
 B = 0x08000000                    # base address of label-only listings
@@ -210,6 +212,79 @@ done:
 nop
 """, B, "data", False, {"r4": RAM + 0x100}, {RAM + 0x100: 0x66}, {B + 0x8, B + 0xC}, {}),
 
+    # review round 4 ------------------------------------------------------------------
+    "and_zero_absolute": ("""
+ldr   r0, [r1]
+and.w r3, r4, #0
+orr.w r3, r3, #0x20000000
+str   r0, [r3]
+ldr   r6, [r5]
+add.w r7, r6, #1
+""", B, "data", True, {"r1": RAM + 0x1000, "r4": RAM + 0x2000, "r5": RAM}, {RAM + 0x1000: 0x77},
+        {B + 0xA, B + 0xC, B + 0xE}, {}),
+
+    # flip 0x1a turns target_a (0x0a) into target_b (0x10): the faulty run executes mov r2
+    "corrupted_indirect_target": ("""
+adr.w r3, target_a
+orr.w r3, r3, #1
+bx    r3
+target_a:
+mov.w r1, #10
+b.n   done
+target_b:
+mov.w r2, #20
+done:
+add.w r4, r2, #1
+""", B, "data", False, {"r2": 3}, {}, {B + 0x4, B + 0x8, B + 0xA, B + 0x10, B + 0x14},
+        {"flip": 0x1A}),
+
+    # r5 != 0: bleq not taken, add.w r1 reads the faulted r0
+    "conditional_internal_call": ("""
+ldr   r0, [r4]
+cmp   r5, #0
+it    eq
+bleq  helper
+add.w r1, r0, #1
+b.n   done
+helper:
+mov.w r0, #0
+bx    lr
+done:
+nop
+""", B, "data", False, {"r4": RAM + 0x100, "r5": 1}, {RAM + 0x100: 0x66}, {B + 0xA}, {}),
+
+    "conditional_external_call": ("""
+ldr   r0, [r4]
+cmp   r5, r6
+mov.w r1, r0
+it    vs
+blvs  0x08000800
+beq.n target
+mov.w r2, #1
+target:
+nop
+""", B, "data", False, {"r4": RAM + 0x100, "r5": 1, "r6": 1}, {RAM + 0x100: 5}, {B + 0x4}, {}),
+
+    "conditional_return": ("""
+ldr   r0, [r4]
+cmp   r5, r6
+mov.w r1, r0
+it    vs
+bxvs  lr
+beq.n target
+mov.w r2, #1
+target:
+bx    lr
+""", B, "data", False, {"r4": RAM + 0x100, "r5": 1, "r6": 1}, {RAM + 0x100: 5}, {B + 0x4}, {}),
+
+    # snippet at 0x08000800: the external-call stub must not overwrite it
+    "snippet_at_0x08000800": ("""
+0x08000800: ldr   r0, [r4]
+0x08000802: add.w r1, r0, #1
+0x08000806: add.w r2, r1, #1
+""", 0x08000800, "data", False, {"r4": RAM + 0x100}, {RAM + 0x100: 0x66},
+        {0x08000802, 0x08000806}, {}),
+
     # golden r0 == 0: beq taken; faulted: falls through to mov
     "branch_decision_observed": ("""
 ldr   r0, [r4]
@@ -256,7 +331,7 @@ def _random(name):
         assert r.verdict != "UNSOUND", (f"{name}: missed {sorted(map(hex, r.missed))}"
                                         + (f", exit {sorted(r.missed_exit)}" if r.missed_exit else ""))
         if name not in INCONCLUSIVE_OK:
-            assert r.verdict == "SOUND", f"{name}: {r.verdict}\n{r.summary()}"
+            assert r.verdict == "PASS", f"{name}: {r.verdict}\n{r.summary()}"
     t.__name__ = f"test_random_{name}"
     return t
 
@@ -273,6 +348,19 @@ def test_unreachable_is_inconclusive():
     assert r.verdict == "INCONCLUSIVE" and r.reached == 0 and r.valid == 0, r.summary()
 
 
+def test_fault_induced_exception():
+    """The faulted pointer leaves RAM: the faulty run raises at ldr r1, [r0]. Only the
+    prefix is comparable; the raising instruction counts as behaving differently."""
+    _need()
+    src = "ldr r0, [r4]\nldr r1, [r0]\nadd.w r2, r1, #1\nadd.w r3, r2, #1\n"
+    r = check_scenario(src, B, "data", "", False, {"r4": RAM + 0x100},
+                       {RAM + 0x100: RAM + 0x200, RAM + 0x200: 5}, flip=0x80000000)
+    assert (r.trials, r.reached, r.activated, r.full, r.partial, r.exceptions) == (1, 1, 1, 0, 1, 1), \
+        r.summary()
+    assert r.observed == {B + 0x2} and r.verdict == "PASS", (r.observed, r.verdict)
+    assert r.verdict_line() == "PASS: No counterexample observed"
+
+
 # SLEIGH flag semantics vs the Cortex-M4 model in Unicorn, after the CY patch
 SLEIGH_FLAG_INSNS = [
     "ands.w r1, r2, r0, lsl #1", "ands.w r1, r2, r0, lsr #3", "ands.w r1, r2, r0, asr #5",
@@ -283,7 +371,10 @@ SLEIGH_FLAG_INSNS = [
     "movs.w r1, #0xff00", "movs.w r1, #0x80000000", "mvns.w r1, #0xff00",
     "tst.w r0, #0xff00", "tst.w r0, r2, lsl #3", "teq.w r0, #0x80000000",
     "teq.w r0, r2, ror #4", "lsls.w r1, r0, #3", "lsls.w r1, r0, r2", "asrs.w r1, r0, #31",
-    "adds.w r1, r0, r2", "subs.w r1, r0, r2", "adcs.w r1, r0, r2", "sbcs.w r1, r0, r2"]
+    "adds.w r1, r0, r2", "subs.w r1, r0, r2", "adcs.w r1, r0, r2", "sbcs.w r1, r0, r2",
+    # LSR #32 (imm5 = 0): SLEIGH used a shift of 0 for the 32-bit MOV form (patched)
+    "lsrs.w r1, r0, #32", "lsr.w r1, r0, #32", "asrs.w r1, r0, #32", "lsrs r1, r0, #32",
+    "ands.w r1, r2, r0, lsr #32", "adds.w r1, r2, r0, lsr #32"]
 
 
 def test_sleigh_flags_match_hardware():
@@ -329,9 +420,60 @@ def test_sleigh_flags_match_hardware():
     assert not bad, f"P-code flags differ from hardware for: {bad}"
 
 
+def test_s_forms_match_hardware():
+    """Each proposed flag-setting form computes the same registers as the original on
+    the Cortex-M4 model, and leaves every flag outside its stated writes unchanged."""
+    _need()
+    import random
+    from unicorn import Uc, UC_ARCH_ARM, UC_MODE_MCLASS, UC_MODE_THUMB
+    from unicorn import arm_const as A
+    from stage1.step2_lift import lift
+    from stage1.step6_report import s_form_info
+    rng = random.Random(5)
+    regs = [getattr(A, f"UC_ARM_REG_R{i}") for i in range(13)] + [A.UC_ARM_REG_SP, A.UC_ARM_REG_LR]
+    bits = {"NG": 31, "ZR": 30, "CY": 29, "OV": 28}
+
+    def execute(insns, init, nzcv):
+        uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+        uc.ctl_set_cpu_model(A.UC_CPU_ARM_CORTEX_M4)
+        uc.mem_map(0x08000000, 0x1000)
+        for i in insns:
+            uc.mem_write(i.addr, i.raw)
+        for r, v in zip(regs, init):
+            uc.reg_write(r, v)
+        uc.reg_write(A.UC_ARM_REG_XPSR, (nzcv << 28) | (1 << 24))
+        uc.emu_start(insns[0].addr | 1, insns[-1].end, count=len(insns))
+        return [uc.reg_read(r) for r in regs], uc.reg_read(A.UC_ARM_REG_XPSR) >> 28
+
+    bad = []
+    for text, cond, name in S_FORMS:
+        if name is None:
+            continue
+        pre = f"it {cond}\n" if cond else ""
+        orig = load_listing(pre + text)
+        info = s_form_info(lift(orig)[-1])
+        sf = load_listing(pre + info["text"])
+        for _ in range(60):
+            init = [rng.getrandbits(32) for _ in regs]
+            init[13] = 0x20000000 + 4 * rng.randrange(1 << 10)     # sp: word aligned
+            for i in (6, 7, 2):
+                if rng.random() < 0.4:
+                    init[i] = rng.choice([0, 1, 31, 32, 33])        # shift amounts
+            nzcv = rng.getrandbits(4)
+            ro, _ = execute(orig, init, nzcv)
+            rs, fs = execute(sf, init, nzcv)
+            kept = [f for f in bits if f not in info["must"] + info["may"]]
+            if ro != rs or any((fs >> (bits[f] - 28)) & 1 != (nzcv >> (bits[f] - 28)) & 1 for f in kept):
+                bad.append(f"{text} -> {info['text']}")
+                break
+    assert not bad, f"s-form differs from the original: {bad}"
+
+
 if __name__ == "__main__":
     tests = ([("sleigh flags vs hardware", test_sleigh_flags_match_hardware),
-              ("unreachable fault -> INCONCLUSIVE", test_unreachable_is_inconclusive)]
+              ("s-forms vs hardware", test_s_forms_match_hardware),
+              ("unreachable fault -> INCONCLUSIVE", test_unreachable_is_inconclusive),
+              ("fault-induced exception stats", test_fault_induced_exception)]
              + [(f"scenario {n}", globals()[f"test_scenario_{n}"]) for n in SCENARIOS]
              + [(f"random   {n}", globals()[f"test_random_{n}"]) for n in CASES])
     fails = skips = 0

@@ -1,19 +1,22 @@
 """Step 6 - classify, print, and export.
 
-S1 = affected instructions that are arithmetic / data-processing. For each one
-this step records what Stage 2 will need:
+S1 = affected instructions that are arithmetic / data-processing (the fault site
+first, if it is one and can run). For each one this step records what Stage 2 needs:
     op          base operation ('add', 'sub', 'and', ...)
     flags now   flags the instruction already writes (from P-code)
-    s-form      coarse class; the exact encoding check belongs to Stage 2
+    s-form      s_form_info(): decided from the operands with the ARMv7-M encoding rules
                 'already'                sets flags now (adds, cmp, tst, ...): a free monitor
-                'potentially_available'  the operation has a flag-setting T32 form
-                                         (add -> adds.w, and -> ands.w, ...)
-                'operand_dependent'      depends on the operands: addw/subw/movw (only if
-                                         the immediate is a modified immediate, e.g.
-                                         #128 yes, #1665 no), mul (16-bit MULS only, low
-                                         registers, Rd == Rm), any form using sp or pc
-                'unavailable'            no flag-setting form (mla, umull, ubfx, uxtb, ...)
+                'potentially_available'  a flag-setting form with the same operands exists:
+                                         its exact text, size, and must/may flag writes are
+                                         given (addw r1, r0, #128 -> adds.w r1, r0, #128;
+                                         mov r1, r0 -> movs r1, r0 writes NZ only)
+                'unavailable'            none exists, with the reason (addw #1665: not a
+                                         modified immediate; mla, ubfx: no S form; MULS only
+                                         as 16-bit with low registers outside IT; sp/pc rules)
+                'operand_dependent'      operands not recognised: left to Stage 2
     IT-cond     executes under an IT condition (16-bit forms do not set flags there)
+    convert     conversion check: SAFE / UNSAFE (the new flag writes reach a reader of the
+                original program; reasons list the reader and any may-writers on the way)
 """
 from __future__ import annotations
 
@@ -62,63 +65,257 @@ def classify_mnemonic(mnem: str) -> dict:
     return {"arith": False, "op": m, "group": "", "s_suffix": False, "cond": "", "width": width}
 
 
-OPERAND_DEPENDENT = {"addw", "subw", "movw", "mul"}
-_SP_PC = re.compile(r"\b(sp|pc|r13|r15)\b")
+# ------------------------------------------------------------------ flag-setting form (s-form)
+
+_REGNUM = {f"r{i}": i for i in range(16)}
+_REGNUM.update(sb=9, sl=10, fp=11, ip=12, sp=13, lr=14, pc=15)
+_SHIFT_RE = re.compile(r"^(lsl|lsr|asr|ror)\s+#(\d+)$|^rrx$")
+_ARITH = {"add", "sub", "adc", "sbc", "rsb", "neg", "addw", "subw"}
+_LOGIC = {"and", "orr", "eor", "bic", "orn"}
+_SHIFTS = {"lsl", "lsr", "asr", "ror"}
+
+
+def modified_imm(v: int) -> tuple[bool, bool]:
+    """Thumb-2 modified immediate (ThumbExpandImm): (encodable, writes C).
+    0x000000XY, 0x00XY00XY, 0xXY00XY00, 0xXYXYXYXY keep C; an 8-bit value 1bcdefgh
+    rotated into bits [k+7:k] (k = 1..24) sets C to bit 31 of the constant."""
+    v &= 0xFFFFFFFF
+    if v <= 0xFF:
+        return True, False
+    b0, b1 = v & 0xFF, (v >> 8) & 0xFF
+    if (b0 and v == b0 * 0x00010001) or (b1 and v == b1 * 0x01000100) or (b0 and v == b0 * 0x01010101):
+        return True, False
+    for k in range(1, 25):
+        if (v >> k) << k == v and v >> k <= 0xFF and (v >> (k + 7)) & 1:
+            return True, True
+    return False, False
+
+
+def _parse_ops(ops: str):
+    """'r1, r2, r0, lsl #1' -> (regs [1, 2, 0], imm None, shift 'lsl #1'); None if the
+    operands are not a plain data-processing operand list."""
+    regs, imm, shift = [], None, None
+    for tok in (t.strip().lower() for t in ops.split(",")):
+        if tok in _REGNUM and imm is None and shift is None:
+            regs.append(_REGNUM[tok])
+        elif tok.startswith("#") and imm is None and shift is None:
+            try:
+                imm = int(tok[1:], 0) & 0xFFFFFFFF
+            except ValueError:
+                return None
+        elif _SHIFT_RE.match(tok) and shift is None and imm is None:
+            shift = tok
+        else:
+            return None
+    return regs, imm, shift
+
+
+def _rn(r: int) -> str:
+    return {13: "sp", 14: "lr", 15: "pc"}.get(r, f"r{r}")
+
+
+def s_form_info(L) -> dict:
+    """Can this instruction be replaced by its flag-setting form, and what would that
+    form write? Decided from the encoding rules of ARMv7-M (Thumb-2), checked against
+    GNU as and the lifted s-form in tests/test_stage1.py.
+
+    class  'already'               sets flags now (adds, cmp, tst, ...): a free monitor
+           'potentially_available' a flag-setting form with the same operands exists
+           'unavailable'           none exists (mla, ubfx, addw #1665, an sp/pc operand
+                                   the S form does not allow, ...); 'note' says why
+           'operand_dependent'     operands not recognised: left to Stage 2
+    name, text  mnemonic and full instruction of the s-form (with the IT condition)
+    size   encoding size of the s-form; the same size as the original whenever possible
+    must / may  flags the s-form writes always / only sometimes (C of LSLS Rd, Rm, Rs
+           with a zero shift amount; every flag under an IT condition)
+    """
+    ins = L.insn
+    cls = classify_mnemonic(ins.mnem)
+    out = {"class": "unavailable", "name": None, "text": None, "size": None,
+           "must": [], "may": [], "note": ""}
+    if not cls["arith"]:
+        out["note"] = "not a data-processing instruction"
+        return out
+    if cls["group"] == "compare" or L.flags_written or cls["s_suffix"]:
+        out["class"] = "already"
+        return out
+    op = cls["op"]
+    if cls["group"] == "no_s" and op not in ("addw", "subw", "movw"):
+        out["note"] = f"{op} has no flag-setting form"
+        return out
+    parsed = _parse_ops(ins.ops)
+    if parsed is None:
+        out["class"], out["note"] = "operand_dependent", f"operands '{ins.ops}' not recognised"
+        return out
+    regs, imm, shift = parsed
+    in_it, cond, size = L.conditional, cls["cond"], len(ins.raw)
+
+    def no(why: str) -> dict:
+        out["note"] = why
+        return out
+
+    if 15 in regs:
+        return no("uses pc")
+    low = all(r < 8 for r in regs)
+    small = None                       # operands of a 16-bit flag-setting form, if one exists
+    c_must, c_may = False, False
+    nzcv = False
+    if op in ("mov", "mvn", "movw"):
+        if len(regs) == 2 and imm is None:                     # mov Rd, Rm{, shift}
+            rd, rm = regs
+            if 13 in regs:
+                return no("the flag-setting form does not allow sp")
+            ops3 = [_rn(rd), _rn(rm)] + ([shift] if shift else [])
+            c_must = shift is not None
+            if low and not in_it and shift is None:
+                small = ops3
+            if op == "mov" and shift:          # objdump prints lsl.w as mov.w Rd, Rm, lsl #n
+                op = shift.split()[0]
+                ops3 = [_rn(rd), _rn(rm)] + ([shift.split()[1]] if op != "rrx" else [])
+        elif len(regs) == 1 and imm is not None:               # mov Rd, #imm
+            rd = regs[0]
+            if rd == 13:
+                return no("the flag-setting form does not allow sp")
+            ok, c = modified_imm(imm)
+            if not ok:
+                return no(f"#{imm} is not a Thumb-2 modified immediate")
+            c_must = c
+            ops3 = [_rn(rd), f"#{imm}"]
+            if op == "mov" and rd < 8 and imm <= 0xFF and not in_it:
+                small = ops3
+        else:
+            return no(f"operands '{ins.ops}' not recognised")
+        base = "mov" if op == "movw" else op
+    elif op in _SHIFTS or op == "rrx":
+        if 13 in regs:
+            return no("the flag-setting form does not allow sp")
+        if op == "rrx":
+            if len(regs) != 2:
+                return no(f"operands '{ins.ops}' not recognised")
+            rd, rm = regs
+            ops3, c_must, base = [_rn(rd), _rn(rm)], True, "rrx"
+        else:
+            base = op
+            if imm is not None:                                # lsl Rd, Rm, #n / lsl Rdn, #n
+                rd, rm = (regs * 2)[:2] if len(regs) == 1 else regs
+                ops3, c_must = [_rn(rd), _rn(rm), f"#{imm}"], True
+                if low and not in_it and op != "ror":
+                    small = ops3
+            else:                                              # lsl Rd, Rn, Rm / lsl Rdn, Rm
+                rd, rn, rm = ([regs[0]] + regs) if len(regs) == 2 else regs
+                ops3, c_may = [_rn(rd), _rn(rn), _rn(rm)], True
+                if low and not in_it and rd == rn:
+                    small = [_rn(rd), _rn(rm)]
+    elif op == "mul":
+        rd, rn, rm = ([regs[0]] + regs) if len(regs) == 2 else regs
+        if not (all(r < 8 for r in (rd, rn, rm)) and not in_it and rd in (rn, rm)):
+            return no("MULS exists only as a 16-bit encoding: low registers, Rd equal to "
+                      "an operand, outside an IT block")
+        other = rn if rd == rm else rm
+        out.update({"class": "potentially_available", "name": "muls",
+                    "text": f"muls {_rn(rd)}, {_rn(other)}, {_rn(rd)}", "size": 2,
+                    "must": ["NG", "ZR"], "may": []})
+        return out
+    elif op in _ARITH or op in _LOGIC:
+        base = {"addw": "add", "subw": "sub"}.get(op, op)
+        nzcv = op in _ARITH
+        if op == "neg":                                        # neg Rd, Rm = rsb Rd, Rm, #0
+            base, imm = "rsb", 0
+        if len(regs) == 1 and imm is not None:
+            regs = regs * 2                                    # add Rdn, #imm
+        elif len(regs) == 2 and imm is None:
+            if base in ("add", "and", "orr", "eor") and regs[1] == 13:
+                regs = [regs[0], 13, regs[0]]                  # add Rdm, sp (commutative)
+            else:
+                regs = [regs[0]] + regs                        # add Rdn, Rm
+        if len(regs) == 2 and imm is not None:
+            rd, rn = regs
+            if base in ("add", "sub") and rn == 13:
+                pass                                           # adds.w Rd, sp, #const
+            elif 13 in regs:
+                return no("the flag-setting form does not allow sp here")
+            ok, c = modified_imm(imm)
+            if not ok:
+                return no(f"#{imm} is not a Thumb-2 modified immediate")
+            c_must = c and not nzcv
+            ops3 = [_rn(rd), _rn(rn), f"#{imm}"]
+            if base == "rsb" and imm == 0 and low and not in_it:
+                small = ops3
+        elif len(regs) == 3 and imm is None:
+            rd, rn, rm = regs
+            if rm == 13:
+                return no("the flag-setting form does not allow sp as the second operand")
+            if base in ("add", "sub") and rn == 13:
+                if rd == 13 and shift and not re.match(r"lsl #[0-3]$", shift):
+                    return no("adds sp, sp, Rm allows only lsl #0-3")
+            elif 13 in (rd, rn):
+                return no("the flag-setting form does not allow sp here")
+            c_must = shift is not None and not nzcv
+            ops3 = [_rn(rd), _rn(rn), _rn(rm)] + ([shift] if shift else [])
+            if low and not in_it and shift is None:
+                if base in ("add", "sub"):
+                    small = ops3
+                elif base in ("adc", "sbc", "and", "orr", "eor", "bic") and rd == rn:
+                    small = [_rn(rd), _rn(rm)]
+        else:
+            return no(f"operands '{ins.ops}' not recognised")
+    else:
+        return no(f"{op} has no flag-setting form")
+
+    if small is not None and size == 2:
+        name, text_ops, ssize = f"{base}s", small, 2
+    else:
+        name, text_ops, ssize = f"{base}s.w", ops3, 4
+    mnem = f"{base}s{cond}" + (".w" if ssize == 4 else "")
+    must = ["NG", "ZR"] + (["CY", "OV"] if nzcv else ["CY"] if c_must else [])
+    may = ["CY"] if c_may else []
+    if base in ("adc", "sbc"):                    # new C depends on the carry in
+        must, may = ["NG", "ZR", "OV"], ["CY"]
+    if in_it:                                                  # condition false: unchanged
+        must, may = [], [f for f in FLAG_REGS if f in must + may]
+    out.update({"class": "potentially_available", "name": name,
+                "text": f"{mnem} {', '.join(text_ops)}", "size": ssize,
+                "must": must, "may": may})
+    return out
 
 
 def s_form(cls: dict, flags_now: list[str], ops: str = "") -> str:
-    if cls["group"] == "compare" or flags_now:
+    """Coarse class from the mnemonic alone (kept for callers without the lifted
+    instruction); s_form_info() decides from the operands."""
+    if cls["group"] == "compare" or flags_now or cls["s_suffix"]:
         return "already"
-    if cls["op"] in OPERAND_DEPENDENT:
-        return "operand_dependent"
-    if cls["group"] == "with_s":
-        return "operand_dependent" if _SP_PC.search(ops.lower()) else "potentially_available"
+    if cls["group"] == "with_s" or cls["op"] in ("addw", "subw", "movw"):
+        return "potentially_available"
     return "unavailable"
 
 
 def s1(res: SliceResult) -> list[int]:
-    """Affected arithmetic instructions, the fault site first if it is one."""
+    """Affected arithmetic instructions, the fault site first if it is one and can run."""
     out = [k for k in res.affected() if classify_mnemonic(res.lifted[k].insn.mnem)["arith"]]
-    if classify_mnemonic(res.lifted[res.fault_idx].insn.mnem)["arith"]:
+    if res.fault_reachable and classify_mnemonic(res.lifted[res.fault_idx].insn.mnem)["arith"]:
         out = [res.fault_idx] + out
     return out
 
 
 # ------------------------------------------------------------------ flags and conversion safety
 
-# flags a flag-setting variant may write (a superset: logical ops write C only with a
-# shifted register or rotated immediate; the exact encoding is Stage 2's job)
-_ARITH_NZCV = {"add", "adc", "sub", "sbc", "rsb", "neg", "addw", "subw"}
-_NZC = {"and", "orr", "eor", "bic", "orn", "mvn", "mov", "movw", "lsl", "lsr", "asr", "ror", "rrx"}
-_SHIFTS = {"lsl", "lsr", "asr", "ror"}
-
-
-def s_form_writes(op: str) -> list[str]:
-    if op in _ARITH_NZCV:
-        return ["NG", "ZR", "CY", "OV"]
-    if op in _NZC:
-        return ["NG", "ZR", "CY"]
-    if op == "mul":
-        return ["NG", "ZR"]
-    return []
-
-
-def s_form_name(cls: dict) -> str:
-    base = {"addw": "add", "subw": "sub", "movw": "mov"}.get(cls["op"], cls["op"])
-    return f"{base}s" + (".w" if cls["width"] == ".w" or cls["op"] in ("addw", "subw", "movw") else "")
-
-
 def flag_table(res: SliceResult) -> list[dict[str, list[str]]]:
-    """flag_semantics for every instruction; external calls follow AAPCS (callee does
-    not read the flags, the caller cannot rely on them afterwards)."""
+    """flag_semantics for every instruction. External calls follow AAPCS: the callee
+    does not read the flags and the caller cannot rely on them afterwards, so a call
+    writes all four; a conditional call (blvs inside an IT) only may write them and
+    reads the flags of its condition."""
     env = res.env or Env(set())
     out = []
     for L in res.lifted:
+        sem = flag_semantics(L, env)
         if L.kind in ("call", "callind") and L.insn.addr not in env.internal_calls:
-            out.append({"effective_read": [], "must_write": list(FLAG_REGS),
-                        "may_write": [], "preserved": []})
-        else:
-            out.append(flag_semantics(L, env))
+            if L.conditional:
+                sem = {"effective_read": sem["effective_read"], "must_write": [],
+                       "may_write": list(FLAG_REGS), "preserved": []}
+            else:
+                sem = {"effective_read": sem["effective_read"], "must_write": list(FLAG_REGS),
+                       "may_write": [], "preserved": []}
+        out.append(sem)
     return out
 
 
@@ -134,36 +331,55 @@ def _insn_succs(res: SliceResult, k: int) -> list[int]:
 
 def _may_hint(L, cls: dict) -> str:
     if L.conditional:
+        if L.kind in ("call", "callind"):
+            return "when its IT condition is false (an executed call clobbers the flags)"
         return "when its IT condition is false"
     if cls["op"] in _SHIFTS and "#" not in L.insn.ops:
         return "when the shift amount is zero"
     return "on some executions"
 
 
-def conversion_check(res: SliceResult, flags: list[dict], dead_at_exit: bool = False) -> dict[int, dict]:
-    """For each S1 candidate with a possible flag-setting form: would the extra flag
-    writes reach a reader in the original program? A flag is followed forward until
-    an instruction must-writes it; a may-writer (LSLS Rd, Rm, Rs; IT-predicated
-    writes) does not stop it. Leaving the snippet through a return of the snippet's
-    own lr makes the flags dead (AAPCS); any other exit counts as a read unless
-    dead_at_exit."""
+def _returns_to_caller(res: SliceResult, k: int) -> bool:
+    e = res.effects.get(k)
+    return bool(e and e.ind_caller and not e.ind_unknown and not e.ind_targets
+                and not e.ind_corrupt)
+
+
+def conversion_check(res: SliceResult, flags: list[dict],
+                     live_at_exit: bool = False) -> dict[int, dict]:
+    """For each S1 candidate that is not flag-setting yet: does a flag-setting form
+    exist (s_form_info), and would the flags it writes reach a reader in the original
+    program? A flag is followed forward until an instruction must-writes it; a
+    may-writer (LSLS Rd, Rm, Rs; anything under an IT condition; a conditional call)
+    does not stop it. A return to the snippet's caller makes the flags dead (AAPCS);
+    a conditional return (bxvs lr) only on its return edge. Other exits from the
+    snippet (falling off the end, a branch outside) also count as dead, unless
+    live_at_exit (a snippet cut out of a larger function).
+
+    verdict  SAFE / UNSAFE / UNAVAILABLE (no flag-setting form; 'note' says why) /
+             UNDECIDED (operands not recognised)"""
     L = res.lifted
     out: dict[int, dict] = {}
     for k in s1(res):
-        cls = classify_mnemonic(L[k].insn.mnem)
-        sf = s_form(cls, L[k].flags_written, L[k].insn.ops)
-        if sf not in ("potentially_available", "operand_dependent"):
+        info = s_form_info(L[k])
+        if info["class"] == "already":
             continue
-        writes = s_form_writes(cls["op"])
-        reasons = []
-        for f in writes:
+        rec = {"s_form": info["name"], "s_form_text": info["text"], "s_form_size": info["size"],
+               "must_write": info["must"], "may_write": info["may"],
+               "writes": [f for f in FLAG_REGS if f in info["must"] + info["may"]],
+               "note": info["note"], "reasons": []}
+        if info["class"] != "potentially_available":
+            rec["verdict"] = "UNAVAILABLE" if info["class"] == "unavailable" else "UNDECIDED"
+            out[k] = rec
+            continue
+        for f in rec["writes"]:
             seen: set[int] = set()
-            stack = [(j, ()) for j in _insn_succs(res, k)]
+            queue = [(j, ()) for j in _insn_succs(res, k)]
             found = None
-            while stack and found is None:
-                j, mays = stack.pop(0)
+            while queue and found is None:
+                j, mays = queue.pop(0)
                 if j == EXIT:
-                    if not dead_at_exit:
+                    if live_at_exit:
                         found = ("exit", None, mays)
                     continue
                 if j in seen:
@@ -175,9 +391,10 @@ def conversion_check(res: SliceResult, flags: list[dict], dead_at_exit: bool = F
                 if f in flags[j]["must_write"]:
                     continue
                 nm = mays + ((j,) if f in flags[j]["may_write"] else ())
+                nxt = _insn_succs(res, j)
                 if L[j].kind == "return" and _returns_to_caller(res, j):
-                    continue                          # flags are dead after a return
-                stack.extend((x, nm) for x in _insn_succs(res, j))
+                    nxt = [x for x in nxt if x != EXIT]   # flags are dead after a return
+                queue.extend((x, nm) for x in nxt)
             if found is None:
                 continue
             what, j, mays = found
@@ -191,20 +408,14 @@ def conversion_check(res: SliceResult, flags: list[dict], dead_at_exit: bool = F
                 txt = f"{f} is read by {L[j].insn.text} ({L[j].insn.addr:#x})"
             else:
                 txt = (f"{f} reaches the end of the snippet without being overwritten "
-                       f"(code after it may read {f}; --flags-dead-at-exit if the snippet "
-                       f"is a complete function)")
-            reasons.append({"flag": f, "kind": what,
-                            "reader": None if j is None else L[j].insn.addr,
-                            "may_preserve": [L[m].insn.addr for m in mays],
-                            "text": txt + (f"; {via}" if via else "")})
-        out[k] = {"s_form": s_form_name(cls), "writes": writes,
-                  "verdict": "UNSAFE" if reasons else "SAFE", "reasons": reasons}
+                       f"(code after the snippet may read it: --flags-live-at-exit)")
+            rec["reasons"].append({"flag": f, "kind": what,
+                                   "reader": None if j is None else L[j].insn.addr,
+                                   "may_preserve": [L[m].insn.addr for m in mays],
+                                   "text": txt + (f"; {via}" if via else "")})
+        rec["verdict"] = "UNSAFE" if rec["reasons"] else "SAFE"
+        out[k] = rec
     return out
-
-
-def _returns_to_caller(res: SliceResult, k: int) -> bool:
-    e = res.effects.get(k)
-    return bool(e and e.ind_caller and not e.ind_unknown and not e.ind_targets)
 
 
 def _why(res: SliceResult, k: int) -> str:
@@ -222,31 +433,51 @@ def _why(res: SliceResult, k: int) -> str:
     return "; ".join(parts) or "-"
 
 
+def print_cfg(res: SliceResult) -> None:
+    """Blocks and their successors (fault-induced edges included)."""
+    cfg, L = res.cfg, res.lifted
+    print(f"Control-flow graph: {len(cfg.blocks)} blocks (EXIT = leaves the snippet)")
+    for b, blk in enumerate(cfg.blocks):
+        first, last = L[blk[0]].insn, L[blk[-1]].insn
+        rng = f"{first.addr:#010x}" + (f"..{last.addr:#010x}" if len(blk) > 1 else "")
+        print(f"  B{b:<3} {rng:<22} ends with: {last.text}")
+        for n, sb in enumerate(cfg.succ[b], 1):
+            tgt = "EXIT" if sb == EXIT else f"B{sb} {L[cfg.blocks[sb][0]].insn.addr:#010x}  {L[cfg.blocks[sb][0]].insn.text}"
+            print(f"        successor {n}: {tgt}")
+    print()
+
+
 def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = False,
-                 dead_at_exit: bool = False) -> None:
+                 live_at_exit: bool = False, show_cfg: bool = False) -> None:
     L = res.lifted
     f = L[res.fault_idx].insn
     alias = ("no-alias (distinct base pointers assumed disjoint)" if res.noalias
              else "conservative (distinct base pointers may alias; --noalias to assume disjoint)")
     print("Stage 1 - forward slice of a faulted instruction")
-    print(f"  fault       : [{f.idx}] {f.addr:#010x}  {f.text}")
+    print(f"  fault       : [{f.idx}] {f.addr:#010x}  {f.text}"
+          + ("" if res.fault_reachable else "   (UNREACHABLE)"))
     print(f"  model       : {res.model}" + (f" {','.join(res.seed_regs)}" if res.seed_regs else ""))
     print(f"  corrupts    : {' '.join(res.seed_desc) or '(nothing architectural)'}")
     print(f"  alias model : {alias}")
     print(f"  blocks/loops: {len(res.cfg.blocks)} blocks, "
           f"{len(res.cyclic)} in loops, {res.rounds} control round(s)")
     print()
+    if show_cfg:
+        print_cfg(res)
 
     aff = res.affected()
-    rows = range(len(L)) if show_all else [res.fault_idx] + aff
+    head = [res.fault_idx] if res.fault_reachable else []
+    rows = range(len(L)) if show_all else head + aff
     title = "All instructions" if show_all else "Affected instructions"
     print(f"{title}: {len(aff)} affected of {len(L)}")
-    w = max([len(L[k].insn.text) for k in rows] + [11])
-    print(f"  {'idx':>4}  {'address':<10}  {'instruction':<{w}}  why")
+    if rows:
+        w = max([len(L[k].insn.text) for k in rows] + [11])
+        print(f"  {'idx':>4}  {'address':<10}  {'instruction':<{w}}  why")
     for k in rows:
         ins = L[k].insn
-        mark = ">" if k == res.fault_idx else ("*" if L[k].sleigh_cy_suspect else " ")
-        why = "FAULT SITE" if k == res.fault_idx else (_why(res, k) if res.is_affected(k) else "")
+        mark = ">" if k == res.fault_idx else ("*" if L[k].sleigh_cy_suspect or L[k].sleigh_lsr32_fixed else " ")
+        why = ("FAULT SITE" + ("" if res.fault_reachable else " (unreachable)")
+               if k == res.fault_idx else (_why(res, k) if res.is_affected(k) else ""))
         print(f" {mark}{k:>4}  {ins.addr:#010x}  {ins.text:<{w}}  {why}")
         if show_pcode and (k in aff or k == res.fault_idx):
             for op in L[k].ops:
@@ -255,7 +486,7 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
 
     s = s1(res)
     flags = flag_table(res)
-    conv = conversion_check(res, flags, dead_at_exit)
+    conv = conversion_check(res, flags, live_at_exit)
     print(f"S1 - affected arithmetic instructions: {len(s)}"
           + (" (fault site included, marked >)" if s and s[0] == res.fault_idx else ""))
     if s:
@@ -266,19 +497,29 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
             ins = L[k].insn
             cls = classify_mnemonic(ins.mnem)
             fl = L[k].flags_written
-            mark = ">" if k == res.fault_idx else ("*" if L[k].sleigh_cy_suspect else " ")
+            mark = ">" if k == res.fault_idx else ("*" if L[k].sleigh_cy_suspect or L[k].sleigh_lsr32_fixed else " ")
             c = conv.get(k)
+            cv = ("-" if c is None else f"{c['s_form']}: {c['verdict']}" if c["s_form"]
+                  else c["verdict"])
             print(f" {mark}{k:>4}  {ins.addr:#010x}  {ins.text:<{w}}  {cls['op']:<6} "
-                  f"{(','.join(fl) or '-'):<12} {s_form(cls, fl, ins.ops):<22} "
-                  f"{'yes' if L[k].conditional else 'no':<8} "
-                  f"{(c['s_form'] + ': ' + c['verdict']) if c else '-'}")
-        unsafe = [k for k in s if k in conv and conv[k]["reasons"]]
-        if unsafe:
+                  f"{(','.join(fl) or '-'):<12} {s_form_info(L[k])['class']:<22} "
+                  f"{'yes' if L[k].conditional else 'no':<8} {cv}")
+        if conv:
             print()
-            print("Conversion check (flag liveness in the original program; exact encoding: Stage 2)")
-            for k in unsafe:
-                c = conv[k]
-                print(f"  {L[k].insn.addr:#010x}  {L[k].insn.text} -> {c['s_form']}: {c['verdict']}")
+            print("Conversion check (flags the s-form writes vs. flag liveness in the original program)")
+            for k in s:
+                c = conv.get(k)
+                if c is None:
+                    continue
+                if not c["s_form"]:
+                    print(f"  {L[k].insn.addr:#010x}  {L[k].insn.text}: {c['verdict']} ({c['note']})")
+                    continue
+                size = "" if c["s_form_size"] == len(L[k].insn.raw) else \
+                    f", {len(L[k].insn.raw)} -> {c['s_form_size']} bytes"
+                print(f"  {L[k].insn.addr:#010x}  {L[k].insn.text} -> {c['s_form']}: "
+                      f"{c['verdict']}   ({c['s_form_text']}{size})")
+                print(f"      newly written flags: {', '.join(c['must_write']) or '-'}"
+                      + (f"; may write: {', '.join(c['may_write'])}" if c["may_write"] else ""))
                 for r in c["reasons"]:
                     print(f"      {r['text']}")
     print()
@@ -288,10 +529,10 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
         print(f"note: {wmsg}")
 
 
-def to_json(res: SliceResult, path: str, dead_at_exit: bool = False) -> None:
+def to_json(res: SliceResult, path: str, live_at_exit: bool = False) -> None:
     L = res.lifted
     flags = flag_table(res)
-    conv = conversion_check(res, flags, dead_at_exit)
+    conv = conversion_check(res, flags, live_at_exit)
     recs = []
     for k, Lk in enumerate(L):
         ins = Lk.insn
@@ -308,7 +549,7 @@ def to_json(res: SliceResult, path: str, dead_at_exit: bool = False) -> None:
                 "decision_tainted": bool(e and e.decision_tainted),
                 "call_tainted": bool(e and e.call_tainted),
             },
-            "arith": cls, "s_form": s_form(cls, Lk.flags_written, ins.ops),
+            "arith": cls, "s_form": s_form_info(Lk),
             "flags_written_now": Lk.flags_written,
             "flags_effective_read": flags[k]["effective_read"],
             "flags_must_write": flags[k]["must_write"],
@@ -319,6 +560,7 @@ def to_json(res: SliceResult, path: str, dead_at_exit: bool = False) -> None:
             "kind": Lk.kind, "conditional": Lk.conditional,
             "block": res.cfg.block_of[k], "in_loop": res.cfg.block_of[k] in res.cyclic,
             "sleigh_cy_suspect": Lk.sleigh_cy_suspect,
+            "sleigh_lsr32_fixed": Lk.sleigh_lsr32_fixed,
             "pcode": [str(op) for op in Lk.ops],
         })
     out = {
@@ -328,7 +570,8 @@ def to_json(res: SliceResult, path: str, dead_at_exit: bool = False) -> None:
                   "seed_regs": list(res.seed_regs), "corrupts": res.seed_desc},
         "noalias": res.noalias,
         "affected": res.affected(),
-        "output": [res.fault_idx] + res.affected(),
+        "fault_reachable": res.fault_reachable,
+        "output": ([res.fault_idx] if res.fault_reachable else []) + res.affected(),
         "S1": s1(res),
         "exit_taint": {"regs": res.exit_regs, "mem": res.exit_mem},
         "warnings": res.warnings,

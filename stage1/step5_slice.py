@@ -10,6 +10,9 @@ Faults that change which instructions run get extra edges and taint:
     block is added as a successor of the faulted block in the dataflow graph
     itself (not only for the control region); code reachable only that way is
     then analysed with the state that actually reaches it
+  * an indirect transfer whose target the fault may corrupt (bx r3 after a
+    corrupted adr, a data fault on bx/pop {pc} itself) may continue at any
+    instruction: the CFG gets edges to every instruction and to EXIT
   * a skipped or corrupted IT instruction lets its 1-4 predicated instructions run
     unconditionally, and their 16-bit encodings then set flags: those
     instructions are treated as control-dependent and NG/ZR/CY/OV are tainted
@@ -30,7 +33,7 @@ from heapq import heappop, heappush
 from .step2_lift import Lifted
 from .step3_cfg import CFG, EXIT
 from .step2_lift import FLAG_REGS
-from .step4_domain import Effect, Env, State, _span, exec_insn, fmt_loc
+from .step4_domain import AV, EMPTY, Effect, Env, State, _span, exec_insn, fmt_loc, reg_vn
 
 
 @dataclass
@@ -51,6 +54,7 @@ class SliceResult:
     warnings: list[str] = field(default_factory=list)
     cyclic: set[int] = field(default_factory=set)    # blocks on a loop, fault edges included
     env: Env | None = None
+    fault_reachable: bool = True                     # False: nothing can be affected
 
     def is_affected(self, k: int) -> bool:
         if k == self.fault_idx:
@@ -65,6 +69,15 @@ class SliceResult:
 
 def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, forced,
               post_taint, max_visits):
+    # edge from a call into the snippet to its callee: lr holds the return address
+    # there (needed for bleq inside an IT, whose lr write is otherwise a may-write)
+    call_edge = {}
+    for k, L in enumerate(lifted):
+        if L.kind == "call" and L.insn.addr in env.internal_calls and L.targets:
+            tk = next((j for j, M in enumerate(lifted) if M.insn.addr == L.targets[0]), None)
+            if tk is not None:
+                call_edge[(cfg.block_of[k], cfg.block_of[tk])] = L.insn.end | 1
+    lr = reg_vn("lr")
     rpo = cfg.rpo()
     prio = {b: i for i, b in enumerate(rpo)}
     in_state: dict[int, State] = {}
@@ -94,7 +107,12 @@ def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, for
             if s == EXIT:
                 exit_state = st.copy() if exit_state is None else exit_state.join(st)
                 continue
-            new = st.copy() if s not in in_state else in_state[s].join(st)
+            out = st
+            if (b, s) in call_edge:
+                out = st.copy()
+                out.set_val(lr, AV(EMPTY, call_edge[(b, s)]))
+                out.rt.difference_update(range(*_span("lr")))
+            new = out.copy() if s not in in_state else in_state[s].join(out)
             if s not in in_state or new != in_state[s]:
                 in_state[s] = new
                 if s not in queued:
@@ -112,7 +130,7 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         raise ValueError("model 'regs' needs a register list")
     idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
     Lf = lifted[fault_idx]
-    resolved: dict[int, tuple[frozenset, bool, bool]] = {}
+    resolved: dict[int, tuple[frozenset, bool, bool, bool]] = {}
     if entry_addrs:
         cfg = CFG.build(lifted, resolved, entry_addrs)
 
@@ -151,15 +169,13 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
             effects, exit_state = _fixpoint(lifted, cfg, succ, env, fault_idx, model,
                                             seed_regs, forced, post_taint, max_visits)
             decisions = {k for k, e in effects.items() if e.decision_tainted}
-            new_forced: dict[int, set[int]] = {k: set(v) for k, v in it_forced.items()}
+            # start from the previous round: regions only grow, so this terminates
+            new_forced: dict[int, set[int]] = {k: set(v) for k, v in forced.items()}
             for d in sorted(decisions):
-                L = lifted[d]
                 b = cfg.block_of[d]
                 if cfg.blocks[b][-1] != d:
                     continue
                 extra = list(skip_extra) if (d == fault_idx and skip_extra) else []
-                if L.indirect:
-                    extra.append(EXIT)          # a corrupted target can go anywhere
                 if len(set(succ[b]) | set(extra)) < 2:
                     continue    # one successor: nothing inside the snippet depends on it
                 for rb in cfg.region(b, extra or None):
@@ -173,10 +189,10 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         new_resolved = dict(resolved)
         for k, e in effects.items():
             if (lifted[k].indirect or lifted[k].kind == "callind") and (
-                    e.ind_targets or e.ind_unknown or e.ind_caller):
-                old_t, old_u, old_c = new_resolved.get(k, (frozenset(), False, False))
+                    e.ind_targets or e.ind_unknown or e.ind_caller or e.ind_corrupt):
+                old_t, old_u, old_c, old_x = new_resolved.get(k, (frozenset(), False, False, False))
                 new_resolved[k] = (old_t | frozenset(e.ind_targets), old_u or e.ind_unknown,
-                                   old_c or e.ind_caller)
+                                   old_c or e.ind_caller, old_x or e.ind_corrupt)
         if new_resolved == resolved:
             break
         resolved = new_resolved
@@ -186,15 +202,24 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
     probe = State()                              # what the seed corrupts, for the report
     exec_insn(Lf, probe, env, model, seed_regs)
     seed_desc = probe.tainted_names() + sorted(fmt_loc(m) for m in probe.mem)
-    if cfg.block_of[fault_idx] not in cfg.reachable(succ):
+    fault_reachable = cfg.block_of[fault_idx] in cfg.reachable(succ)
+    if not fault_reachable:
         warnings.append("the faulted instruction is not reachable from an entry point "
                         "(first instruction, function symbols, --entry): nothing is affected")
     elif cfg.block_of[fault_idx] in cyclic:
-        warnings.append("faulted instruction is inside a loop: the fault is assumed "
-                        "possible in any iteration")
-    for k, (targets, unknown, _caller) in sorted(resolved.items()):
+        warnings.append("faulted instruction is inside a loop"
+                        + (" (or can run again after a corrupted jump)"
+                           if any(v[3] for v in resolved.values()) else "")
+                        + ": the fault is assumed possible in any iteration")
+    for k, (targets, unknown, _caller, corrupt) in sorted(resolved.items()):
         a = lifted[k].insn.addr
-        if targets:
+        if corrupt:
+            warnings.append(f"indirect transfer at {a:#x}: the fault may corrupt its target, so "
+                            "the faulty run may continue at any instruction of the snippet "
+                            "or leave it"
+                            + (" (golden target " + ", ".join(f"{t:#x}" for t in sorted(targets))
+                               + ")" if targets else ""))
+        elif targets:
             warnings.append(f"indirect transfer at {a:#x} resolved to "
                             + ", ".join(f"{t:#x}" for t in sorted(targets))
                             + (" (and unknown targets)" if unknown else ""))
@@ -207,8 +232,12 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         warnings.append("SLEIGH omits the C update of some flag-setting instructions with a "
                         "shifted register or rotated immediate (Ghidra issue #6568); the "
                         "missing CY = shifter-carry write was added. Marked '*' below.")
+    if any(L.sleigh_lsr32_fixed for L in lifted):
+        warnings.append("SLEIGH decodes MOV(S).W Rd, Rm, LSR #32 with a shift amount of 0; "
+                        "the amount was corrected to 32. Marked '*' below.")
 
     exit_regs = exit_state.tainted_names() if exit_state else []
     exit_mem = sorted(fmt_loc(m) for m in exit_state.mem) if exit_state else []
     return SliceResult(lifted, cfg, fault_idx, model, seed_regs, noalias, effects, forced,
-                       decisions, seed_desc, exit_regs, exit_mem, rounds, warnings, cyclic, env)
+                       decisions, seed_desc, exit_regs, exit_mem, rounds, warnings, cyclic, env,
+                       fault_reachable)

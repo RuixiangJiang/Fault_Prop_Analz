@@ -14,7 +14,11 @@ Indirect transfers are resolved by the dataflow (step 5 rebuilds the CFG):
   * RETURN with any other unknown target -> after any internal call, or EXIT
   * BRANCHIND (bx r3, mov pc, ldr pc) with an unknown target -> any instruction
     of the snippet, or EXIT
-Calls whose target is inside the snippet (bl helper) are edges into the callee;
+  * a target the fault may corrupt (bx r3 after a corrupted adr, a faulted bx) ->
+    additionally any instruction of the snippet, or EXIT: these are fault-induced
+    edges, so code that only the faulty run can reach is analysed as well
+Calls whose target is inside the snippet (bl helper) are edges into the callee
+(and to the next instruction if the call is conditional, bleq inside an IT);
 the callee's return comes back through its resolved bx lr. Other calls are
 summarised by the AAPCS rule in step 4.
 
@@ -55,10 +59,10 @@ class CFG:
     # ------------------------------------------------------------------ build
     @classmethod
     def build(cls, lifted: list[Lifted],
-              resolved: dict[int, tuple[frozenset, bool, bool]] | None = None,
+              resolved: dict[int, tuple[frozenset, bool, bool, bool]] | None = None,
               entry_addrs: tuple[int, ...] = ()) -> "CFG":
-        """resolved: {insn idx: (constant targets, unknown?, returns-to-caller?)}
-        for indirect jumps and indirect calls, as found by the dataflow."""
+        """resolved: {insn idx: (constant targets, unknown?, returns-to-caller?,
+        corrupted?)} for indirect jumps and indirect calls, as found by the dataflow."""
         g = cls(lifted)
         idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
         n = len(lifted)
@@ -71,8 +75,8 @@ class CFG:
             if L.kind == "call" and L.targets and L.targets[0] in idx_of:
                 internal.add(k)
             elif L.kind == "callind" and k in resolved:
-                t, unknown, _ = resolved[k]
-                if t and not unknown and all(x in idx_of for x in t):
+                t, unknown, _, corrupt = resolved[k]
+                if t and not unknown and not corrupt and all(x in idx_of for x in t):
                     internal.add(k)
         g.internal_calls = frozenset(lifted[k].insn.addr for k in internal)
         return_sites = sorted({lifted[k].insn.end for k in internal})
@@ -81,22 +85,24 @@ class CFG:
             L = lifted[k]
             fall = [L.insn.end] if L.conditional else []
             if L.kind == "call":
-                return [L.targets[0]] if k in internal else L.succs
+                return list(dict.fromkeys([L.targets[0]] + fall)) if k in internal else L.succs
             if L.kind == "callind":
                 if k not in resolved:
                     return L.succs
-                t, unknown, _ = resolved[k]
+                t, unknown, _, corrupt = resolved[k]
                 inside = sorted(x for x in t if x in idx_of)
-                external = unknown or len(inside) < len(t)
-                return (inside + ([L.insn.end] if external else [])
-                        + (all_addrs if unknown else []))
+                external = unknown or corrupt or len(inside) < len(t)
+                return list(dict.fromkeys(inside + ([L.insn.end] if external else [])
+                                          + (all_addrs if unknown or corrupt else []) + fall))
             if L.indirect and k in resolved:
-                t, unknown, caller = resolved[k]
+                t, unknown, caller, corrupt = resolved[k]
                 out = sorted(x for x in t if x in idx_of)
                 if caller or len(out) < len(t):
                     out.append(None)
                 if unknown:
                     out += (return_sites if L.kind == "return" else all_addrs) + [None]
+                if corrupt:
+                    out += all_addrs + [None]
                 return list(dict.fromkeys(out + fall))
             return L.succs
 

@@ -346,7 +346,26 @@ def _fold(oc: str, a: list[int], s: list[int], o: int) -> int | None:
     return None
 
 
+def _absorbed(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> int | None:
+    """Result fixed by one constant operand whatever the others are: x & 0, x * 0,
+    x | ~0, a shift by at least the operand width, BOOL_AND false / BOOL_OR true."""
+    consts = [v.off for v in vals if not v.base and v.off is not None]
+    if oc in ("INT_AND", "INT_MULT", "BOOL_AND") and 0 in consts:
+        return 0
+    if oc == "INT_OR" and mask(out_size) in [c & mask(out_size) for c in consts]:
+        return mask(out_size)
+    if oc == "BOOL_OR" and any(c for c in consts):
+        return 1
+    if (oc in ("INT_LEFT", "INT_RIGHT") and len(vals) == 2 and not vals[1].base
+            and vals[1].off is not None and vals[1].off >= 8 * sizes[0]):
+        return 0
+    return None
+
+
 def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
+    r = _absorbed(oc, vals, sizes, out_size)
+    if r is not None:                           # and.w r3, r4, #0 -> 0 whatever r4 is
+        return AV(EMPTY, r)
     if vals and all(not v.base and v.off is not None for v in vals):
         r = _fold(oc, [v.off for v in vals], sizes, out_size)
         if r is not None:
@@ -395,19 +414,14 @@ SELF_IDENTITY = {"INT_XOR": 0, "INT_SUB": 0, "BOOL_XOR": 0, "INT_NOTEQUAL": 0,
 
 def decided_by_clean_const(oc: str, ins: list[tuple[bool, AV]], out_size: int) -> bool:
     """True if a clean operand alone fixes the result (AND/MULT with 0, OR with all
-    ones, BOOL_OR with true). A clean operand has its golden value in the faulty run
+    ones, BOOL_OR with true, a shift by at least the width). A clean operand has its golden value in the faulty run
     too, so the result cannot differ. Needed because SLEIGH writes e.g. the LSLS carry
     as `((n == 0) && CY) || ...`: with n = 3 the old CY never reaches the new CY."""
-    for t, a in ins:
-        if t or a.base or a.off is None:
-            continue
-        if oc in ("BOOL_AND", "INT_AND", "INT_MULT") and a.off == 0:
-            return True
-        if oc == "BOOL_OR" and a.off != 0:
-            return True
-        if oc == "INT_OR" and a.off == mask(out_size):
-            return True
-    return False
+    if oc in ("INT_LEFT", "INT_RIGHT"):          # shift by a clean amount >= the width
+        amt_t, amt = ins[1]
+        return not amt_t and not amt.base and amt.off is not None and amt.off >= 8 * out_size
+    clean = [a for t, a in ins if not t]
+    return bool(clean) and _absorbed(oc, clean, [out_size] * len(clean), out_size) is not None
 
 
 # --------------------------------------------------------------------------- transfer
@@ -418,6 +432,7 @@ class Effect:
     arch_writes: set[str] = field(default_factory=set)
     mem_writes: list[Loc] = field(default_factory=list)
     ind_targets: set[int] = field(default_factory=set)   # constant golden targets (bx r3)
+    ind_corrupt: bool = False   # target may differ in the faulty run: may go anywhere
     ind_unknown: bool = False                            # some visit had a non-constant target
     ind_caller: bool = False                             # some visit returned to the caller (lr@in)
     out_tainted: bool = False        # some architectural output may differ
@@ -430,6 +445,7 @@ class Effect:
         self.ind_targets |= o.ind_targets
         self.ind_unknown |= o.ind_unknown
         self.ind_caller |= o.ind_caller
+        self.ind_corrupt |= o.ind_corrupt
         self.out_tainted |= o.out_tainted
         self.decision_tainted |= o.decision_tainted
         self.call_tainted |= o.call_tainted
@@ -462,6 +478,10 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
     cur: list[tuple] = []            # reads of the op being executed: (space, start, size, tainted, label)
     why: set[str] = set()
     vid: dict[tuple, object] = {}    # value identity of varnodes written in this insn
+    # values written after a predication CBRANCH: the state after the instruction gets
+    # old-or-new, but later ops of the same instruction run only when the condition
+    # held, so they read the new value (bxvs lr: the target is lr, not lr-or-old-pc)
+    strong: dict[tuple, AV] = {}
 
     def implicit() -> bool:
         return cond["mode"] and cond["taint"]
@@ -474,7 +494,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             # pieces of it (uadd16, usub16, sadd16, ...)
             t = any(b in ut for b in range(v.offset, v.offset + v.size))
             cur.append(("unique", v.offset, v.size, t, None))
-            val = uv.get((v.offset, v.size))
+            val = strong.get(("unique", v.offset, v.size)) or uv.get((v.offset, v.size))
             if val is None:
                 over = [a for (o, sz), a in uv.items() if o < v.offset + v.size and v.offset < o + sz]
                 val = AV(frozenset().union(*(a.base for a in over)), None) if over else UNKNOWN_INT
@@ -484,7 +504,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             true_input = v.name not in LOCAL_REGS and not any(
                 b in wrote for b in range(v.offset, v.offset + v.size))
             cur.append(("register", v.offset, v.size, t, v.label() if true_input else None))
-            return t, st.get_val(v, addr)
+            return t, strong.get(("register", v.offset, v.size)) or st.get_val(v, addr)
         if v.space == "ram":                                   # direct memory read
             loc = Loc(EMPTY, v.offset, v.size)
             hits = [m for m in st.mem if may_alias(m, loc, env)]
@@ -536,6 +556,11 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
 
     def wr(v: V, t: bool, val: AV) -> None:
         weak = cond["mode"]
+        if weak and v.space in ("unique", "register"):
+            for k in [k for k in strong if k[0] == v.space and k[1] < v.offset + v.size
+                      and v.offset < k[1] + k[2]]:
+                del strong[k]
+            strong[(v.space, v.offset, v.size)] = val
         if v.space == "unique":
             key = (v.offset, v.size)
             rng = range(v.offset, v.offset + v.size)
@@ -587,7 +612,10 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             st.mem.add(TOP)
             eff.call_tainted = True
 
-    def record_target(tv: AV) -> None:
+    def record_target(tv: AV, tainted: bool) -> None:
+        """Golden target(s) of an indirect transfer; a tainted target means the faulty
+        run may continue at any instruction (or leave the snippet)."""
+        eff.ind_corrupt |= tainted
         cs = const_set(tv)
         if cs:
             eff.ind_targets.update(x & ~1 for x in cs)
@@ -640,13 +668,13 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             eff.decision_tainted |= implicit()
         elif oc in ("BRANCHIND", "RETURN"):
             t, tv = rd(op.ins[0])
-            record_target(tv)
+            record_target(tv, t)
             trace.append({"sink": t, "reads": list(cur)})
             eff.decision_tainted |= t or implicit()
         elif oc in ("CALL", "CALLIND"):
             tt, tv = rd(op.ins[0]) if oc == "CALLIND" else (False, None)
             if tv is not None:
-                record_target(tv)
+                record_target(tv, tt)
             trace.append({"sink": tt, "reads": list(cur)})
             tt = tt or implicit()
             eff.decision_tainted |= tt
@@ -717,6 +745,8 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
         eff.out_tainted |= bool(eff.arch_writes or eff.mem_writes)
         if L.kind in ("cbranch", "branch", "return", "branchind", "callind") or L.is_decision:
             eff.decision_tainted = True
+        if seed == "data" and L.kind in ("return", "branchind", "callind"):
+            eff.ind_corrupt = True                  # corrupted target register / pc
     elif seed == "regs":
         for name in seed_regs:
             st.rt.update(range(*_span(name)))
@@ -730,9 +760,11 @@ def flag_semantics(L: Lifted, env: Env | None = None) -> dict[str, list[str]]:
     effective_read  input flag that can change an architectural output, a store or a
                     branch decision (LSLS #6 reads CY in P-code but cannot use it)
     must_write      written on every execution, new value independent of the old one
-    may_write       written, but the old value can survive (LSLS Rd, Rm, Rs with a
-                    zero shift amount; any flag write under an IT condition)
-    preserved       not written
+    may_write       written, but the new value depends on the old one: the old value
+                    can survive (LSLS Rd, Rm, Rs with a zero shift amount; any flag
+                    write under an IT condition) or feeds the new one (C of ADCS/SBCS)
+    preserved       not written, or written back unchanged (SLEIGH writes OV = OV for
+                    EORS/ORRS/ORNS and CY = CY for EORS Rd, Rn, Rm)
     Each flag is corrupted on its own and the instruction's P-code is run with the
     same transfer function as the slice (constant and identity rules included).
     """
@@ -747,10 +779,11 @@ def flag_semantics(L: Lifted, env: Env | None = None) -> dict[str, list[str]]:
                 or any(st.reg_tainted(reg_vn(n)) for n in others if n in _REGMAP)
                 or any(m for m in st.mem)):
             out["effective_read"].append(f)
-        if f in L.reg_writes:
-            out["may_write" if st.reg_tainted(reg_vn(f)) else "must_write"].append(f)
-        else:
+        v = reg_vn(f)
+        if f not in L.reg_writes or st.get_val(v, L.insn.addr) == default_root((v.offset, v.size)):
             out["preserved"].append(f)
+        else:
+            out["may_write" if st.reg_tainted(v) else "must_write"].append(f)
     return out
 
 
