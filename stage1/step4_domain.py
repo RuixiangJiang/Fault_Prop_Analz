@@ -117,7 +117,9 @@ _NAME_OF = {}
 for _n, (_o, _s) in _REGMAP.items():
     _NAME_OF.setdefault((_o, _s), _n)
 
-ARG_REGS = ["r0", "r1", "r2", "r3"] + [f"s{i}" for i in range(16)]
+# call inputs (AAPCS): r0-r3 and s0-s15, and sp, through which the callee reads the
+# arguments passed on the stack (a corrupted sp makes it read other words)
+ARG_REGS = ["r0", "r1", "r2", "r3"] + [f"s{i}" for i in range(16)] + ["sp"]
 CALL_CLOBBER = (["r0", "r1", "r2", "r3", "r12"] + list(FLAG_REGS) +
                 ["Q", "GE1", "GE2", "GE3", "GE4"] + [f"s{i}" for i in range(16)])
 

@@ -23,9 +23,10 @@ from __future__ import annotations
 import json
 import re
 
-from .step2_lift import FLAG_REGS
+from .step1_listing import ListingError, load_listing
+from .step2_lift import FLAG_REGS, lift
 from .step3_cfg import EXIT
-from .step4_domain import Env, flag_semantics
+from .step4_domain import Env, _span, exec_insn, flag_semantics
 from .step5_slice import SliceResult
 
 _COND = "eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al"
@@ -290,10 +291,76 @@ def s_form(cls: dict, flags_now: list[str], ops: str = "") -> str:
 
 
 def s1(res: SliceResult) -> list[int]:
-    """Affected arithmetic instructions, the fault site first if it is one and can run."""
+    """S1 by propagation: arithmetic instructions whose original outputs may differ
+    (the affected ones), the fault site first if it is one and can run."""
     out = [k for k in res.affected() if classify_mnemonic(res.lifted[k].insn.mnem)["arith"]]
     if res.fault_reachable and classify_mnemonic(res.lifted[res.fault_idx].insn.mnem)["arith"]:
         out = [res.fault_idx] + out
+    return out
+
+
+def _lift_s_forms(res: SliceResult, ks: list[int], tool_dir=None) -> dict:
+    """Lift the flag-setting forms of instructions ks (assembled with GNU as, each
+    after its IT when it is predicated). {} if the assembler is not available."""
+    lines, order = [], []
+    for k in ks:
+        L = res.lifted[k]
+        info = s_form_info(L)
+        if L.conditional:
+            lines.append(f"it {classify_mnemonic(L.insn.mnem)['cond']}")
+        lines.append(info["text"])
+        order.append(k)
+    if not lines:
+        return {}
+    try:
+        insns = load_listing("\n".join(lines) + "\n", tool_dir=tool_dir)
+    except ListingError:
+        return {}
+    lifted = [M for M in lift(insns) if not M.insn.mnem.lower().startswith("it")]
+    return dict(zip(order, lifted)) if len(lifted) == len(order) else {}
+
+
+def s_observation(res: SliceResult, tool_dir=None) -> dict[int, dict]:
+    """S1 by observation: arithmetic instructions whose flags, once in flag-setting
+    form, may differ between the golden and the faulty run. The s-form (or the
+    instruction itself, if it sets flags already) is run through the transfer
+    function on the abstract state in front of the instruction, with the fault
+    seeded if it is the fault site and forced if it is control-dependent on a
+    tainted decision.
+
+    This differs from S1 by propagation both ways: and.w r1, r2, r0, lsl #1 with a
+    clean r2 = 0 has a clean result (not propagated), but ANDS.W sets C from r0
+    (observed). Returns {k: {"flags": tainted flags, "exact": False if GNU as was not
+    available and the flags were taken as tainted whenever an input is}}."""
+    L = res.lifted
+    env = res.env or Env(set())
+    cands = []
+    for k, st in res.before.items():
+        cls = classify_mnemonic(L[k].insn.mnem)
+        if cls["arith"] and s_form_info(L[k])["class"] in ("already", "potentially_available"):
+            cands.append(k)
+    need = [k for k in cands if s_form_info(L[k])["class"] == "potentially_available"]
+    sforms = _lift_s_forms(res, need, tool_dir)
+    out: dict[int, dict] = {}
+    for k in sorted(cands):
+        info = s_form_info(L[k])
+        M = L[k] if info["class"] == "already" else sforms.get(k)
+        seed = res.model if k == res.fault_idx else None
+        force = k in res.control_from
+        if M is not None:
+            st = res.before[k].copy()
+            exec_insn(M, st, env, seed, res.seed_regs, force=force)
+            writes = [f for f in FLAG_REGS if f in M.reg_writes]
+            tainted = [f for f in writes if any(b in st.rt for b in range(*_span(f)))]
+            exact = True
+        else:                                   # no assembler: any tainted input counts
+            st = res.before[k].copy()
+            e = exec_insn(L[k], st, env, seed, res.seed_regs, force=force)
+            hit = e.reads_tainted or seed is not None or force
+            tainted = [f for f in FLAG_REGS if f in info["must"] + info["may"]] if hit else []
+            exact = False
+        if tainted:
+            out[k] = {"flags": tainted, "exact": exact}
     return out
 
 
@@ -351,7 +418,8 @@ def _returns_to_caller(res: SliceResult, k: int) -> bool:
 
 def conversion_check(res: SliceResult, flags: list[dict], scope: str = "function",
                      region: tuple[int, int] | None = None,
-                     live_at_exit: bool | None = None) -> dict[int, dict]:
+                     live_at_exit: bool | None = None,
+                     candidates: list[int] | None = None) -> dict[int, dict]:
     """For each S1 candidate that is not flag-setting yet: does a flag-setting form
     exist (s_form_info), and would the flags it writes reach a reader in the original
     program? A flag is followed forward until an instruction must-writes it; a
@@ -368,6 +436,8 @@ def conversion_check(res: SliceResult, flags: list[dict], scope: str = "function
                       the region are conversion candidates. With scope 'function',
                       code of the listing after the region is followed as usual.
     live_at_exit      old switch: True = scope 'region'
+    candidates        instructions to check (default: S1 by propagation; the report
+                      passes S1 by propagation and by observation together)
 
     verdict  SAFE / UNSAFE / UNAVAILABLE (no flag-setting form; 'note' says why) /
              UNDECIDED (operands not recognised)"""
@@ -381,7 +451,7 @@ def conversion_check(res: SliceResult, flags: list[dict], scope: str = "function
         return region is None or region[0] <= L[j].insn.addr <= region[1]
 
     out: dict[int, dict] = {}
-    for k in s1(res):
+    for k in (s1(res) if candidates is None else candidates):
         if not inside(k):
             continue
         info = s_form_info(L[k])
@@ -473,9 +543,17 @@ def print_cfg(res: SliceResult) -> None:
     print()
 
 
+def s1_candidates(res: SliceResult, prop: list[int], obs: dict) -> list[int]:
+    """S1 by propagation and by observation together, the fault site first."""
+    out = sorted(set(prop) | set(obs))
+    if res.fault_idx in out:
+        out = [res.fault_idx] + [k for k in out if k != res.fault_idx]
+    return out
+
+
 def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = False,
                  scope: str = "function", region: tuple[int, int] | None = None,
-                 show_cfg: bool = False) -> None:
+                 show_cfg: bool = False, tool_dir: str | None = None) -> None:
     L = res.lifted
     f = L[res.fault_idx].insn
     alias = ("no-alias (distinct base pointers assumed disjoint)" if res.noalias
@@ -513,15 +591,21 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
                 print(f"{'':>20}| {op}")
     print()
 
-    s = s1(res)
+    prop = s1(res)
+    obs = s_observation(res, tool_dir)
+    s = s1_candidates(res, prop, obs)
     flags = flag_table(res)
-    conv = conversion_check(res, flags, scope, region)
-    print(f"S1 - affected arithmetic instructions: {len(s)}"
-          + (" (fault site included, marked >)" if s and s[0] == res.fault_idx else ""))
+    conv = conversion_check(res, flags, scope, region, candidates=s)
+    print(f"S1 - arithmetic instructions: {len(prop)} by propagation (original output may "
+          f"differ), {len(obs)} by observation (flags of the s-form may differ)"
+          + ("; fault site marked >" if s and s[0] == res.fault_idx else ""))
+    if any(not o["exact"] for o in obs.values()):
+        print("  (GNU as not found: observation counts every s-form flag of an instruction "
+              "with a tainted input)")
     if s:
         w = max(len(L[k].insn.text) for k in s)
         print(f"  {'idx':>4}  {'address':<10}  {'instruction':<{w}}  {'op':<6} "
-              f"{'flags now':<12} {'s-form':<22} {'IT-cond':<8} convert")
+              f"{'flags now':<12} {'s-form':<22} {'IT-cond':<8} {'prop':<5} {'obs':<12} convert")
         for k in s:
             ins = L[k].insn
             cls = classify_mnemonic(ins.mnem)
@@ -531,9 +615,11 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
             outside = region is not None and not region[0] <= ins.addr <= region[1]
             cv = ("outside region" if outside else "-" if c is None else
                   f"{c['s_form']}: {c['verdict']}" if c["s_form"] else c["verdict"])
+            ob = ",".join(obs[k]["flags"]) if k in obs else "-"
             print(f" {mark}{k:>4}  {ins.addr:#010x}  {ins.text:<{w}}  {cls['op']:<6} "
                   f"{(','.join(fl) or '-'):<12} {s_form_info(L[k])['class']:<22} "
-                  f"{'yes' if L[k].conditional else 'no':<8} {cv}")
+                  f"{'yes' if L[k].conditional else 'no':<8} {'yes' if k in prop else 'no':<5} "
+                  f"{ob:<12} {cv}")
         if conv:
             print()
             print("Conversion check (flags the s-form writes vs. flag liveness in the original program)")
@@ -560,10 +646,12 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
 
 
 def to_json(res: SliceResult, path: str, scope: str = "function",
-            region: tuple[int, int] | None = None) -> None:
+            region: tuple[int, int] | None = None, tool_dir: str | None = None) -> None:
     L = res.lifted
+    prop = s1(res)
+    obs = s_observation(res, tool_dir)
     flags = flag_table(res)
-    conv = conversion_check(res, flags, scope, region)
+    conv = conversion_check(res, flags, scope, region, candidates=s1_candidates(res, prop, obs))
     recs = []
     for k, Lk in enumerate(L):
         ins = Lk.insn
@@ -586,6 +674,8 @@ def to_json(res: SliceResult, path: str, scope: str = "function",
             "flags_must_write": flags[k]["must_write"],
             "flags_may_write": flags[k]["may_write"],
             "flags_preserved": flags[k]["preserved"],
+            "s1_propagation": k in prop,
+            "s1_observation": obs.get(k),
             "conversion": conv.get(k),
             "reg_reads": sorted(Lk.reg_reads), "reg_writes": sorted(Lk.reg_writes),
             "kind": Lk.kind, "conditional": Lk.conditional,
@@ -604,7 +694,9 @@ def to_json(res: SliceResult, path: str, scope: str = "function",
         "affected": res.affected(),
         "fault_reachable": res.fault_reachable,
         "output": ([res.fault_idx] if res.fault_reachable else []) + res.affected(),
-        "S1": s1(res),
+        "S1": prop,
+        "S1_propagation": prop,
+        "S1_observation": sorted(obs),
         "exit_taint": {"regs": res.exit_regs, "mem": res.exit_mem},
         "warnings": res.warnings,
         "instructions": recs,

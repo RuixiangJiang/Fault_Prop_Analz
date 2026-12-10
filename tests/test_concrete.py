@@ -395,6 +395,32 @@ nop
 """, B + 0xE, "data", False, {"r7": RAM + 0x200, "r5": RAM + 0x300, "r4": RAM + 0x100},
         {RAM + 0x200: "@4", RAM + 0x100: 0x66}, {B + 0x4}, {}),
 
+    # review round 7 ------------------------------------------------------------------
+    # str taints 4 bytes, strb clears byte 0: bytes 1-3 differ at exit (flip all bytes)
+    "exit_memory_bytes": ("""
+ldr   r0, [r1]
+str   r0, [r4]
+movs  r0, #0
+strb  r0, [r4]
+""", B, "data", False, {"r1": RAM + 0x100, "r4": RAM + 0x400}, {RAM + 0x100: 0x11223344},
+        {B + 0x2}, {"flip": 0xFFFFFFFF, "mem_diff": {"r4 + 1", "r4 + 2", "r4 + 3"}}),
+
+    # absolute exit location mem[0x20000000:4]
+    "exit_memory_absolute": ("""
+ldr    r0, [r1]
+mov.w  r4, #0x20000000
+str    r0, [r4]
+""", B, "data", False, {"r1": RAM + 0x100}, {RAM + 0x100: 0x11223344}, {B + 0x6},
+        {"flip": 0xFFFFFFFF}),
+
+    # corrupted sp: the external callee reads its stack argument through it
+    "call_reads_stack_argument": ("""
+nop
+bl    0x08000800
+add.w r4, r0, #1
+""", B, "regs", False, {"sp": RAM + 0x1FF00}, {RAM + 0x1FF00: 5, RAM + 0x1FF10: 9},
+        {B + 0x2, B + 0x6}, {"regs": "sp", "flip": 0x10, "stub": "0098" "7047"}),  # ldr r0, [sp] ; bx lr
+
     # golden r0 == 0: beq taken; faulted: falls through to mov
     "branch_decision_observed": ("""
 ldr   r0, [r4]
@@ -425,13 +451,17 @@ def _scenario(name):
         src, fault, model, noalias, regs, mem, required, opt = SCENARIOS[name]
         insns = load_listing(src)
         mem = {a: (insns[int(v[1:])].addr | 1 if isinstance(v, str) else v) for a, v in mem.items()}
-        r = check_scenario(src, fault, model, "", noalias, regs, mem,
+        r = check_scenario(src, fault, model, opt.get("regs", ""), noalias, regs, mem,
                            flip=opt.get("flip", 0x80005A5A), stub_hex=opt.get("stub"))
         assert r.valid, f"{name}: fault not reached/activated ({r.summary()})"
         assert required <= r.observed, (f"{name}: scenario no longer exercises "
                                         f"{sorted(map(hex, required - r.observed))}")
         assert r.observed <= r.static, f"{name}: missed {sorted(map(hex, r.observed - r.static))}"
         assert not r.missed_exit, f"{name}: differs at exit but not tainted {sorted(r.missed_exit)}"
+        assert not r.missed_mem, f"{name}: memory differs at exit but not tainted {sorted(r.missed_mem)}"
+        if "mem_diff" in opt:
+            assert r.mem_diff == opt["mem_diff"], f"{name}: bytes differing at exit {sorted(r.mem_diff)}"
+        assert r.verdict == "PASS", r.verdict_line()
     t.__name__ = f"test_scenario_{name}"
     return t
 
@@ -517,6 +547,24 @@ def test_injection_unsupported():
         r.verdict_line()
     r = check_scenario("nop\nmov.w r0, #1\nadd.w r1, r0, #2\n", B, "regs", "pc")
     assert r.verdict == "UNSUPPORTED" and "pc" in r.note, r.verdict_line()
+
+
+def test_stubs_overlapping_each_other():
+    _need()
+    src = "ldr r0, [r4]\nbl 0x08000800\nbl 0x08000802\nadd.w r1, r0, #1\n"
+    r = check(src, B, trials=3)
+    assert r.verdict == "UNSUPPORTED" and "overlap each other" in r.note, r.verdict_line()
+
+
+def test_covered_absolute_locations():
+    _need()
+    from stage1.step4_domain import EMPTY, Loc
+    from validate_concrete import covered
+    locs = [Loc(EMPTY, 0x20000000, 4)]
+    assert covered(0x20000000, locs, {}) and covered(0x20000003, locs, {})
+    assert not covered(0x20000004, locs, {}) and not covered(0x20001000, locs, {})
+    assert covered(0x00000001, [Loc(EMPTY, 0xFFFFFFFE, 4)], {})            # wraps around
+    assert covered(0x20000105, [Loc(frozenset({"r4@in"}), 1, 3)], {"r4": 0x20000104})
 
 
 def test_fault_induced_exception():
@@ -649,7 +697,9 @@ if __name__ == "__main__":
               ("stub over the code -> UNSUPPORTED", test_stub_overlap_unsupported),
               ("call fault after the callee returns", test_call_fault_after_callee_returns),
               ("exit memory compared", test_exit_memory_compared),
-              ("Q / pc injection -> UNSUPPORTED", test_injection_unsupported)]
+              ("Q / pc injection -> UNSUPPORTED", test_injection_unsupported),
+              ("stubs overlapping each other -> UNSUPPORTED", test_stubs_overlapping_each_other),
+              ("covered(): absolute and entry-register locations", test_covered_absolute_locations)]
              + [(f"scenario {n}", globals()[f"test_scenario_{n}"]) for n in SCENARIOS]
              + [(f"random   {n}", globals()[f"test_random_{n}"]) for n in CASES])
     fails = skips = 0

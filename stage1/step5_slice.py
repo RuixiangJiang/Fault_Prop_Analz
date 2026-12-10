@@ -56,6 +56,7 @@ class SliceResult:
     env: Env | None = None
     fault_reachable: bool = True                     # False: nothing can be affected
     exit_locs: list = field(default_factory=list)    # tainted memory at exit (Loc)
+    before: dict = field(default_factory=dict)       # abstract state in front of each insn
 
     def is_affected(self, k: int) -> bool:
         if k == self.fault_idx:
@@ -94,6 +95,7 @@ def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, for
         heappush(heap, (prio[e], e))
         queued.add(e)
     effects: dict[int, Effect] = {}
+    before: dict[int, State] = {}      # state in front of each instruction (last visit)
     exit_state: State | None = None
     visits = 0
     while heap:
@@ -109,6 +111,7 @@ def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, for
                     and lifted[k].insn.addr in env.mixed_calls):
                 pre = st.copy()
             seed = model if k == fault_idx else None
+            before[k] = st.copy()
             eff = exec_insn(lifted[k], st, env, seed, seed_regs, force=k in forced)
             for name in post_taint.get(k, ()):
                 st.rt.update(range(*_span(name)))
@@ -137,7 +140,7 @@ def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, for
                 if s not in queued:
                     heappush(heap, (prio[s], s))
                     queued.add(s)
-    return effects, exit_state
+    return effects, exit_state, before
 
 
 def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data",
@@ -185,7 +188,7 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         rounds = 0
         while True:
             rounds += 1
-            effects, exit_state = _fixpoint(lifted, cfg, succ, env, fault_idx, model,
+            effects, exit_state, before = _fixpoint(lifted, cfg, succ, env, fault_idx, model,
                                             seed_regs, forced, post_taint, max_visits)
             decisions = {k for k, e in effects.items() if e.decision_tainted}
             # start from the previous round: regions only grow, so this terminates
@@ -261,4 +264,5 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
     exit_mem = sorted(fmt_loc(m) for m in exit_state.mem) if exit_state else []
     return SliceResult(lifted, cfg, fault_idx, model, seed_regs, noalias, effects, forced,
                        decisions, seed_desc, exit_regs, exit_mem, rounds, warnings, cyclic, env,
-                       fault_reachable, sorted(exit_state.mem, key=fmt_loc) if exit_state else [])
+                       fault_reachable, sorted(exit_state.mem, key=fmt_loc) if exit_state else [],
+                       before)

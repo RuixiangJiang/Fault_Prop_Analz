@@ -185,12 +185,20 @@ def stub_sites(insns) -> list[int]:
 
 
 def stub_overlap(insns, stub: bytes) -> str | None:
-    """A stub placed at an external call target must not cover any instruction."""
-    for t in stub_sites(insns):
+    """Stubs placed at external call targets must not cover any instruction, each
+    other, or the RAM that holds the test data."""
+    sites = stub_sites(insns)
+    for t in sites:
         hit = next((i for i in insns if i.addr < t + len(stub) and t < i.end), None)
         if hit is not None:
             return (f"external stub overlaps input code (stub at {t:#010x}..{t + len(stub) - 1:#010x}, "
                     f"instruction '{hit.text}' at {hit.addr:#010x})")
+        if t < RAM + RAM_SZ and RAM < t + len(stub):
+            return f"external stub at {t:#010x} overlaps the RAM used for test data"
+    for a, b in zip(sites, sites[1:]):
+        if b < a + len(stub):
+            return (f"external stubs overlap each other (calls to {a:#010x} and {b:#010x}, "
+                    f"stub size {len(stub)} bytes)")
     return None
 
 
@@ -204,12 +212,13 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=20000
     uc.ctl_set_cpu_model(A.UC_CPU_ARM_CORTEX_M4)        # DSP + FPU instructions
     uc.mem_map(lo, max(hi - lo, 0x1000))
     stubs = stub_sites(insns)
-    for page in sorted({a & ~0xFFF for a in stubs} | {(a + len(stub)) & ~0xFFF for a in stubs}):
-        if not lo <= page < hi:
-            uc.mem_map(page, 0x1000)
     problem = stub_overlap(insns, stub)
     if problem:
         raise ValueError(problem)
+    pages = {p for a in stubs for p in range(a & ~0xFFF, ((a + len(stub) - 1) & ~0xFFF) + 1, 0x1000)}
+    for page in sorted(pages):                  # every page a stub touches, once
+        if not lo <= page < hi:
+            uc.mem_map(page, 0x1000)
     for a in stubs:
         uc.mem_write(a, stub)
     for i in insns:
@@ -325,18 +334,24 @@ def mem_diff(g: Run, f: Run) -> list[int]:
 
 
 def covered(addr: int, locs, init: dict) -> bool:
-    """Is a concrete byte inside one of the static exit-tainted locations? A location
-    whose address cannot be evaluated from the entry registers (TOP, loaded
-    pointers, unknown offsets) counts as covering every byte."""
+    """Is a concrete byte inside one of the static exit-tainted locations? Absolute
+    locations (mem[0x20000000:4]) and entry-register locations (mem[r4@in+0x1:3])
+    are evaluated; a location whose address cannot be evaluated from the entry
+    registers (TOP, loaded pointers, unknown offsets) counts as covering every byte."""
     for loc in locs:
-        if loc.base is None or loc.off is None or len(loc.base) != 1:
+        if loc.base is None or loc.off is None:
             return True
-        root = next(iter(loc.base))
-        name = root[:-3] if root.endswith("@in") else None
-        if name not in init:
+        if not loc.base:                                   # absolute address
+            start = loc.off & 0xFFFFFFFF
+        elif len(loc.base) == 1:
+            root = next(iter(loc.base))
+            name = root[:-3] if root.endswith("@in") else None
+            if name not in init:
+                return True
+            start = (init[name] + loc.off) & 0xFFFFFFFF
+        else:
             return True
-        start = (init[name] + loc.off) & 0xFFFFFFFF
-        if start <= addr < start + loc.size:
+        if ((addr - start) & 0xFFFFFFFF) < loc.size:        # wraps around 2^32 too
             return True
     return False
 
@@ -463,7 +478,8 @@ class _Stats:
         self.missed_mem: set[str] = set()     # ... and not in the static exit memory
         self.exit_values: dict[str, tuple[int, int]] = {}
 
-    def add(self, g: Run, f: Run, lifted, fault_addr, init=None, exit_locs=()) -> None:
+    def add(self, g: Run, f: Run, lifted, fault_addr, init=None, exit_locs=(),
+            keep_values=False) -> None:
         self.trials += 1
         if not f.reached:
             return
@@ -486,7 +502,7 @@ class _Stats:
                 self.mem_diff.add(name)
                 if not covered(a, exit_locs, init):
                     self.missed_mem.add(name)
-        if self.trials == 1:
+        if keep_values:                       # one chosen state: show its exit registers
             self.exit_values = {r: (g.final[r], f.final[r]) for r in g.final
                                 if r != "pc" and g.final[r] != f.final[r]}
 
@@ -526,7 +542,7 @@ def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_r
     g = run(insns, init, bytes(ram), None, model, (), 0, max_steps, stub=stub)
     f = run(insns, init, bytes(ram), k, model, corrupt, flip, max_steps, corrupt_mem, stub)
     st = _Stats()
-    st.add(g, f, lifted, fault_addr, init, res.exit_locs)
+    st.add(g, f, lifted, fault_addr, init, res.exit_locs, keep_values=True)
     return st.result(res, lifted)
 
 

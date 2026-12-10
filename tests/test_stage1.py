@@ -482,6 +482,14 @@ mov.w r0, #1
 add.w r1, r0, #2
 """, 0x08000000, "regs", {"regs": "pc"}, {0x08000002, 0x08000006}),
 
+    # ------------------------------------------------------------- review round 7 (Dec 2026)
+    # corrupted sp: an external callee reads its stack arguments through sp
+    "call_reads_stack_argument": ("""
+nop
+bl    0x08000800
+add.w r4, r0, #1
+""", 0x08000000, "regs", {"regs": "sp"}, {0x08000002, 0x08000006}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486
@@ -885,6 +893,36 @@ def test_exit_memory_bytes():
     assert res.exit_mem == ["mem[r4@in+0x1:3]"] and res.exit_regs == [], (res.exit_mem, res.exit_regs)
 
 
+def test_s1_propagation_and_observation():
+    """and.w r1, r2, r0, lsl #1 with r2 = 0: the result is 0 whatever r0 is (not
+    propagated), but ANDS.W would set C from r0 (observed)."""
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import s1, s_observation
+    src = "ldr r0, [r4]\nmov.w r2, #0\nand.w r1, r2, r0, lsl #1\ncmp r5, #0\nnop\n"
+    res = _result(src, 0x08000000)
+    assert 2 not in res.affected() and s1(res) == [], (res.affected(), s1(res))
+    obs = s_observation(res)
+    assert obs == {2: {"flags": ["CY"], "exact": True}}, obs
+    # the other way round: propagated and observed (adds sets NZCV from the faulted r0)
+    res = _result("ldr r0, [r4]\nadd.w r1, r0, #1\nnop\n", 0x08000000)
+    assert s1(res) == [1] and s_observation(res)[1]["flags"] == ["NG", "ZR", "CY", "OV"]
+    # a control-dependent instruction is observed: whether its flags are written differs
+    res = _result("ldr r0, [r4]\ncmp r0, #0\nbeq.n done\nmov.w r1, #1\ndone:\nnop\n",
+                  0x08000000)
+    assert s_observation(res).get(3, {}).get("flags") == ["NG", "ZR"], s_observation(res)
+
+
+def test_external_call_reads_sp():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    insns = load_listing("nop\nbl 0x08000800\nadd.w r4, r0, #1\n")
+    lifted = lift(insns)
+    res = run_slice(lifted, CFG.build(lifted), 0, "regs", expand_regs("sp"))
+    assert {1, 2} <= set(res.affected()), res.affected()
+    assert "r4" in res.exit_regs, res.exit_regs
+
+
 def _run_case(name):
     src, fault, model, opts, expect = CASES[name]
     got, _ = affected(src, fault, model, opts.get("regs", ""), opts.get("noalias", False))
@@ -930,7 +968,9 @@ if __name__ == "__main__":
               ("faulted bl: corrupted lr reaches the callee", test_faulted_call_reaches_callee),
               ("blx r3 that may call into the snippet", test_indirect_call_maybe_internal),
               ("--scope function / region", test_scope_function_and_region),
-              ("exit memory byte-precise", test_exit_memory_bytes)]
+              ("exit memory byte-precise", test_exit_memory_bytes),
+              ("S1 by propagation and by observation", test_s1_propagation_and_observation),
+              ("external call reads its stack arguments through sp", test_external_call_reads_sp)]
              + [(n, globals()[f"test_{n}"]) for n in CASES])
     for n, fn in tests:
         try:
