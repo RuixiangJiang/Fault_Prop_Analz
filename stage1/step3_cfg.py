@@ -11,7 +11,8 @@ Indirect transfers are resolved by the dataflow (step 5 rebuilds the CFG):
   * constant target(s) (adr; orr #1; bx r3, also one of a few constants after a
     join) -> edges to them
   * RETURN (bx lr, pop {pc}) of the snippet's own lr -> EXIT
-  * RETURN with any other unknown target -> after any internal call, or EXIT
+  * RETURN with any other unknown target -> after any call that may go into the
+    snippet (bl helper, or blx r3 with a possibly internal target), or EXIT
   * BRANCHIND (bx r3, mov pc, ldr pc) with an unknown target -> any instruction
     of the snippet, or EXIT
   * a target the fault may corrupt (bx r3 after a corrupted adr, a faulted bx) ->
@@ -86,9 +87,13 @@ class CFG:
             lifted[k].insn.addr for k, (t, unknown, _, corrupt) in resolved.items()
             if lifted[k].kind == "callind" and k not in internal
             and (unknown or corrupt or any(x in idx_of for x in t)))
-        return_sites = sorted({lifted[k].insn.end for k in internal})
+        # where a callee of the snippet can return to: after every call that may go
+        # into the snippet (bl helper, and blx r3 whose target may be inside)
+        mixed = {k for k, L in enumerate(lifted) if L.insn.addr in g.mixed_calls}
+        return_sites = sorted({lifted[k].insn.end for k in internal | mixed
+                               if lifted[k].insn.end in idx_of})
 
-        def succs_of(k):
+        def succs_of0(k):
             L = lifted[k]
             fall = [L.insn.end] if L.conditional else []
             if L.kind == "call":
@@ -112,6 +117,14 @@ class CFG:
                     out += all_addrs + [None]
                 return list(dict.fromkeys(out + fall))
             return L.succs
+
+        def succs_of(k):
+            out = succs_of0(k)
+            # a fault that corrupts pc at any instruction (--model regs --regs pc)
+            if k in resolved and resolved[k][3] and not (lifted[k].indirect
+                                                         or lifted[k].kind == "callind"):
+                out = list(dict.fromkeys(out + all_addrs + [None]))
+            return out
 
         def target_idx(addr):
             if addr is None:

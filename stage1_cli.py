@@ -47,7 +47,8 @@ def main(argv=None) -> int:
     ap.add_argument("--model", choices=["data", "skip", "regs"], default="data",
                     help="data: loaded value / result corrupted (default); skip: instruction "
                          "skipped; regs: corrupt the registers given with --regs")
-    ap.add_argument("--regs", default="", help="for --model regs, e.g. 'r0' or 'r0,flags' or 'ZR'")
+    ap.add_argument("--regs", default="", help="for --model regs, e.g. 'r0' or 'r0,flags' or 'ZR'; "
+                    "'pc' corrupts the control flow (the faulty run may continue anywhere)")
     ap.add_argument("--entry", type=lambda s: int(s, 16), action="append", default=[],
                     metavar="ADDR", help="extra entry point (hex); repeatable. Default entries: "
                     "the first instruction and every function symbol in objdump input")

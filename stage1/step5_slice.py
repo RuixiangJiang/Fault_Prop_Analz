@@ -55,6 +55,7 @@ class SliceResult:
     cyclic: set[int] = field(default_factory=set)    # blocks on a loop, fault edges included
     env: Env | None = None
     fault_reachable: bool = True                     # False: nothing can be affected
+    exit_locs: list = field(default_factory=list)    # tainted memory at exit (Loc)
 
     def is_affected(self, k: int) -> bool:
         if k == self.fault_idx:
@@ -206,8 +207,8 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         # constant targets of indirect jumps found by the dataflow (adr; orr #1; bx r3)
         new_resolved = dict(resolved)
         for k, e in effects.items():
-            if (lifted[k].indirect or lifted[k].kind == "callind") and (
-                    e.ind_targets or e.ind_unknown or e.ind_caller or e.ind_corrupt):
+            if e.ind_corrupt or ((lifted[k].indirect or lifted[k].kind == "callind") and (
+                    e.ind_targets or e.ind_unknown or e.ind_caller)):
                 old_t, old_u, old_c, old_x = new_resolved.get(k, (frozenset(), False, False, False))
                 new_resolved[k] = (old_t | frozenset(e.ind_targets), old_u or e.ind_unknown,
                                    old_c or e.ind_caller, old_x or e.ind_corrupt)
@@ -232,9 +233,11 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
     for k, (targets, unknown, _caller, corrupt) in sorted(resolved.items()):
         a = lifted[k].insn.addr
         if corrupt:
-            warnings.append(f"indirect transfer at {a:#x}: the fault may corrupt its target, so "
-                            "the faulty run may continue at any instruction of the snippet "
-                            "or leave it"
+            what = (f"indirect transfer at {a:#x}: the fault may corrupt its target"
+                    if lifted[k].indirect or lifted[k].kind == "callind"
+                    else f"the fault corrupts pc at {a:#x}")
+            warnings.append(what + ", so the faulty run may continue at any instruction of "
+                            "the snippet or leave it"
                             + (" (golden target " + ", ".join(f"{t:#x}" for t in sorted(targets))
                                + ")" if targets else ""))
         elif targets:
@@ -242,7 +245,7 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
                             + ", ".join(f"{t:#x}" for t in sorted(targets))
                             + (" (and unknown targets)" if unknown else ""))
         elif unknown:
-            where = ("after any internal call" if lifted[k].kind == "return"
+            where = ("after any call that may go into the snippet" if lifted[k].kind == "return"
                      else "to any instruction of the snippet")
             warnings.append(f"indirect transfer at {a:#x} has an unknown target: assumed "
                             f"to go {where} or leave the snippet")
@@ -258,4 +261,4 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
     exit_mem = sorted(fmt_loc(m) for m in exit_state.mem) if exit_state else []
     return SliceResult(lifted, cfg, fault_idx, model, seed_regs, noalias, effects, forced,
                        decisions, seed_desc, exit_regs, exit_mem, rounds, warnings, cyclic, env,
-                       fault_reachable)
+                       fault_reachable, sorted(exit_state.mem, key=fmt_loc) if exit_state else [])

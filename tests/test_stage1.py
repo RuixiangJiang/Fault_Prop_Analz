@@ -427,6 +427,61 @@ ldr   r6, [r5]
 add.w r7, r6, #1
 """, 0x08000000, "data", {"noalias": True}, {0x08000006, 0x08000008, 0x0800000A}),
 
+    # ------------------------------------------------------------- review round 6 (Dec 2026)
+    # skipped call into the snippet: helper does not run, so r0 is not 7
+    "skip_internal_call": ("""
+bl    helper
+after_call:
+add.w r1, r0, #1
+b.n   done
+helper:
+mov.w r0, #7
+b.n   after_call
+done:
+nop
+""", 0x08000000, "skip", {}, {0x08000004, 0x0800000A, 0x0800000E}),
+
+    # 0 - r4 is no pointer into r4's object: it may alias r5 even under --noalias
+    "negated_pointer_noalias": ("""
+ldr    r0, [r1]
+rsb.w  r3, r4, #0
+str    r0, [r3]
+ldr    r6, [r5]
+add.w  r7, r6, #1
+""", 0x08000000, "data", {"noalias": True}, {0x08000006, 0x08000008, 0x0800000A}),
+
+    # aligning a pointer down by up to 3 bytes can leave its object too
+    "aligned_pointer_noalias": ("""
+ldrb  r0, [r1]
+bic.w r3, r4, #3
+strb  r0, [r3]
+ldrb  r6, [r5]
+add.w r7, r6, #1
+""", 0x08000000, "data", {"noalias": True}, {0x08000006, 0x08000008, 0x0800000A}),
+
+    # fault inside a callee reached through blx r3: pop {pc} returns after the blx
+    "fault_in_indirect_callee": ("""
+ldr   r3, [r7]
+blx   r3
+after_call:
+add.w r2, r0, #1
+b.n   done
+helper:
+push  {lr}
+str   r6, [r5]
+ldr   r0, [r4]
+pop   {pc}
+done:
+nop
+""", 0x0800000E, "data", {}, {0x08000004}),
+
+    # corrupted pc: the faulty run may continue anywhere
+    "corrupted_pc": ("""
+nop
+mov.w r0, #1
+add.w r1, r0, #2
+""", 0x08000000, "regs", {"regs": "pc"}, {0x08000002, 0x08000006}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486
@@ -823,6 +878,13 @@ def test_scope_function_and_region():
     assert 4 not in conversion_check(res, fl, scope="region", region=(0x08000002, 0x08000002))
 
 
+def test_exit_memory_bytes():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    res = _result("ldr r0, [r1]\nstr r0, [r4]\nmovs r0, #0\nstrb r0, [r4]\n", 0x08000000)
+    assert res.exit_mem == ["mem[r4@in+0x1:3]"] and res.exit_regs == [], (res.exit_mem, res.exit_regs)
+
+
 def _run_case(name):
     src, fault, model, opts, expect = CASES[name]
     got, _ = affected(src, fault, model, opts.get("regs", ""), opts.get("noalias", False))
@@ -867,7 +929,8 @@ if __name__ == "__main__":
               ("LSR #32 patch", test_lsr32_patch),
               ("faulted bl: corrupted lr reaches the callee", test_faulted_call_reaches_callee),
               ("blx r3 that may call into the snippet", test_indirect_call_maybe_internal),
-              ("--scope function / region", test_scope_function_and_region)]
+              ("--scope function / region", test_scope_function_and_region),
+              ("exit memory byte-precise", test_exit_memory_bytes)]
              + [(n, globals()[f"test_{n}"]) for n in CASES])
     for n, fn in tests:
         try:

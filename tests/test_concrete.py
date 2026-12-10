@@ -346,6 +346,55 @@ moveq  r1, #1
 add.w  r2, r1, #1
 """, B, "data", False, {"r4": RAM + 0x100, "r1": 9}, {RAM + 0x100: 0}, {B + 0x2, B + 0x6, B + 0x8}, {}),
 
+    # review round 6 ------------------------------------------------------------------
+    "skip_internal_call": ("""
+bl    helper
+after_call:
+add.w r1, r0, #1
+b.n   done
+helper:
+mov.w r0, #7
+b.n   after_call
+done:
+nop
+""", B, "skip", False, {"r0": 3}, {}, {B + 0x4, B + 0xA, B + 0xE}, {}),
+
+    # r4 = -RAM, so r3 = 0 - r4 = RAM = r5
+    "negated_pointer": ("""
+ldr    r0, [r1]
+rsb.w  r3, r4, #0
+str    r0, [r3]
+ldr    r6, [r5]
+add.w  r7, r6, #1
+""", B, "data", True, {"r1": RAM + 0x1000, "r4": (-RAM) & 0xFFFFFFFF, "r5": RAM},
+        {RAM + 0x1000: 0x77}, {B + 0x6, B + 0x8, B + 0xA}, {}),
+
+    # r4 = RAM + 3, so r3 = r4 & ~3 = RAM = r5
+    "aligned_pointer": ("""
+ldrb  r0, [r1]
+bic.w r3, r4, #3
+strb  r0, [r3]
+ldrb  r6, [r5]
+add.w r7, r6, #1
+""", B, "data", True, {"r1": RAM + 0x1000, "r4": RAM + 3, "r5": RAM}, {RAM + 0x1000: 0x77},
+        {B + 0x6, B + 0x8, B + 0xA}, {}),
+
+    "fault_in_indirect_callee": ("""
+ldr   r3, [r7]
+blx   r3
+after_call:
+add.w r2, r0, #1
+b.n   done
+helper:
+push  {lr}
+str   r6, [r5]
+ldr   r0, [r4]
+pop   {pc}
+done:
+nop
+""", B + 0xE, "data", False, {"r7": RAM + 0x200, "r5": RAM + 0x300, "r4": RAM + 0x100},
+        {RAM + 0x200: "@4", RAM + 0x100: 0x66}, {B + 0x4}, {}),
+
     # golden r0 == 0: beq taken; faulted: falls through to mov
     "branch_decision_observed": ("""
 ldr   r0, [r4]
@@ -357,7 +406,10 @@ nop
 """, B, "data", False, {"r4": RAM + 0x100}, {RAM + 0x100: 0}, {B + 0x2, B + 0x4, B + 0x6}, {}),
 }
 
-INCONCLUSIVE_OK = {"unreachable_fault"}      # random cases where the fault cannot run
+# random cases where the fault cannot run (unreachable; only reachable through a blx
+# whose random target never hits the callee: the fixed scenario covers that one)
+INCONCLUSIVE_OK = {"unreachable_fault", "fault_in_indirect_callee"}
+UNSUPPORTED_OK = {"corrupted_pc"}            # pc cannot be corrupted by this checker
 
 
 def _need():
@@ -391,7 +443,9 @@ def _random(name):
         r = check(src, fault, model, opts.get("regs", ""), opts.get("noalias", False), trials=60)
         assert r.verdict != "UNSOUND", (f"{name}: missed {sorted(map(hex, r.missed))}"
                                         + (f", exit {sorted(r.missed_exit)}" if r.missed_exit else ""))
-        if name not in INCONCLUSIVE_OK:
+        if name in UNSUPPORTED_OK:
+            assert r.verdict == "UNSUPPORTED", r.verdict_line()
+        elif name not in INCONCLUSIVE_OK:
             assert r.verdict == "PASS", f"{name}: {r.verdict}\n{r.summary()}"
     t.__name__ = f"test_random_{name}"
     return t
@@ -422,6 +476,47 @@ def test_stub_overlap_unsupported():
     for r in (check(src, 0x08000800, trials=3), check_scenario(src, 0x08000800)):
         assert r.verdict == "UNSUPPORTED" and r.verdict_line().startswith(
             "UNSUPPORTED: external stub overlaps input code"), r.verdict_line()
+
+
+def test_call_fault_after_callee_returns():
+    """A data fault on a call to an external function corrupts the callee's results:
+    the stub runs first (r1 = r1 ^ r0 = 6), then r0-r3 are flipped."""
+    _need()
+    src = "bl 0x08000800\nadd.w r2, r1, #1\nadd.w r3, r2, #1\n"
+    r = check_scenario(src, B, "data", "", False, {"r0": 5, "r1": 3}, flip=1)
+    got = {k: r.exit_values[k] for k in ("r0", "r1", "r2", "r3")}
+    assert got == {"r0": (5, 4), "r1": (6, 7), "r2": (7, 8), "r3": (8, 9)}, got
+    assert r.verdict == "PASS", r.verdict_line()
+
+
+def test_exit_memory_compared():
+    _need()
+    src = "ldr r0, [r1]\nstr r0, [r4]\nmovs r0, #0\nstrb r0, [r4]\n"
+    r = check(src, B, trials=40)
+    assert r.mem_diff == {"r4 + 1", "r4 + 2", "r4 + 3"} and not r.missed_mem, r.summary()
+    assert r.verdict == "PASS", r.verdict_line()
+    # not vacuous: without the static exit memory the same differences are a miss
+    from validate_concrete import _Stats, _static, run
+    insns, lifted, k, res, corrupt, cm = _static(src, B, "data", "", False)
+    init = {f"r{i}": 0 for i in range(13)}
+    init.update(r1=RAM + 0x100, r4=RAM + 0x400, sp=RAM + 0x1F000)
+    ram = bytearray(0x20000)
+    ram[0x100:0x104] = (0x11223344).to_bytes(4, "little")
+    g = run(insns, init, bytes(ram), None, "data", (), 0)
+    f = run(insns, init, bytes(ram), k, "data", corrupt, 0xFFFFFFFF, corrupt_mem=cm)
+    st = _Stats()
+    st.add(g, f, lifted, B, init, exit_locs=())
+    assert st.missed_mem == {"r4 + 1", "r4 + 2", "r4 + 3"}, st.missed_mem
+    assert st.result(res, lifted).verdict == "UNSOUND"
+
+
+def test_injection_unsupported():
+    _need()
+    r = check("nop\nmrs r0, APSR\nadd.w r1, r0, #1\n", B, "regs", "Q", trials=3)
+    assert r.verdict_line() == "UNSUPPORTED: concrete injection for Q is not implemented.", \
+        r.verdict_line()
+    r = check_scenario("nop\nmov.w r0, #1\nadd.w r1, r0, #2\n", B, "regs", "pc")
+    assert r.verdict == "UNSUPPORTED" and "pc" in r.note, r.verdict_line()
 
 
 def test_fault_induced_exception():
@@ -551,7 +646,10 @@ if __name__ == "__main__":
               ("unreachable fault -> INCONCLUSIVE", test_unreachable_is_inconclusive),
               ("fault-induced exception stats", test_fault_induced_exception),
               ("skipped IT: activated, fully comparable", test_skipped_it_fully_comparable),
-              ("stub over the code -> UNSUPPORTED", test_stub_overlap_unsupported)]
+              ("stub over the code -> UNSUPPORTED", test_stub_overlap_unsupported),
+              ("call fault after the callee returns", test_call_fault_after_callee_returns),
+              ("exit memory compared", test_exit_memory_compared),
+              ("Q / pc injection -> UNSUPPORTED", test_injection_unsupported)]
              + [(f"scenario {n}", globals()[f"test_scenario_{n}"]) for n in SCENARIOS]
              + [(f"random   {n}", globals()[f"test_random_{n}"]) for n in CASES])
     fails = skips = 0

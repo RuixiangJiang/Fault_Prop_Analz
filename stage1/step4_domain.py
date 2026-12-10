@@ -61,6 +61,7 @@ MAX_ALTS = 8
 # plain integer) at a join: the result may be an absolute address, so --noalias
 # must not separate it from anything
 ABS = frozenset({"#abs"})
+THUMB = frozenset({"#thumb"})      # x & ~1: a branch target with the Thumb bit cleared
 
 
 def const_set(a: AV) -> frozenset | None:
@@ -404,14 +405,18 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
                 return AV(a.base, (a.off - b.off) & mask(out_size))
             if a.base == b.base:
                 return AV(EMPTY, (a.off - b.off) & mask(out_size))
-    if oc in ("INT_ADD", "INT_SUB", "INT_SEXT"):
-        return AV(base, None)              # root + unknown offset: still inside its object
-    if oc == "INT_AND" and len(vals) == 2:
-        consts = [v.off for v in vals if not v.base and v.off is not None]
-        if consts and (~consts[0] & mask(out_size)) <= 3:
-            return AV(base, None)          # pc = lr & ~1, ptr & ~3: same object
-    # any other operation on a pointer (bic r3, r4, #255; mul; shifts) can give an
-    # address outside the pointer's object, so it may alias anything (even --noalias)
+    # one pointer plus or minus an integer stays inside the pointer's object; anything
+    # else built from a pointer (0 - r4, r4 + r5, bic r3, r4, #3, mul, shifts) can be
+    # an address outside it, so it may alias anything, even under --noalias
+    if oc == "INT_ADD" and sum(1 for v in vals if v.base) == 1:
+        return AV(base, None)
+    if oc == "INT_SUB" and len(vals) == 2 and vals[0].base and not vals[1].base:
+        return AV(base, None)
+    if oc == "INT_SEXT" and vals:
+        return AV(base, None)
+    if (oc == "INT_AND" and base and len(vals) == 2
+            and any(not v.base and v.off == mask(out_size) & ~1 for v in vals)):
+        return AV(base | THUMB, None)      # pc = lr & ~1 (step 4 resolves it as lr)
     return AV(base | ABS if base else EMPTY, None)
 
 
@@ -630,7 +635,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
         cs = const_set(tv)
         if cs:
             eff.ind_targets.update(x & ~1 for x in cs)
-        elif tv.base == frozenset({"lr@in"}):
+        elif tv.base - THUMB == frozenset({"lr@in"}):
             eff.ind_caller = True                  # return to whoever called the snippet
         else:
             eff.ind_unknown = True
@@ -756,12 +761,17 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
         eff.out_tainted |= bool(eff.arch_writes or eff.mem_writes)
         if L.kind in ("cbranch", "branch", "return", "branchind", "callind") or L.is_decision:
             eff.decision_tainted = True
+        if seed == "skip" and L.kind == "call" and addr in env.internal_calls:
+            eff.decision_tainted = True             # the callee does not run
         if seed == "data" and L.kind in ("return", "branchind", "callind"):
             eff.ind_corrupt = True                  # corrupted target register / pc
     elif seed == "regs":
         for name in seed_regs:
             st.rt.update(range(*_span(name)))
         eff.out_tainted = True
+        if "pc" in seed_regs:                       # corrupted pc: continue anywhere
+            eff.decision_tainted = True
+            eff.ind_corrupt = True
     return eff
 
 
