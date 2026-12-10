@@ -421,6 +421,15 @@ add.w r4, r0, #1
 """, B, "regs", False, {"sp": RAM + 0x1FF00}, {RAM + 0x1FF00: 5, RAM + 0x1FF10: 9},
         {B + 0x2, B + 0x6}, {"regs": "sp", "flip": 0x10, "stub": "0098" "7047"}),  # ldr r0, [sp] ; bx lr
 
+    # review round 8: lr + 16 lands on target
+    "lr_offset_target": ("""
+ldr    r0, [r4]
+add.w  r3, lr, #16
+bx     r3
+target:
+add.w  r1, r0, #1
+""", B, "data", False, {"r4": RAM + 0x100, "lr": 0x07FFFFF9}, {RAM + 0x100: 0x66}, {B + 0x8}, {}),
+
     # golden r0 == 0: beq taken; faulted: falls through to mov
     "branch_decision_observed": ("""
 ldr   r0, [r4]

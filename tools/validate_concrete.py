@@ -228,7 +228,8 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=20000
     uc.mem_write(RAM, init_ram)
     for n, v in init_regs.items():
         uc.reg_write(REGS[n], v)
-    uc.reg_write(A.UC_ARM_REG_LR, NEVER | 1)
+    if "lr" not in init_regs:                    # returning from the snippet ends the run
+        uc.reg_write(A.UC_ARM_REG_LR, NEVER | 1)
     addrs = {i.addr: i for i in insns}
     trace = []
     pending = {"addr": None, "w": []}

@@ -26,7 +26,7 @@ import re
 from .step1_listing import ListingError, load_listing
 from .step2_lift import FLAG_REGS, lift
 from .step3_cfg import EXIT
-from .step4_domain import Env, _span, exec_insn, flag_semantics
+from .step4_domain import _REGMAP, Env, _span, exec_insn, flag_semantics, reg_vn
 from .step5_slice import SliceResult
 
 _COND = "eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al"
@@ -328,6 +328,11 @@ def s_observation(res: SliceResult, tool_dir=None) -> dict[int, dict]:
     seeded if it is the fault site and forced if it is control-dependent on a
     tainted decision.
 
+    At the fault site the model decides: --model data is a fault in the computation
+    (result and flags of the s-form differ), --model skip leaves the flags stale
+    (they differ), --model regs corrupts the named registers after write-back (the
+    flags come from the correct computation and differ only if a flag is named).
+
     This differs from S1 by propagation both ways: and.w r1, r2, r0, lsl #1 with a
     clean r2 = 0 has a clean result (not propagated), but ANDS.W sets C from r0
     (observed). Returns {k: {"flags": tainted flags, "exact": False if GNU as was not
@@ -354,10 +359,15 @@ def s_observation(res: SliceResult, tool_dir=None) -> dict[int, dict]:
             tainted = [f for f in writes if any(b in st.rt for b in range(*_span(f)))]
             exact = True
         else:                                   # no assembler: any tainted input counts
-            st = res.before[k].copy()
-            e = exec_insn(L[k], st, env, seed, res.seed_regs, force=force)
-            hit = e.reads_tainted or seed is not None or force
-            tainted = [f for f in FLAG_REGS if f in info["must"] + info["may"]] if hit else []
+            st = res.before[k]
+            inputs = any(st.reg_tainted(reg_vn(n)) for n in L[k].reg_reads if n in _REGMAP)
+            writes = [f for f in FLAG_REGS if f in info["must"] + info["may"]]
+            if inputs or force or seed in ("data", "skip"):
+                tainted = writes
+            elif seed == "regs":                # write-back fault: only named flags
+                tainted = [f for f in writes if f in res.seed_regs]
+            else:
+                tainted = []
             exact = False
         if tainted:
             out[k] = {"flags": tainted, "exact": exact}
@@ -651,7 +661,9 @@ def to_json(res: SliceResult, path: str, scope: str = "function",
     prop = s1(res)
     obs = s_observation(res, tool_dir)
     flags = flag_table(res)
-    conv = conversion_check(res, flags, scope, region, candidates=s1_candidates(res, prop, obs))
+    cands = s1_candidates(res, prop, obs)
+    conv = conversion_check(res, flags, scope, region, candidates=cands)
+    in_region = [k for k in cands if region is None or region[0] <= L[k].insn.addr <= region[1]]
     recs = []
     for k, Lk in enumerate(L):
         ins = Lk.insn
@@ -694,9 +706,11 @@ def to_json(res: SliceResult, path: str, scope: str = "function",
         "affected": res.affected(),
         "fault_reachable": res.fault_reachable,
         "output": ([res.fault_idx] if res.fault_reachable else []) + res.affected(),
-        "S1": prop,
-        "S1_propagation": prop,
-        "S1_observation": sorted(obs),
+        "S1": cands,                      # = S1_candidates
+        "S1_candidates": cands,           # by propagation or by observation, fault site first
+        "S1_propagation": prop,           # original output may differ
+        "S1_observation": sorted(obs),    # flags of the s-form may differ
+        "S1_region_candidates": in_region,  # candidates inside --region (all without it)
         "exit_taint": {"regs": res.exit_regs, "mem": res.exit_mem},
         "warnings": res.warnings,
         "instructions": recs,

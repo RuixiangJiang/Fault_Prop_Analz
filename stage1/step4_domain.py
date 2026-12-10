@@ -256,8 +256,8 @@ def may_alias(a: Loc, b: Loc, env: Env) -> bool:
     if a.base is None or b.base is None:
         return True
     if a.base == b.base:
-        if a.off is None or b.off is None:
-            return True
+        if a.off is None or b.off is None or THUMB & a.base:
+            return True                            # (p & ~1) and (p+1 & ~1) can coincide
         if not all(env.single_root(r) for r in a.base):
             return True
         return overlap(a, b)
@@ -418,7 +418,10 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
         return AV(base, None)
     if (oc == "INT_AND" and base and len(vals) == 2
             and any(not v.base and v.off == mask(out_size) & ~1 for v in vals)):
-        return AV(base | THUMB, None)      # pc = lr & ~1 (step 4 resolves it as lr)
+        # pc = x & ~1: keep x's offset, so that lr & ~1 resolves as a return to the
+        # caller but (lr + 16) & ~1 does not
+        x = next(v for v in vals if v.base)
+        return AV(base | THUMB, x.off)
     return AV(base | ABS if base else EMPTY, None)
 
 
@@ -637,7 +640,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
         cs = const_set(tv)
         if cs:
             eff.ind_targets.update(x & ~1 for x in cs)
-        elif tv.base - THUMB == frozenset({"lr@in"}):
+        elif tv.base - THUMB == frozenset({"lr@in"}) and tv.off == 0:
             eff.ind_caller = True                  # return to whoever called the snippet
         else:
             eff.ind_unknown = True

@@ -4,15 +4,15 @@
 #
 #   bash make_stage1.sh
 #   python3 -m pip install -r requirements.txt      # pypcode (+ unicorn, optional)
-#   python3 tests/test_stage1.py                      # 65 static regression checks
-#   python3 tests/test_concrete.py                    # 90 concrete checks (needs unicorn)
+#   python3 tests/test_stage1.py                      # 69 static regression checks
+#   python3 tests/test_concrete.py                    # 92 concrete checks (needs unicorn)
 #   python3 stage1_cli.py examples/example1.s --fault 0x08000480
 #   python3 stage1_cli.py examples/review7/a_obs.s --fault 0x08000000
 #   python3 stage1_cli.py examples/review5/d_region.s --fault 0x08000002 --scope region --region 0x08000002:0x08000004
 #   python3 tools/validate_concrete.py examples/review4/h_exception.s --fault 0x08000000 --trials 100
 #   python3 tools/validate_concrete.py examples/review6/f_call_data.s --fault 0x08000000 --init r0=5,r1=3 --flip 1
 set -euo pipefail
-mkdir -p stage1 tests tools examples/review3 examples/review4 examples/review5 examples/review6 examples/review7
+mkdir -p stage1 tests tools examples/review3 examples/review4 examples/review5 examples/review6 examples/review7 examples/review8
 
 cat > requirements.txt <<'STAGE1_EOF'
 pypcode>=4.1          # Ghidra SLEIGH lifter (tested with 4.1.0)
@@ -1204,8 +1204,8 @@ def may_alias(a: Loc, b: Loc, env: Env) -> bool:
     if a.base is None or b.base is None:
         return True
     if a.base == b.base:
-        if a.off is None or b.off is None:
-            return True
+        if a.off is None or b.off is None or THUMB & a.base:
+            return True                            # (p & ~1) and (p+1 & ~1) can coincide
         if not all(env.single_root(r) for r in a.base):
             return True
         return overlap(a, b)
@@ -1366,7 +1366,10 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
         return AV(base, None)
     if (oc == "INT_AND" and base and len(vals) == 2
             and any(not v.base and v.off == mask(out_size) & ~1 for v in vals)):
-        return AV(base | THUMB, None)      # pc = lr & ~1 (step 4 resolves it as lr)
+        # pc = x & ~1: keep x's offset, so that lr & ~1 resolves as a return to the
+        # caller but (lr + 16) & ~1 does not
+        x = next(v for v in vals if v.base)
+        return AV(base | THUMB, x.off)
     return AV(base | ABS if base else EMPTY, None)
 
 
@@ -1585,7 +1588,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
         cs = const_set(tv)
         if cs:
             eff.ind_targets.update(x & ~1 for x in cs)
-        elif tv.base - THUMB == frozenset({"lr@in"}):
+        elif tv.base - THUMB == frozenset({"lr@in"}) and tv.off == 0:
             eff.ind_caller = True                  # return to whoever called the snippet
         else:
             eff.ind_unknown = True
@@ -2079,7 +2082,7 @@ import re
 from .step1_listing import ListingError, load_listing
 from .step2_lift import FLAG_REGS, lift
 from .step3_cfg import EXIT
-from .step4_domain import Env, _span, exec_insn, flag_semantics
+from .step4_domain import _REGMAP, Env, _span, exec_insn, flag_semantics, reg_vn
 from .step5_slice import SliceResult
 
 _COND = "eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al"
@@ -2381,6 +2384,11 @@ def s_observation(res: SliceResult, tool_dir=None) -> dict[int, dict]:
     seeded if it is the fault site and forced if it is control-dependent on a
     tainted decision.
 
+    At the fault site the model decides: --model data is a fault in the computation
+    (result and flags of the s-form differ), --model skip leaves the flags stale
+    (they differ), --model regs corrupts the named registers after write-back (the
+    flags come from the correct computation and differ only if a flag is named).
+
     This differs from S1 by propagation both ways: and.w r1, r2, r0, lsl #1 with a
     clean r2 = 0 has a clean result (not propagated), but ANDS.W sets C from r0
     (observed). Returns {k: {"flags": tainted flags, "exact": False if GNU as was not
@@ -2407,10 +2415,15 @@ def s_observation(res: SliceResult, tool_dir=None) -> dict[int, dict]:
             tainted = [f for f in writes if any(b in st.rt for b in range(*_span(f)))]
             exact = True
         else:                                   # no assembler: any tainted input counts
-            st = res.before[k].copy()
-            e = exec_insn(L[k], st, env, seed, res.seed_regs, force=force)
-            hit = e.reads_tainted or seed is not None or force
-            tainted = [f for f in FLAG_REGS if f in info["must"] + info["may"]] if hit else []
+            st = res.before[k]
+            inputs = any(st.reg_tainted(reg_vn(n)) for n in L[k].reg_reads if n in _REGMAP)
+            writes = [f for f in FLAG_REGS if f in info["must"] + info["may"]]
+            if inputs or force or seed in ("data", "skip"):
+                tainted = writes
+            elif seed == "regs":                # write-back fault: only named flags
+                tainted = [f for f in writes if f in res.seed_regs]
+            else:
+                tainted = []
             exact = False
         if tainted:
             out[k] = {"flags": tainted, "exact": exact}
@@ -2704,7 +2717,9 @@ def to_json(res: SliceResult, path: str, scope: str = "function",
     prop = s1(res)
     obs = s_observation(res, tool_dir)
     flags = flag_table(res)
-    conv = conversion_check(res, flags, scope, region, candidates=s1_candidates(res, prop, obs))
+    cands = s1_candidates(res, prop, obs)
+    conv = conversion_check(res, flags, scope, region, candidates=cands)
+    in_region = [k for k in cands if region is None or region[0] <= L[k].insn.addr <= region[1]]
     recs = []
     for k, Lk in enumerate(L):
         ins = Lk.insn
@@ -2747,9 +2762,11 @@ def to_json(res: SliceResult, path: str, scope: str = "function",
         "affected": res.affected(),
         "fault_reachable": res.fault_reachable,
         "output": ([res.fault_idx] if res.fault_reachable else []) + res.affected(),
-        "S1": prop,
-        "S1_propagation": prop,
-        "S1_observation": sorted(obs),
+        "S1": cands,                      # = S1_candidates
+        "S1_candidates": cands,           # by propagation or by observation, fault site first
+        "S1_propagation": prop,           # original output may differ
+        "S1_observation": sorted(obs),    # flags of the s-form may differ
+        "S1_region_candidates": in_region,  # candidates inside --region (all without it)
         "exit_taint": {"regs": res.exit_regs, "mem": res.exit_mem},
         "warnings": res.warnings,
         "instructions": recs,
@@ -3367,6 +3384,16 @@ bl    0x08000800
 add.w r4, r0, #1
 """, 0x08000000, "regs", {"regs": "sp"}, {0x08000002, 0x08000006}),
 
+    # ------------------------------------------------------------- review round 8 (Dec 2026)
+    # bx to lr + 16 is no return to the caller: the target is unknown, target: may run
+    "lr_offset_target": ("""
+ldr    r0, [r4]
+add.w  r3, lr, #16
+bx     r3
+target:
+add.w  r1, r0, #1
+""", 0x08000000, "data", {}, {0x08000008}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486
@@ -3790,6 +3817,68 @@ def test_s1_propagation_and_observation():
     assert s_observation(res).get(3, {}).get("flags") == ["NG", "ZR"], s_observation(res)
 
 
+def test_s_observation_without_gnu_as():
+    """Without GNU as the s-forms cannot be lifted: observation falls back to 'every
+    s-form flag of an instruction with a tainted input', marked exact = False."""
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from unittest.mock import patch
+    from stage1.step6_report import s_observation
+    res = _result("ldr r0, [r4]\nmov.w r2, #0\nand.w r1, r2, r0, lsl #1\ncmp r5, #0\nnop\n",
+                  0x08000000)
+    with patch("stage1.step6_report._lift_s_forms", return_value={}):
+        obs = s_observation(res)
+    assert 2 in obs and "CY" in obs[2]["flags"] and obs[2]["exact"] is False, obs
+    # register (write-back) fault: the fault site's own flags stay clean, also here
+    insns = load_listing("add.w r0, r1, #1\nadd.w r2, r0, #1\ncmp r5, #0\nnop\n")
+    lifted = lift(insns)
+    res = run_slice(lifted, CFG.build(lifted), 0, "regs", expand_regs("r0"))
+    with patch("stage1.step6_report._lift_s_forms", return_value={}):
+        obs = s_observation(res)
+    assert 0 not in obs and 1 in obs, obs
+
+
+def test_s_observation_fault_models():
+    """At the fault site: data = fault in the computation (s-form flags differ),
+    skip = flags stale (differ), regs = write-back fault (flags correct)."""
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import s_observation
+    insns = load_listing("add.w r0, r1, #1\nadd.w r2, r0, #1\ncmp r5, #0\nnop\n")
+    lifted = lift(insns)
+    for model, regs, fault_site_observed in (("regs", "r0", False), ("data", "", True),
+                                             ("skip", "", True), ("regs", "r0,ZR", True)):
+        res = run_slice(lifted, CFG.build(lifted), 0, model, expand_regs(regs) if regs else ())
+        obs = s_observation(res)
+        assert (0 in obs) == fault_site_observed and 1 in obs, (model, regs, obs)
+    assert obs[0]["flags"] == ["ZR"], obs        # --regs r0,ZR: only the named flag
+
+
+def test_json_s1_sets():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    import json
+    import tempfile
+    from stage1.step6_report import to_json
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "o.json")
+        res = _result("ldr r0, [r4]\nmov.w r2, #0\nand.w r1, r2, r0, lsl #1\ncmp r5, #0\nnop\n",
+                      0x08000000)
+        to_json(res, path)
+        out = json.load(open(path))
+        assert set(out["S1_candidates"]) == set(out["S1_propagation"]) | set(out["S1_observation"])
+        assert out["S1"] == out["S1_candidates"] == [2], out["S1"]
+        assert out["instructions"][2]["conversion"]["verdict"] == "SAFE"
+        res = _result("ldr r0, [r4]\nadd.w r1, r0, #1\nadd.w r2, r1, #1\nadd.w r3, r2, #1\n",
+                      0x08000000)
+        to_json(res, path, region=(0x08000000, 0x08000006))
+        out = json.load(open(path))
+        got = {k: out[k] for k in ("affected", "S1_propagation", "S1_observation",
+                                   "S1_region_candidates")}
+        assert got == {"affected": [1, 2, 3], "S1_propagation": [1, 2, 3],
+                       "S1_observation": [1, 2, 3], "S1_region_candidates": [1, 2]}, got
+
+
 def test_external_call_reads_sp():
     if not HAVE_BINUTILS:
         raise unittest.SkipTest("arm-none-eabi binutils not found")
@@ -3847,7 +3936,10 @@ if __name__ == "__main__":
               ("--scope function / region", test_scope_function_and_region),
               ("exit memory byte-precise", test_exit_memory_bytes),
               ("S1 by propagation and by observation", test_s1_propagation_and_observation),
-              ("external call reads its stack arguments through sp", test_external_call_reads_sp)]
+              ("external call reads its stack arguments through sp", test_external_call_reads_sp),
+              ("S1 by observation without GNU as", test_s_observation_without_gnu_as),
+              ("S1 by observation: data / skip / regs at the fault site", test_s_observation_fault_models),
+              ("JSON: S1 candidates and region candidates", test_json_s1_sets)]
              + [(n, globals()[f"test_{n}"]) for n in CASES])
     for n, fn in tests:
         try:
@@ -4288,6 +4380,15 @@ bl    0x08000800
 add.w r4, r0, #1
 """, B, "regs", False, {"sp": RAM + 0x1FF00}, {RAM + 0x1FF00: 5, RAM + 0x1FF10: 9},
         {B + 0x2, B + 0x6}, {"regs": "sp", "flip": 0x10, "stub": "0098" "7047"}),  # ldr r0, [sp] ; bx lr
+
+    # review round 8: lr + 16 lands on target
+    "lr_offset_target": ("""
+ldr    r0, [r4]
+add.w  r3, lr, #16
+bx     r3
+target:
+add.w  r1, r0, #1
+""", B, "data", False, {"r4": RAM + 0x100, "lr": 0x07FFFFF9}, {RAM + 0x100: 0x66}, {B + 0x8}, {}),
 
     # golden r0 == 0: beq taken; faulted: falls through to mov
     "branch_decision_observed": ("""
@@ -4817,7 +4918,8 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=20000
     uc.mem_write(RAM, init_ram)
     for n, v in init_regs.items():
         uc.reg_write(REGS[n], v)
-    uc.reg_write(A.UC_ARM_REG_LR, NEVER | 1)
+    if "lr" not in init_regs:                    # returning from the snippet ends the run
+        uc.reg_write(A.UC_ARM_REG_LR, NEVER | 1)
     addrs = {i.addr: i for i in insns}
     trace = []
     pending = {"addr": None, "w": []}
@@ -5762,6 +5864,28 @@ ldr   r0, [r4]
 bl    0x08000800
 bl    0x08000802
 add.w r1, r0, #1
+STAGE1_EOF
+
+cat > examples/review8/a_regs_obs.s <<'STAGE1_EOF'
+add.w r0, r1, #1
+add.w r2, r0, #1
+cmp   r5, #0
+nop
+STAGE1_EOF
+
+cat > examples/review8/b_lr_offset.s <<'STAGE1_EOF'
+ldr    r0, [r4]
+add.w  r3, lr, #16
+bx     r3
+target:
+add.w  r1, r0, #1
+STAGE1_EOF
+
+cat > examples/review8/c_region_json.s <<'STAGE1_EOF'
+ldr    r0, [r4]
+add.w  r1, r0, #1
+add.w  r2, r1, #1
+add.w  r3, r2, #1
 STAGE1_EOF
 
 chmod +x stage1_cli.py

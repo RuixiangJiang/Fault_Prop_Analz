@@ -490,6 +490,16 @@ bl    0x08000800
 add.w r4, r0, #1
 """, 0x08000000, "regs", {"regs": "sp"}, {0x08000002, 0x08000006}),
 
+    # ------------------------------------------------------------- review round 8 (Dec 2026)
+    # bx to lr + 16 is no return to the caller: the target is unknown, target: may run
+    "lr_offset_target": ("""
+ldr    r0, [r4]
+add.w  r3, lr, #16
+bx     r3
+target:
+add.w  r1, r0, #1
+""", 0x08000000, "data", {}, {0x08000008}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486
@@ -913,6 +923,68 @@ def test_s1_propagation_and_observation():
     assert s_observation(res).get(3, {}).get("flags") == ["NG", "ZR"], s_observation(res)
 
 
+def test_s_observation_without_gnu_as():
+    """Without GNU as the s-forms cannot be lifted: observation falls back to 'every
+    s-form flag of an instruction with a tainted input', marked exact = False."""
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from unittest.mock import patch
+    from stage1.step6_report import s_observation
+    res = _result("ldr r0, [r4]\nmov.w r2, #0\nand.w r1, r2, r0, lsl #1\ncmp r5, #0\nnop\n",
+                  0x08000000)
+    with patch("stage1.step6_report._lift_s_forms", return_value={}):
+        obs = s_observation(res)
+    assert 2 in obs and "CY" in obs[2]["flags"] and obs[2]["exact"] is False, obs
+    # register (write-back) fault: the fault site's own flags stay clean, also here
+    insns = load_listing("add.w r0, r1, #1\nadd.w r2, r0, #1\ncmp r5, #0\nnop\n")
+    lifted = lift(insns)
+    res = run_slice(lifted, CFG.build(lifted), 0, "regs", expand_regs("r0"))
+    with patch("stage1.step6_report._lift_s_forms", return_value={}):
+        obs = s_observation(res)
+    assert 0 not in obs and 1 in obs, obs
+
+
+def test_s_observation_fault_models():
+    """At the fault site: data = fault in the computation (s-form flags differ),
+    skip = flags stale (differ), regs = write-back fault (flags correct)."""
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import s_observation
+    insns = load_listing("add.w r0, r1, #1\nadd.w r2, r0, #1\ncmp r5, #0\nnop\n")
+    lifted = lift(insns)
+    for model, regs, fault_site_observed in (("regs", "r0", False), ("data", "", True),
+                                             ("skip", "", True), ("regs", "r0,ZR", True)):
+        res = run_slice(lifted, CFG.build(lifted), 0, model, expand_regs(regs) if regs else ())
+        obs = s_observation(res)
+        assert (0 in obs) == fault_site_observed and 1 in obs, (model, regs, obs)
+    assert obs[0]["flags"] == ["ZR"], obs        # --regs r0,ZR: only the named flag
+
+
+def test_json_s1_sets():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    import json
+    import tempfile
+    from stage1.step6_report import to_json
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "o.json")
+        res = _result("ldr r0, [r4]\nmov.w r2, #0\nand.w r1, r2, r0, lsl #1\ncmp r5, #0\nnop\n",
+                      0x08000000)
+        to_json(res, path)
+        out = json.load(open(path))
+        assert set(out["S1_candidates"]) == set(out["S1_propagation"]) | set(out["S1_observation"])
+        assert out["S1"] == out["S1_candidates"] == [2], out["S1"]
+        assert out["instructions"][2]["conversion"]["verdict"] == "SAFE"
+        res = _result("ldr r0, [r4]\nadd.w r1, r0, #1\nadd.w r2, r1, #1\nadd.w r3, r2, #1\n",
+                      0x08000000)
+        to_json(res, path, region=(0x08000000, 0x08000006))
+        out = json.load(open(path))
+        got = {k: out[k] for k in ("affected", "S1_propagation", "S1_observation",
+                                   "S1_region_candidates")}
+        assert got == {"affected": [1, 2, 3], "S1_propagation": [1, 2, 3],
+                       "S1_observation": [1, 2, 3], "S1_region_candidates": [1, 2]}, got
+
+
 def test_external_call_reads_sp():
     if not HAVE_BINUTILS:
         raise unittest.SkipTest("arm-none-eabi binutils not found")
@@ -970,7 +1042,10 @@ if __name__ == "__main__":
               ("--scope function / region", test_scope_function_and_region),
               ("exit memory byte-precise", test_exit_memory_bytes),
               ("S1 by propagation and by observation", test_s1_propagation_and_observation),
-              ("external call reads its stack arguments through sp", test_external_call_reads_sp)]
+              ("external call reads its stack arguments through sp", test_external_call_reads_sp),
+              ("S1 by observation without GNU as", test_s_observation_without_gnu_as),
+              ("S1 by observation: data / skip / regs at the fault site", test_s_observation_fault_models),
+              ("JSON: S1 candidates and region candidates", test_json_s1_sets)]
              + [(n, globals()[f"test_{n}"]) for n in CASES])
     for n, fn in tests:
         try:
