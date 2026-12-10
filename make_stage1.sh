@@ -4,15 +4,15 @@
 #
 #   bash make_stage1.sh
 #   python3 -m pip install -r requirements.txt      # pypcode (+ unicorn, optional)
-#   python3 tests/test_stage1.py                      # 69 static regression checks
-#   python3 tests/test_concrete.py                    # 92 concrete checks (needs unicorn)
+#   python3 tests/test_stage1.py                      # 70 static regression checks
+#   python3 tests/test_concrete.py                    # 94 concrete checks (needs unicorn)
 #   python3 stage1_cli.py examples/example1.s --fault 0x08000480
 #   python3 stage1_cli.py examples/review7/a_obs.s --fault 0x08000000
 #   python3 stage1_cli.py examples/review5/d_region.s --fault 0x08000002 --scope region --region 0x08000002:0x08000004
 #   python3 tools/validate_concrete.py examples/review4/h_exception.s --fault 0x08000000 --trials 100
 #   python3 tools/validate_concrete.py examples/review6/f_call_data.s --fault 0x08000000 --init r0=5,r1=3 --flip 1
 set -euo pipefail
-mkdir -p stage1 tests tools examples/review3 examples/review4 examples/review5 examples/review6 examples/review7 examples/review8
+mkdir -p stage1 tests tools examples/review3 examples/review4 examples/review5 examples/review6 examples/review7 examples/review8 examples/review9
 
 cat > requirements.txt <<'STAGE1_EOF'
 pypcode>=4.1          # Ghidra SLEIGH lifter (tested with 4.1.0)
@@ -1204,7 +1204,7 @@ def may_alias(a: Loc, b: Loc, env: Env) -> bool:
     if a.base is None or b.base is None:
         return True
     if a.base == b.base:
-        if a.off is None or b.off is None or THUMB & a.base:
+        if a.off is None or b.off is None or any(r.startswith("#") for r in a.base):
             return True                            # (p & ~1) and (p+1 & ~1) can coincide
         if not all(env.single_root(r) for r in a.base):
             return True
@@ -1314,6 +1314,11 @@ def _absorbed(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> int |
     return None
 
 
+def _affine(v: AV) -> bool:
+    """v is exactly 'sum of its roots + v.off' (no #abs / #thumb marker)."""
+    return v.off is not None and not any(r.startswith("#") for r in v.base)
+
+
 def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
     r = _absorbed(oc, vals, sizes, out_size)
     if r is not None:                           # and.w r3, r4, #0 -> 0 whatever r4 is
@@ -1344,13 +1349,16 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
     base = frozenset().union(*(v.base for v in vals)) if vals else EMPTY
     if oc in ("COPY", "INT_ZEXT") and vals:
         return vals[0]
+    # offsets are added and subtracted only for affine values (roots + offset); a
+    # value carrying a marker (#thumb: x & ~1, #abs) is not root + offset, so
+    # (r4 + 1) & ~1 - (r4 & ~1) is 0 or 2 depending on r4, not 1
     if oc == "INT_ADD" and len(vals) == 2:
         a, b = vals
-        if not (a.base and b.base) and a.off is not None and b.off is not None:
+        if not (a.base and b.base) and _affine(a) and _affine(b):
             return AV(base, (a.off + b.off) & mask(out_size))
     if oc == "INT_SUB" and len(vals) == 2:
         a, b = vals
-        if a.off is not None and b.off is not None:
+        if _affine(a) and _affine(b):
             if not b.base:
                 return AV(a.base, (a.off - b.off) & mask(out_size))
             if a.base == b.base:
@@ -1369,7 +1377,7 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
         # pc = x & ~1: keep x's offset, so that lr & ~1 resolves as a return to the
         # caller but (lr + 16) & ~1 does not
         x = next(v for v in vals if v.base)
-        return AV(base | THUMB, x.off)
+        return AV(base | THUMB, x.off if _affine(x) else None)
     return AV(base | ABS if base else EMPTY, None)
 
 
@@ -3394,6 +3402,20 @@ target:
 add.w  r1, r0, #1
 """, 0x08000000, "data", {}, {0x08000008}),
 
+    # ------------------------------------------------------------- review round 9 (Dec 2026)
+    # ((r4 + 1) & ~1) - (r4 & ~1) - 1 is -1 (r4 even) or 1 (r4 odd), never 0: same
+    # roots do not make masked values comparable by offset
+    "masked_offset_difference": ("""
+ldr    r0, [r1]
+bic.w  r2, r4, #1
+add.w  r3, r4, #1
+bic.w  r3, r3, #1
+sub.w  r3, r3, r2
+sub.w  r3, r3, #1
+and.w  r6, r0, r3
+add.w  r7, r6, #1
+""", 0x08000000, "data", {}, {0x08000016, 0x0800001A}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486
@@ -4389,6 +4411,19 @@ bx     r3
 target:
 add.w  r1, r0, #1
 """, B, "data", False, {"r4": RAM + 0x100, "lr": 0x07FFFFF9}, {RAM + 0x100: 0x66}, {B + 0x8}, {}),
+
+    # review round 9: r4 even, so r3 = -1 and r6 = r0
+    "masked_offset_difference": ("""
+ldr    r0, [r1]
+bic.w  r2, r4, #1
+add.w  r3, r4, #1
+bic.w  r3, r3, #1
+sub.w  r3, r3, r2
+sub.w  r3, r3, #1
+and.w  r6, r0, r3
+add.w  r7, r6, #1
+""", B, "data", False, {"r1": RAM + 0x200, "r4": RAM + 0x100}, {RAM + 0x200: 0x66},
+        {B + 0x16, B + 0x1A}, {}),
 
     # golden r0 == 0: beq taken; faulted: falls through to mov
     "branch_decision_observed": ("""
@@ -5886,6 +5921,17 @@ ldr    r0, [r4]
 add.w  r1, r0, #1
 add.w  r2, r1, #1
 add.w  r3, r2, #1
+STAGE1_EOF
+
+cat > examples/review9/a_mask_diff.s <<'STAGE1_EOF'
+ldr    r0, [r1]
+bic.w  r2, r4, #1
+add.w  r3, r4, #1
+bic.w  r3, r3, #1
+sub.w  r3, r3, r2
+sub.w  r3, r3, #1
+and.w  r6, r0, r3
+add.w  r7, r6, #1
 STAGE1_EOF
 
 chmod +x stage1_cli.py

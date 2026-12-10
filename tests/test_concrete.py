@@ -430,6 +430,19 @@ target:
 add.w  r1, r0, #1
 """, B, "data", False, {"r4": RAM + 0x100, "lr": 0x07FFFFF9}, {RAM + 0x100: 0x66}, {B + 0x8}, {}),
 
+    # review round 9: r4 even, so r3 = -1 and r6 = r0
+    "masked_offset_difference": ("""
+ldr    r0, [r1]
+bic.w  r2, r4, #1
+add.w  r3, r4, #1
+bic.w  r3, r3, #1
+sub.w  r3, r3, r2
+sub.w  r3, r3, #1
+and.w  r6, r0, r3
+add.w  r7, r6, #1
+""", B, "data", False, {"r1": RAM + 0x200, "r4": RAM + 0x100}, {RAM + 0x200: 0x66},
+        {B + 0x16, B + 0x1A}, {}),
+
     # golden r0 == 0: beq taken; faulted: falls through to mov
     "branch_decision_observed": ("""
 ldr   r0, [r4]

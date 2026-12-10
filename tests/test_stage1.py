@@ -500,6 +500,20 @@ target:
 add.w  r1, r0, #1
 """, 0x08000000, "data", {}, {0x08000008}),
 
+    # ------------------------------------------------------------- review round 9 (Dec 2026)
+    # ((r4 + 1) & ~1) - (r4 & ~1) - 1 is -1 (r4 even) or 1 (r4 odd), never 0: same
+    # roots do not make masked values comparable by offset
+    "masked_offset_difference": ("""
+ldr    r0, [r1]
+bic.w  r2, r4, #1
+add.w  r3, r4, #1
+bic.w  r3, r3, #1
+sub.w  r3, r3, r2
+sub.w  r3, r3, #1
+and.w  r6, r0, r3
+add.w  r7, r6, #1
+""", 0x08000000, "data", {}, {0x08000016, 0x0800001A}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486

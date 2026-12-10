@@ -256,7 +256,7 @@ def may_alias(a: Loc, b: Loc, env: Env) -> bool:
     if a.base is None or b.base is None:
         return True
     if a.base == b.base:
-        if a.off is None or b.off is None or THUMB & a.base:
+        if a.off is None or b.off is None or any(r.startswith("#") for r in a.base):
             return True                            # (p & ~1) and (p+1 & ~1) can coincide
         if not all(env.single_root(r) for r in a.base):
             return True
@@ -366,6 +366,11 @@ def _absorbed(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> int |
     return None
 
 
+def _affine(v: AV) -> bool:
+    """v is exactly 'sum of its roots + v.off' (no #abs / #thumb marker)."""
+    return v.off is not None and not any(r.startswith("#") for r in v.base)
+
+
 def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
     r = _absorbed(oc, vals, sizes, out_size)
     if r is not None:                           # and.w r3, r4, #0 -> 0 whatever r4 is
@@ -396,13 +401,16 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
     base = frozenset().union(*(v.base for v in vals)) if vals else EMPTY
     if oc in ("COPY", "INT_ZEXT") and vals:
         return vals[0]
+    # offsets are added and subtracted only for affine values (roots + offset); a
+    # value carrying a marker (#thumb: x & ~1, #abs) is not root + offset, so
+    # (r4 + 1) & ~1 - (r4 & ~1) is 0 or 2 depending on r4, not 1
     if oc == "INT_ADD" and len(vals) == 2:
         a, b = vals
-        if not (a.base and b.base) and a.off is not None and b.off is not None:
+        if not (a.base and b.base) and _affine(a) and _affine(b):
             return AV(base, (a.off + b.off) & mask(out_size))
     if oc == "INT_SUB" and len(vals) == 2:
         a, b = vals
-        if a.off is not None and b.off is not None:
+        if _affine(a) and _affine(b):
             if not b.base:
                 return AV(a.base, (a.off - b.off) & mask(out_size))
             if a.base == b.base:
@@ -421,7 +429,7 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
         # pc = x & ~1: keep x's offset, so that lr & ~1 resolves as a return to the
         # caller but (lr + 16) & ~1 does not
         x = next(v for v in vals if v.base)
-        return AV(base | THUMB, x.off)
+        return AV(base | THUMB, x.off if _affine(x) else None)
     return AV(base | ABS if base else EMPTY, None)
 
 
