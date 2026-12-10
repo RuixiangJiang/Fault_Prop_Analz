@@ -4,7 +4,7 @@
 #
 #   bash make_stage1.sh
 #   python3 -m pip install -r requirements.txt      # pypcode (+ unicorn, optional)
-#   python3 tests/test_stage1.py                      # 70 static regression checks
+#   python3 tests/test_stage1.py                      # 71 static regression checks
 #   python3 tests/test_concrete.py                    # 94 concrete checks (needs unicorn)
 #   python3 stage1_cli.py examples/example1.s --fault 0x08000480
 #   python3 stage1_cli.py examples/review7/a_obs.s --fault 0x08000000
@@ -1319,7 +1319,8 @@ def _affine(v: AV) -> bool:
     return v.off is not None and not any(r.startswith("#") for r in v.base)
 
 
-def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
+def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int,
+             env: "Env | None" = None) -> AV:
     r = _absorbed(oc, vals, sizes, out_size)
     if r is not None:                           # and.w r3, r4, #0 -> 0 whatever r4 is
         return AV(EMPTY, r)
@@ -1361,7 +1362,9 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
         if _affine(a) and _affine(b):
             if not b.base:
                 return AV(a.base, (a.off - b.off) & mask(out_size))
-            if a.base == b.base:
+            # same roots cancel only if each root has one value per run: a pointer
+            # loaded in a loop names a different address in every iteration
+            if a.base == b.base and env is not None and all(env.single_root(r) for r in a.base):
                 return AV(EMPTY, (a.off - b.off) & mask(out_size))
     # one pointer plus or minus an integer stays inside the pointer's object; anything
     # else built from a pointer (0 - r4, r4 + r5, bic r3, r4, #3, mul, shifts) can be
@@ -1672,7 +1675,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
         else:
             ins = [rd(v) for v in op.ins]
             if op.out is not None:
-                val = evaluate(oc, [a for _, a in ins], [v.size for v in op.ins], op.out.size)
+                val = evaluate(oc, [a for _, a in ins], [v.size for v in op.ins], op.out.size, env)
                 t = any(t for t, _ in ins) and not decided_by_clean_const(oc, ins, op.out.size)
                 if same_in and oc in SELF_IDENTITY:
                     t, val = False, AV(EMPTY, SELF_IDENTITY[oc])
@@ -3901,6 +3904,21 @@ def test_json_s1_sets():
                        "S1_observation": [1, 2, 3], "S1_region_candidates": [1, 2]}, got
 
 
+def test_same_root_subtraction_needs_single_valued_roots():
+    """Two values with the same root cancel only if the root has one value per run."""
+    from stage1.step4_domain import AV, Env, evaluate
+    root = frozenset({"ld@8000004.0"})
+    a, b = AV(root, 0), AV(root, 0)
+    env = Env(cyclic_addrs={0x08000004})
+    assert not env.single_root("ld@8000004.0")
+    r = evaluate("INT_SUB", [a, b], [4, 4], 4, env)
+    assert r.off is None and root <= r.base, r                       # not the constant 0
+    assert evaluate("INT_SUB", [a, b], [4, 4], 4, Env(cyclic_addrs=set())) == AV(frozenset(), 0)
+    r4 = frozenset({"r4@in"})
+    assert evaluate("INT_SUB", [AV(r4, 8), AV(r4, 2)], [4, 4], 4, env) == AV(frozenset(), 6)
+    assert evaluate("INT_SUB", [a, b], [4, 4], 4).off is None          # no env: no cancelling
+
+
 def test_external_call_reads_sp():
     if not HAVE_BINUTILS:
         raise unittest.SkipTest("arm-none-eabi binutils not found")
@@ -3961,7 +3979,9 @@ if __name__ == "__main__":
               ("external call reads its stack arguments through sp", test_external_call_reads_sp),
               ("S1 by observation without GNU as", test_s_observation_without_gnu_as),
               ("S1 by observation: data / skip / regs at the fault site", test_s_observation_fault_models),
-              ("JSON: S1 candidates and region candidates", test_json_s1_sets)]
+              ("JSON: S1 candidates and region candidates", test_json_s1_sets),
+              ("same-root subtraction needs single-valued roots",
+               test_same_root_subtraction_needs_single_valued_roots)]
              + [(n, globals()[f"test_{n}"]) for n in CASES])
     for n, fn in tests:
         try:

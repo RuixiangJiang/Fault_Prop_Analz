@@ -999,6 +999,21 @@ def test_json_s1_sets():
                        "S1_observation": [1, 2, 3], "S1_region_candidates": [1, 2]}, got
 
 
+def test_same_root_subtraction_needs_single_valued_roots():
+    """Two values with the same root cancel only if the root has one value per run."""
+    from stage1.step4_domain import AV, Env, evaluate
+    root = frozenset({"ld@8000004.0"})
+    a, b = AV(root, 0), AV(root, 0)
+    env = Env(cyclic_addrs={0x08000004})
+    assert not env.single_root("ld@8000004.0")
+    r = evaluate("INT_SUB", [a, b], [4, 4], 4, env)
+    assert r.off is None and root <= r.base, r                       # not the constant 0
+    assert evaluate("INT_SUB", [a, b], [4, 4], 4, Env(cyclic_addrs=set())) == AV(frozenset(), 0)
+    r4 = frozenset({"r4@in"})
+    assert evaluate("INT_SUB", [AV(r4, 8), AV(r4, 2)], [4, 4], 4, env) == AV(frozenset(), 6)
+    assert evaluate("INT_SUB", [a, b], [4, 4], 4).off is None          # no env: no cancelling
+
+
 def test_external_call_reads_sp():
     if not HAVE_BINUTILS:
         raise unittest.SkipTest("arm-none-eabi binutils not found")
@@ -1059,7 +1074,9 @@ if __name__ == "__main__":
               ("external call reads its stack arguments through sp", test_external_call_reads_sp),
               ("S1 by observation without GNU as", test_s_observation_without_gnu_as),
               ("S1 by observation: data / skip / regs at the fault site", test_s_observation_fault_models),
-              ("JSON: S1 candidates and region candidates", test_json_s1_sets)]
+              ("JSON: S1 candidates and region candidates", test_json_s1_sets),
+              ("same-root subtraction needs single-valued roots",
+               test_same_root_subtraction_needs_single_valued_roots)]
              + [(n, globals()[f"test_{n}"]) for n in CASES])
     for n, fn in tests:
         try:

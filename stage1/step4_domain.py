@@ -371,7 +371,8 @@ def _affine(v: AV) -> bool:
     return v.off is not None and not any(r.startswith("#") for r in v.base)
 
 
-def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
+def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int,
+             env: "Env | None" = None) -> AV:
     r = _absorbed(oc, vals, sizes, out_size)
     if r is not None:                           # and.w r3, r4, #0 -> 0 whatever r4 is
         return AV(EMPTY, r)
@@ -413,7 +414,9 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
         if _affine(a) and _affine(b):
             if not b.base:
                 return AV(a.base, (a.off - b.off) & mask(out_size))
-            if a.base == b.base:
+            # same roots cancel only if each root has one value per run: a pointer
+            # loaded in a loop names a different address in every iteration
+            if a.base == b.base and env is not None and all(env.single_root(r) for r in a.base):
                 return AV(EMPTY, (a.off - b.off) & mask(out_size))
     # one pointer plus or minus an integer stays inside the pointer's object; anything
     # else built from a pointer (0 - r4, r4 + r5, bic r3, r4, #3, mul, shifts) can be
@@ -724,7 +727,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
         else:
             ins = [rd(v) for v in op.ins]
             if op.out is not None:
-                val = evaluate(oc, [a for _, a in ins], [v.size for v in op.ins], op.out.size)
+                val = evaluate(oc, [a for _, a in ins], [v.size for v in op.ins], op.out.size, env)
                 t = any(t for t, _ in ins) and not decided_by_clean_const(oc, ins, op.out.size)
                 if same_in and oc in SELF_IDENTITY:
                     t, val = False, AV(EMPTY, SELF_IDENTITY[oc])
