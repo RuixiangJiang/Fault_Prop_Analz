@@ -54,11 +54,16 @@ def main(argv=None) -> int:
     ap.add_argument("--noalias", action="store_true",
                     help="assume pointers with different provenance never overlap")
     ap.add_argument("--json", metavar="PATH", help="write the full result for Stage 2")
-    ap.add_argument("--flags-live-at-exit", action="store_true",
-                    help="conversion check: the snippet was cut out of a larger function, so "
-                         "code after it may read the flags (default: flags are dead when the "
-                         "snippet ends; a return to the caller always kills them)")
-    ap.add_argument("--flags-dead-at-exit", action="store_true", help=argparse.SUPPRESS)  # old default switch
+    ap.add_argument("--scope", choices=["function", "region"], default="function",
+                    help="conversion check: 'function' = the listing is a whole function, flags "
+                         "are dead when it ends; 'region' = the protected region is cut out of a "
+                         "larger function, flags may be live wherever control leaves it (a "
+                         "return to the caller always kills them)")
+    ap.add_argument("--region", metavar="FIRST:LAST",
+                    help="protected region inside the listing: addresses of its first and last "
+                         "instruction (hex); only its instructions are conversion candidates")
+    ap.add_argument("--flags-live-at-exit", action="store_true", help=argparse.SUPPRESS)  # = --scope region
+    ap.add_argument("--flags-dead-at-exit", action="store_true", help=argparse.SUPPRESS)  # old default
     ap.add_argument("--cfg", action="store_true", help="print the control-flow graph (blocks and successors)")
     ap.add_argument("--all", action="store_true", help="list every instruction, not only affected ones")
     ap.add_argument("--pcode", action="store_true", help="print P-code of fault site and affected instructions")
@@ -82,10 +87,23 @@ def main(argv=None) -> int:
     regs = expand_regs(a.regs) if a.model == "regs" else ()
     res = run_slice(lifted, cfg, fault_idx, a.model, regs, a.noalias,
                     entry_addrs=tuple(a.entry))                            # steps 4+5
-    print_report(res, show_all=a.all, show_pcode=a.pcode,
-                 live_at_exit=a.flags_live_at_exit, show_cfg=a.cfg)       # step 6
+    scope = "region" if a.flags_live_at_exit else a.scope
+    region = None
+    if a.region:
+        try:
+            first, last = (int(x, 16) for x in a.region.split(":"))
+        except ValueError:
+            print("error: --region takes FIRST:LAST, two hex addresses", file=sys.stderr)
+            return 2
+        if not any(L.insn.addr == first for L in lifted) or not any(L.insn.addr == last for L in lifted):
+            print(f"error: --region {a.region}: both ends must be instruction addresses",
+                  file=sys.stderr)
+            return 2
+        region = (first, last)
+    print_report(res, show_all=a.all, show_pcode=a.pcode, scope=scope, region=region,
+                 show_cfg=a.cfg)                                           # step 6
     if a.json:
-        to_json(res, a.json, a.flags_live_at_exit)
+        to_json(res, a.json, scope, region)
         print(f"\nwrote {a.json}")
     return 0
 

@@ -200,6 +200,7 @@ class Env:
     cyclic_addrs: set[int]
     noalias: bool = False
     internal_calls: frozenset = frozenset()   # call sites whose callee is inside the snippet
+    mixed_calls: frozenset = frozenset()      # indirect calls whose callee may be either
 
     def single_root(self, root: str) -> bool:
         if root.endswith("@in"):
@@ -403,7 +404,15 @@ def evaluate(oc: str, vals: list[AV], sizes: list[int], out_size: int) -> AV:
                 return AV(a.base, (a.off - b.off) & mask(out_size))
             if a.base == b.base:
                 return AV(EMPTY, (a.off - b.off) & mask(out_size))
-    return AV(base, None)
+    if oc in ("INT_ADD", "INT_SUB", "INT_SEXT"):
+        return AV(base, None)              # root + unknown offset: still inside its object
+    if oc == "INT_AND" and len(vals) == 2:
+        consts = [v.off for v in vals if not v.base and v.off is not None]
+        if consts and (~consts[0] & mask(out_size)) <= 3:
+            return AV(base, None)          # pc = lr & ~1, ptr & ~3: same object
+    # any other operation on a pointer (bic r3, r4, #255; mul; shifts) can give an
+    # address outside the pointer's object, so it may alias anything (even --noalias)
+    return AV(base | ABS if base else EMPTY, None)
 
 
 # op(x, x) is a constant whatever x is, in the golden and the faulty run alike
@@ -597,6 +606,8 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             store(AV(EMPTY, v.offset), v.size, t, False, val)
 
     def call_effect(target_t: bool) -> None:
+        """AAPCS summary of an external call (for blx r3 whose callee may also be code
+        of the snippet, step 5 sends the state before the call to those callees)."""
         tainted_args = [n for n in ARG_REGS if st.reg_tainted(reg_vn(n))]
         tin = target_t or bool(tainted_args) or bool(st.mem) or force or implicit()
         if tin:
@@ -691,7 +702,7 @@ def exec_insn(L: Lifted, st: State, env: Env, seed: str | None = None,
             ins = [rd(v) for v in op.ins[1:]]
             if op.out is not None:
                 base = frozenset().union(*(a.base for _, a in ins)) if ins else EMPTY
-                wr(op.out, any(t for t, _ in ins), AV(base, None))
+                wr(op.out, any(t for t, _ in ins), AV(base | ABS if base else EMPTY, None))
         else:
             ins = [rd(v) for v in op.ins]
             if op.out is not None:

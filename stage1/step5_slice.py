@@ -70,14 +70,19 @@ class SliceResult:
 def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, forced,
               post_taint, max_visits):
     # edge from a call into the snippet to its callee: lr holds the return address
-    # there (needed for bleq inside an IT, whose lr write is otherwise a may-write)
+    # there (needed for bleq inside an IT, whose lr write is otherwise a may-write).
+    # Its golden value is set; its taint is cleared (the call wrote a constant) unless
+    # the call is the faulted instruction, whose corrupted lr must reach the callee.
     call_edge = {}
     for k, L in enumerate(lifted):
         if L.kind == "call" and L.insn.addr in env.internal_calls and L.targets:
             tk = next((j for j, M in enumerate(lifted) if M.insn.addr == L.targets[0]), None)
             if tk is not None:
-                call_edge[(cfg.block_of[k], cfg.block_of[tk])] = L.insn.end | 1
+                call_edge[(cfg.block_of[k], cfg.block_of[tk])] = (L.insn.end | 1, k != fault_idx)
     lr = reg_vn("lr")
+    idx_of = {L.insn.addr: j for j, L in enumerate(lifted)}
+    fall_of = {b: cfg.block_of[idx_of[lifted[blk[-1]].insn.end]] for b, blk in enumerate(cfg.blocks)
+               if lifted[blk[-1]].insn.end in idx_of}
     rpo = cfg.rpo()
     prio = {b: i for i, b in enumerate(rpo)}
     in_state: dict[int, State] = {}
@@ -97,7 +102,11 @@ def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, for
         if visits > max_visits:
             raise RuntimeError(f"fixpoint did not converge after {max_visits} block visits")
         st = in_state[b].copy()
+        pre = None                 # state before a blx whose callee may be in the snippet
         for k in cfg.blocks[b]:
+            if (k == cfg.blocks[b][-1] and k != fault_idx
+                    and lifted[k].insn.addr in env.mixed_calls):
+                pre = st.copy()
             seed = model if k == fault_idx else None
             eff = exec_insn(lifted[k], st, env, seed, seed_regs, force=k in forced)
             for name in post_taint.get(k, ()):
@@ -108,10 +117,19 @@ def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, for
                 exit_state = st.copy() if exit_state is None else exit_state.join(st)
                 continue
             out = st
-            if (b, s) in call_edge:
-                out = st.copy()
-                out.set_val(lr, AV(EMPTY, call_edge[(b, s)]))
+            if pre is not None and s != fall_of.get(b):
+                # into a possible internal callee: the callee starts from the state
+                # before the call (no AAPCS clobber), with lr = return address
+                L = lifted[cfg.blocks[b][-1]]
+                out = pre.copy()
+                out.set_val(lr, AV(EMPTY, L.insn.end | 1))
                 out.rt.difference_update(range(*_span("lr")))
+            elif (b, s) in call_edge:
+                ret, clean = call_edge[(b, s)]
+                out = st.copy()
+                out.set_val(lr, AV(EMPTY, ret))
+                if clean:
+                    out.rt.difference_update(range(*_span("lr")))
             new = out.copy() if s not in in_state else in_state[s].join(out)
             if s not in in_state or new != in_state[s]:
                 in_state[s] = new
@@ -149,7 +167,7 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         # loops of the graph the faulty run can take (a skip can close a loop)
         cyclic = cfg.find_cyclic(succ)
         cyclic_addrs = {lifted[k].insn.addr for b in cyclic for k in cfg.blocks[b]}
-        env = Env(cyclic_addrs, noalias, cfg.internal_calls)
+        env = Env(cyclic_addrs, noalias, cfg.internal_calls, cfg.mixed_calls)
 
         # a faulted IT: its predicated instructions may run unconditionally and set flags
         it_forced: dict[int, set[int]] = {}

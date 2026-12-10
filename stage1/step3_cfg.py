@@ -54,6 +54,7 @@ class CFG:
     cyclic: set[int] = field(default_factory=set)
     entry_blocks: list[int] = field(default_factory=list)
     internal_calls: frozenset = frozenset()     # addresses of calls into the snippet
+    mixed_calls: frozenset = frozenset()        # indirect calls that may go inside or outside
     warnings: list[str] = field(default_factory=list)
 
     # ------------------------------------------------------------------ build
@@ -79,6 +80,12 @@ class CFG:
                 if t and not unknown and not corrupt and all(x in idx_of for x in t):
                     internal.add(k)
         g.internal_calls = frozenset(lifted[k].insn.addr for k in internal)
+        # blx r3 with an unknown, corrupted, or partly internal target: the callee may
+        # be code of the snippet (no AAPCS clobber) or outside it (clobber)
+        g.mixed_calls = frozenset(
+            lifted[k].insn.addr for k, (t, unknown, _, corrupt) in resolved.items()
+            if lifted[k].kind == "callind" and k not in internal
+            and (unknown or corrupt or any(x in idx_of for x in t)))
         return_sites = sorted({lifted[k].insn.end for k in internal})
 
         def succs_of(k):

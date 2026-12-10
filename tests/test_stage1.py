@@ -417,6 +417,16 @@ done:
 nop
 """, 0x08000000, "data", {}, {0x08000006, 0x0800000A}),
 
+    # ------------------------------------------------------------- review round 5 (Dec 2026)
+    # bic of a pointer leaves its object: r3 may be r5's buffer even under --noalias
+    "bic_pointer_noalias": ("""
+ldr   r0, [r1]
+bic.w r3, r4, #255
+str   r0, [r3]
+ldr   r6, [r5]
+add.w r7, r6, #1
+""", 0x08000000, "data", {"noalias": True}, {0x08000006, 0x08000008, 0x0800000A}),
+
     # ------------------------------------------------------------- skipped unconditional branch
     "skip_branch": ("""
 0x08000480: B.N   0x08000486
@@ -518,10 +528,83 @@ S_FORMS = [
 ]
 
 
+def pcode_run(L, inputs: dict[str, int]) -> dict[str, int]:
+    """Concrete P-code interpreter for one data-processing instruction: registers in,
+    registers out (byte-addressed register and unique spaces; a CBRANCH to the next
+    instruction ends it, as an IT condition that fails)."""
+    from stage1.step2_lift import register_map
+    from stage1.step4_domain import _fold, mask
+    rmap = register_map()
+    space = {"register": {}, "unique": {}}
+
+    def put(sp, off, size, val):
+        for b in range(size):
+            space[sp][off + b] = (val >> (8 * b)) & 0xFF
+
+    def get(v):
+        if v.space == "const":
+            return v.offset & mask(v.size)
+        return sum(space[v.space].get(v.offset + b, 0) << (8 * b) for b in range(v.size))
+
+    for name, val in inputs.items():
+        put("register", *rmap[name], val & mask(rmap[name][1]))
+    for op in L.ops:
+        if op.opcode == "CBRANCH":
+            if op.ins[0].space != "ram" or op.ins[0].offset != L.insn.end:
+                raise ValueError(f"{L.insn.text}: unexpected CBRANCH")
+            if get(op.ins[1]):
+                break
+            continue
+        if op.out is None or op.opcode in ("LOAD", "STORE", "CALLOTHER"):
+            raise ValueError(f"{L.insn.text}: cannot interpret {op}")
+        r = _fold(op.opcode, [get(v) for v in op.ins], [v.size for v in op.ins], op.out.size)
+        if r is None:
+            raise ValueError(f"{L.insn.text}: no concrete rule for {op.opcode}")
+        put(op.out.space, op.out.offset, op.out.size, r & mask(op.out.size))
+    return {n: sum(space["register"].get(rmap[n][0] + b, 0) << (8 * b) for b in range(rmap[n][1]))
+            for n in inputs}
+
+
+ARCH_REGS = [f"r{i}" for i in range(13)] + ["sp", "lr"]
+_EDGE = [0, 1, 2, 31, 32, 33, 255, 256, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFFFE]
+
+
+def semantic_mismatch(orig, sform, info: dict, trials: int = 400, seed: int = 3) -> str | None:
+    """Run the original and the proposed s-form on the same random inputs (edge values
+    included): every architectural register must end up the same, and every flag the
+    s-form is not stated to write must keep its value. Returns the first difference."""
+    import random
+    rng = random.Random(seed)
+    kept = [f for f in ("NG", "ZR", "CY", "OV") if f not in info["must"] + info["may"]]
+    for _ in range(trials):
+        inp = {r: rng.choice(_EDGE) if rng.random() < 0.3 else rng.getrandbits(32) for r in ARCH_REGS}
+        inp.update({f: rng.getrandbits(1) for f in ("NG", "ZR", "CY", "OV")})
+        a, b = pcode_run(orig, inp), pcode_run(sform, inp)
+        diff = [r for r in ARCH_REGS if a[r] != b[r]] + [f for f in kept if b[f] != inp[f]]
+        if diff:
+            return (f"{orig.insn.text} vs {sform.insn.text}: {diff[0]} differs for inputs "
+                    + ", ".join(f"{r}={inp[r]:#x}" for r in ARCH_REGS[:8]))
+    return None
+
+
+def test_semantic_check_catches_wrong_operation():
+    """The equivalence check is not vacuous: add.w r1, r2, r3 and subs.w r1, r2, r3 have
+    the same destination, size and flag writes as a correct s-form, but compute
+    different values."""
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    add, subs, adds = lift(load_listing("add.w r1, r2, r3\nsubs.w r1, r2, r3\nadds.w r1, r2, r3\n"))
+    info = {"must": ["NG", "ZR", "CY", "OV"], "may": []}
+    assert semantic_mismatch(add, subs, info) is not None
+    assert semantic_mismatch(add, adds, info) is None
+
+
 def test_s_forms_match_gas_and_pcode():
     """For every case: the s-form name; GNU as accepts the s-form text (warnings are
     errors) and gives the stated size; the lifted s-form writes exactly the stated
-    must/may flags and the same registers as the original. For the unavailable ones,
+    must/may flags and the same registers as the original; running both P-codes on
+    the same inputs gives the same registers and leaves every other flag unchanged
+    (semantic equivalence apart from the new flag writes). For the unavailable ones,
     GNU as rejects the obvious s-form spelling or encodes something that sets no flags."""
     if not HAVE_BINUTILS:
         raise unittest.SkipTest("arm-none-eabi binutils not found")
@@ -553,6 +636,9 @@ def test_s_forms_match_gas_and_pcode():
                             f"{fs['may_write']}, stated {info['must']} {info['may']}")
         if S.reg_writes - flags != L.reg_writes - flags:
             problems.append(f"{text}: {S.insn.text} writes {sorted(S.reg_writes - flags)}")
+        mismatch = semantic_mismatch(L, S, info)
+        if mismatch:
+            problems.append(mismatch)
     rejected = _gas([line for _, p in naive for line in p.split("\n")])
     rows, n = [], 0
     for text, p in naive:                     # line indices of each naive program
@@ -610,8 +696,8 @@ def test_conversion_check_and_fault_site():
     r = c["reasons"][0]
     assert r["reader"] == 0x0800000C and r["may_preserve"] == [0x08000008], r
     assert "shift amount is zero" in r["text"], r["text"]
-    # --flags-live-at-exit: leaving the snippet counts as a possible read of OV too
-    assert [r["flag"] for r in conversion_check(res, flag_table(res), live_at_exit=True)[2]["reasons"]] \
+    # --scope region: leaving the snippet counts as a possible read of OV too
+    assert [r["flag"] for r in conversion_check(res, flag_table(res), scope="region")[2]["reasons"]] \
         == ["CY", "OV"]
     # the fault site is part of the output; an arithmetic fault site is part of S1
     res2 = _result("add.w r0, r1, #1\nadd.w r2, r0, #1\n", 0x08000000)
@@ -667,7 +753,7 @@ def test_conditional_return_keeps_fall_through():
     src = ("ldr r0, [r4]\ncmp r5, r6\nmov.w r1, r0\nit vs\nbxvs lr\n"
            "beq.n target\nmov.w r2, #1\ntarget:\nbx lr\n")
     res = _result(src, 0x08000000)
-    c = conversion_check(res, flag_table(res), live_at_exit=True)[2]
+    c = conversion_check(res, flag_table(res), scope="region")[2]
     assert c["verdict"] == "UNSAFE" and [(r["flag"], r["reader"]) for r in c["reasons"]] == \
         [("ZR", 0x0800000C)], c
 
@@ -692,6 +778,49 @@ def test_lsr32_patch():
         raise unittest.SkipTest("arm-none-eabi binutils not found")
     L = lift(load_listing("lsrs.w r1, r0, #32\nlsrs r1, r0, #32\nands.w r1, r2, r0, lsr #32\n"))
     assert [x.sleigh_lsr32_fixed for x in L] == [True, False, False]
+
+
+def test_faulted_call_reaches_callee():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    res = _result("bl helper\nb.n done\nhelper:\nmov r1, lr\nadd.w r2, r1, #1\nbx lr\n"
+                  "done:\nnop\n", 0x08000000)
+    assert {2, 3, 4} <= set(res.affected()), res.affected()     # corrupted lr reaches helper
+    assert 4 in res.decisions, res.decisions                    # bx lr decides differently
+
+
+def test_indirect_call_maybe_internal():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import conversion_check, flag_table
+    src = ("ldr r0, [r4]\nldr r3, [r7]\ncmp r5, r6\nmov.w r1, r0\nblx r3\nb.n done\n"
+           "helper:\nbeq.n ret\nmov.w r2, #1\nret:\nbx lr\ndone:\nnop\n")
+    res = _result(src, 0x08000000)
+    f = flag_table(res)
+    assert f[4]["must_write"] == [] and f[4]["may_write"] == ["NG", "ZR", "CY", "OV"], f[4]
+    assert [res.lifted[k].insn.addr for k in res.affected()] == [0x08000006, 0x0800000A], res.affected()
+    c = conversion_check(res, f)[3]
+    assert c["verdict"] == "UNSAFE" and [(r["flag"], r["reader"], r["may_preserve"]) for r in c["reasons"]] \
+        == [("ZR", 0x0800000E, [0x0800000A])], c["reasons"]
+    assert "target is inside the snippet" in c["reasons"][0]["text"]
+
+
+def test_scope_function_and_region():
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    from stage1.step6_report import conversion_check, flag_table
+    src = "cmp r5, #0\nldr r0, [r4]\nmov.w r1, r0\nbeq.n target\nmov.w r2, #1\ntarget:\nnop\n"
+    res = _result(src, 0x08000002)
+    fl = flag_table(res)
+
+    def reasons(**kw):
+        return [(r["flag"], r["kind"]) for r in conversion_check(res, fl, **kw)[2]["reasons"]]
+    assert reasons() == [("ZR", "read")]
+    assert reasons(scope="region") == [("NG", "region_exit"), ("ZR", "read")]
+    region = (0x08000002, 0x08000004)
+    assert reasons(scope="region", region=region) == [("NG", "region_exit"), ("ZR", "region_exit")]
+    assert reasons(scope="function", region=region) == [("ZR", "read")]
+    assert 4 not in conversion_check(res, fl, scope="region", region=(0x08000002, 0x08000002))
 
 
 def _run_case(name):
@@ -726,6 +855,7 @@ if __name__ == "__main__":
               ("skip_closes_loop: in_loop flags", test_skip_closes_loop_in_loop),
               ("call: mem[?] at exit", test_call_exit_memory_unknown),
               ("modified immediates vs GNU as", test_modified_immediates_match_gas),
+              ("semantic check catches add.w vs subs.w", test_semantic_check_catches_wrong_operation),
               ("s-forms vs GNU as and P-code", test_s_forms_match_gas_and_pcode),
               ("flag semantics", test_flag_semantics),
               ("conversion check + fault site", test_conversion_check_and_fault_site),
@@ -734,7 +864,10 @@ if __name__ == "__main__":
               ("conditional external call: flags", test_conditional_external_call_flags),
               ("conditional return: fall-through", test_conditional_return_keeps_fall_through),
               ("addw / mov conversions", test_addw_and_mov_conversions),
-              ("LSR #32 patch", test_lsr32_patch)]
+              ("LSR #32 patch", test_lsr32_patch),
+              ("faulted bl: corrupted lr reaches the callee", test_faulted_call_reaches_callee),
+              ("blx r3 that may call into the snippet", test_indirect_call_maybe_internal),
+              ("--scope function / region", test_scope_function_and_region)]
              + [(n, globals()[f"test_{n}"]) for n in CASES])
     for n, fn in tests:
         try:

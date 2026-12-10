@@ -285,6 +285,67 @@ bx    lr
 """, 0x08000800, "data", False, {"r4": RAM + 0x100}, {RAM + 0x100: 0x66},
         {0x08000802, 0x08000806}, {}),
 
+    # review round 5 ------------------------------------------------------------------
+    "bic_pointer": ("""
+ldr   r0, [r1]
+bic.w r3, r4, #255
+str   r0, [r3]
+ldr   r6, [r5]
+add.w r7, r6, #1
+""", B, "data", True, {"r1": RAM + 0x1000, "r4": RAM + 0x80, "r5": RAM}, {RAM + 0x1000: 0x77},
+        {B + 0x6, B + 0x8, B + 0xA}, {}),
+
+    # data fault on bl: lr corrupted, the callee reads it and returns elsewhere
+    "faulted_call": ("""
+bl    helper
+b.n   done
+helper:
+mov   r1, lr
+add.w r2, r1, #1
+bx    lr
+done:
+nop
+""", B, "data", False, {}, {}, {B + 0x6, B + 0x8, B + 0xC}, {"flip": 0x100}),
+
+    # blx r3 with r3 loaded from memory: here it calls helper inside the snippet
+    "indirect_call_into_snippet": ("""
+ldr   r0, [r4]
+ldr   r3, [r7]
+cmp   r5, r6
+mov.w r1, r0
+blx   r3
+b.n   done
+helper:
+beq.n ret
+mov.w r2, #1
+ret:
+bx    lr
+done:
+nop
+""", B, "data", False, {"r4": RAM + 0x100, "r7": RAM + 0x200, "r5": 1, "r6": 1},
+        {RAM + 0x100: 5, RAM + 0x200: "@6"}, {B + 0x6}, {}),
+
+    # skipped IT: moveq.n runs as movs (sets Z), so beq falls through
+    "it_skip_flags": ("""
+cmp     r0, #0
+it      eq
+moveq.n r1, #1
+beq.n   done
+mov.w   r2, #1
+done:
+nop
+""", B + 0x2, "skip", False, {"r0": 0, "r1": 9, "r2": 7}, {}, {B + 0x4, B + 0x6, B + 0x8}, {}),
+
+    # golden r0 == 0: moveq runs only in the golden run (Unicorn does not trace a
+    # condition-failed instruction), r2 differs after it
+    "it_predicated_count": ("""
+ldr    r0, [r4]
+cmp    r0, #0
+it     eq
+moveq  r1, #1
+add.w  r2, r1, #1
+""", B, "data", False, {"r4": RAM + 0x100, "r1": 9}, {RAM + 0x100: 0}, {B + 0x2, B + 0x6, B + 0x8}, {}),
+
     # golden r0 == 0: beq taken; faulted: falls through to mov
     "branch_decision_observed": ("""
 ldr   r0, [r4]
@@ -346,6 +407,21 @@ def test_unreachable_is_inconclusive():
     _need()
     r = check("b.n done\nldr r0, [r4]\ndone:\nnop\n", B + 0x2, "data", trials=10)
     assert r.verdict == "INCONCLUSIVE" and r.reached == 0 and r.valid == 0, r.summary()
+
+
+def test_skipped_it_fully_comparable():
+    _need()
+    src = SCENARIOS["it_skip_flags"][0]
+    r = check_scenario(src, B + 0x2, "skip", "", False, {"r0": 0, "r1": 9, "r2": 7})
+    assert (r.trials, r.reached, r.activated, r.full) == (1, 1, 1, 1), r.summary()
+
+
+def test_stub_overlap_unsupported():
+    _need()
+    src = "0x08000800: ldr r0, [r4]\n0x08000802: bl 0x080007fe\n0x08000806: add.w r1, r0, #1\n"
+    for r in (check(src, 0x08000800, trials=3), check_scenario(src, 0x08000800)):
+        assert r.verdict == "UNSUPPORTED" and r.verdict_line().startswith(
+            "UNSUPPORTED: external stub overlaps input code"), r.verdict_line()
 
 
 def test_fault_induced_exception():
@@ -473,7 +549,9 @@ if __name__ == "__main__":
     tests = ([("sleigh flags vs hardware", test_sleigh_flags_match_hardware),
               ("s-forms vs hardware", test_s_forms_match_hardware),
               ("unreachable fault -> INCONCLUSIVE", test_unreachable_is_inconclusive),
-              ("fault-induced exception stats", test_fault_induced_exception)]
+              ("fault-induced exception stats", test_fault_induced_exception),
+              ("skipped IT: activated, fully comparable", test_skipped_it_fully_comparable),
+              ("stub over the code -> UNSUPPORTED", test_stub_overlap_unsupported)]
              + [(f"scenario {n}", globals()[f"test_scenario_{n}"]) for n in SCENARIOS]
              + [(f"random   {n}", globals()[f"test_random_{n}"]) for n in CASES])
     fails = skips = 0

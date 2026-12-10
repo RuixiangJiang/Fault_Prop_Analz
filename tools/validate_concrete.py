@@ -23,6 +23,8 @@ the state there (activated). The verdict is
     PASS          no counterexample observed in any activated trial (evidence, not a proof)
     UNSOUND       an instruction or exit register differed but is not in the static result
     INCONCLUSIVE  no activated trial
+    UNSUPPORTED   the snippet cannot be run as given (an external-call stub would
+                  overlap its code)
 
 External calls (bl to an address outside the snippet) run a stub placed at the call
 target: eors r1, r0 ; bx lr by default, so r1 depends on r0.
@@ -86,6 +88,7 @@ class Result:
     partial: int = 0       # activated, a run raised or hit the step limit: prefix compared
     exceptions: int = 0    # the faulty run raised and the golden run did not
     hangs: int = 0         # the faulty run hit the step limit and the golden run did not
+    note: str = ""         # reason for UNSUPPORTED
 
     @property
     def valid(self) -> int:
@@ -113,14 +116,16 @@ class Result:
             return ("UNSOUND: observed but not static: " + str(sorted(map(hex, self.missed)))
                     + (f"; differ at exit but not tainted: {sorted(self.missed_exit)}"
                        if self.missed_exit else ""))
+        if self.verdict == "UNSUPPORTED":
+            return f"UNSUPPORTED: {self.note}"
         return "INCONCLUSIVE"
 
 
 def snapshot(uc) -> dict:
     s = {n: uc.reg_read(r) for n, r in REGS.items()}
-    apsr = uc.reg_read(A.UC_ARM_REG_XPSR)
+    xpsr = uc.reg_read(A.UC_ARM_REG_XPSR)
     for f, b in FLAGBIT.items():
-        s[f] = (apsr >> b) & 1
+        s[f] = (xpsr >> b) & 1
     return s
 
 
@@ -131,9 +136,8 @@ _BL = re.compile(r"^bl(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?(\.w)
 
 
 def stub_sites(insns) -> list[int]:
-    """Targets of direct calls that leave the snippet: a stub runs there."""
+    """Targets of direct calls that are not instructions of the snippet: a stub runs there."""
     code = {i.addr for i in insns}
-    lo, hi = min(i.addr for i in insns), max(i.end for i in insns)
     out = set()
     for i in insns:
         if _BL.match(i.mnem.lower()):          # bl / bleq (not bls, ble, blt: branches)
@@ -142,9 +146,19 @@ def stub_sites(insns) -> list[int]:
                 t = int(tok, 16) & ~1
             except ValueError:
                 continue
-            if t not in code and not lo <= t < hi:
+            if t not in code:
                 out.add(t)
     return sorted(out)
+
+
+def stub_overlap(insns, stub: bytes) -> str | None:
+    """A stub placed at an external call target must not cover any instruction."""
+    for t in stub_sites(insns):
+        hit = next((i for i in insns if i.addr < t + len(stub) and t < i.end), None)
+        if hit is not None:
+            return (f"external stub overlaps input code (stub at {t:#010x}..{t + len(stub) - 1:#010x}, "
+                    f"instruction '{hit.text}' at {hit.addr:#010x})")
+    return None
 
 
 def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=20000,
@@ -160,10 +174,13 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=20000
     for page in sorted({a & ~0xFFF for a in stubs} | {(a + len(stub)) & ~0xFFF for a in stubs}):
         if not lo <= page < hi:
             uc.mem_map(page, 0x1000)
+    problem = stub_overlap(insns, stub)
+    if problem:
+        raise ValueError(problem)
+    for a in stubs:
+        uc.mem_write(a, stub)
     for i in insns:
         uc.mem_write(i.addr, i.raw)
-    for a in stubs:                                      # never on top of the snippet
-        uc.mem_write(a, stub)
     in_stub = lambda a: any(s <= a < s + len(stub) for s in stubs)  # noqa: E731
     uc.mem_map(RAM, RAM_SZ)
     uc.mem_write(RAM, init_ram)
@@ -245,16 +262,18 @@ def run(insns, init_regs, init_ram, fault, model, corrupt, flip, max_steps=20000
 
 
 def activated(g: Run, f: Run, fault_addr) -> bool:
-    """Did the fault change anything right after the fault site: registers, flags,
-    stored bytes, or the next instruction (a skipped branch or IT changes only that)?"""
+    """Did the fault change anything observable: registers, flags or stored bytes
+    after the fault site or any later instruction, the instruction sequence, or how
+    the run ended? A skipped IT changes nothing right after the fault site (the IT
+    state is not visible to Unicorn's code hook); its effect shows in the predicated
+    instructions that follow."""
     gi = next((n for n, (a, _, _) in enumerate(g.trace) if a == fault_addr), None)
     fi = next((n for n, (a, _, _) in enumerate(f.trace) if a == fault_addr), None)
     if gi is None or fi is None:
         return fi is not None and gi is None        # golden never ran it: state differs
-    (_, gs, gw), (_, fs, fw) = g.trace[gi], f.trace[fi]
-    gn = g.trace[gi + 1][0] if gi + 1 < len(g.trace) else None
-    fn = f.trace[fi + 1][0] if fi + 1 < len(f.trace) else None
-    return gs != fs or gw != fw or gn != fn
+    if len(g.trace) - gi != len(f.trace) - fi or g.normal != f.normal or g.final != f.final:
+        return True
+    return any(x != y for x, y in zip(g.trace[gi:], f.trace[fi:]))
 
 
 def compare(g: Run, f: Run, lifted, fault_addr) -> tuple[set[int], set[str]]:
@@ -263,47 +282,64 @@ def compare(g: Run, f: Run, lifted, fault_addr) -> tuple[set[int], set[str]]:
     mnem = {L.insn.addr: L.insn.mnem for L in lifted}
     observed: set[int] = set()
     exit_diff: set[str] = set()
+    it_body = {L.insn.addr for L in lifted if L.conditional and L.kind not in ("cbranch",)}
 
-    def differs(a, gs, gw, fs, fw):
-        names = [w for w in writes[a] if w in gs]
+    def differs(a, gs, gw, fs, fw, gp=None, fp=None):
+        """Outputs of one execution differ: the registers/flags the instruction writes
+        (statically, or dynamically in either run: a skipped IT makes moveq.n a movs
+        that also sets flags) and the bytes it stores."""
+        names = {w for w in writes[a] if w in gs}
+        for pre, post in ((gp, gs), (fp, fs)):
+            if pre is not None:
+                names |= {k for k in post if k != "pc" and pre.get(k) != post[k]}
         return any(gs[w] != fs[w] for w in names) or gw != fw
 
-    if g.normal and f.normal:
-        def occurrences(run):
-            occ = {}
-            for n, (a, s, w) in enumerate(run.trace):
-                nxt = run.trace[n + 1][0] if n + 1 < len(run.trace) else None
-                occ.setdefault(a, []).append((s, w, nxt))
-            return occ
-        occ_g, occ_f = occurrences(g), occurrences(f)
-        for a in occ_g.keys() | occ_f.keys():
-            eg, ef = occ_g.get(a, []), occ_f.get(a, [])
-            if len(eg) != len(ef):
-                observed.add(a)                      # ran a different number of times
-                continue
-            # an IT makes no decision itself: each predicated instruction decides and
-            # is observed through its own execution count
-            decides = not mnem[a].startswith("it")
-            for (gs, gw, gn), (fs, fw, fn) in zip(eg, ef):
-                if differs(a, gs, gw, fs, fw) or (decides and gn != fn):
-                    observed.add(a)
-                    break
+    # the last entry of a run that crashed or hit the step limit did not complete
+    gt = g.trace if g.normal else g.trace[:-1]
+    ft = f.trace if f.normal else f.trace[:-1]
+
+    def occurrences(trace):
+        occ = {}
+        for n, (a, st, w) in enumerate(trace):
+            nxt = trace[n + 1][0] if n + 1 < len(trace) else None
+            pre = trace[n - 1][1] if n > 0 else None
+            occ.setdefault(a, []).append((st, w, nxt, pre))
+        return occ
+
+    # k-th execution against k-th execution. An instruction skipped by its IT
+    # condition does not appear in Unicorn's trace at all, so it shows up as a
+    # different count. An IT makes no decision itself: each predicated instruction
+    # decides and is observed through its own count.
+    occ_g, occ_f = occurrences(gt), occurrences(ft)
+    full = g.normal and f.normal
+    for a in occ_g.keys() | occ_f.keys():
+        eg, ef = occ_g.get(a, []), occ_f.get(a, [])
+        if full and len(eg) != len(ef):
+            observed.add(a)                          # ran a different number of times
+            continue
+        decides = not mnem[a].startswith("it")
+        for (gs, gw, gn, gp), (fs, fw, fn, fp) in zip(eg, ef):
+            # next = None: left the snippet (full trace) or cut off (partial trace)
+            if differs(a, gs, gw, fs, fw, gp, fp) or (
+                    decides and gn != fn and (full or None not in (gn, fn))):
+                observed.add(a)
+                break
+    if full:
         exit_diff = {r for r in g.final if r != "pc" and g.final[r] != f.final[r]}
     else:
+        # partial trace: counts are cut off, so also take the first divergence of the
+        # two instruction sequences (the instruction that decided it) and an
+        # instruction that raised only in the faulty run
         start = next((n for n, (a, _, _) in enumerate(f.trace) if a == fault_addr), None)
         if start is not None:
             diverged = False
-            for n in range(start + 1, min(len(g.trace), len(f.trace))):
-                ga, gs, gw = g.trace[n]
-                fa, fs, fw = f.trace[n]
-                if ga != fa:
-                    prev = g.trace[n - 1][0]
-                    observed.add(min(ga, fa) if mnem[prev].startswith("it") else prev)
+            for n in range(start + 1, min(len(gt), len(ft))):
+                if gt[n][0] != ft[n][0]:
+                    prev = gt[n - 1][0]
+                    in_it = mnem[prev].startswith("it") or prev in it_body
+                    observed.add(min(gt[n][0], ft[n][0]) if in_it else prev)
                     diverged = True
                     break
-                if differs(ga, gs, gw, fs, fw):
-                    observed.add(ga)
-            # the instruction that raised only in the faulty run behaved differently
             last = len(f.trace) - 1
             if (f.crashed and not diverged and last > start and last < len(g.trace)
                     and g.trace[last][0] == f.trace[last][0]
@@ -351,8 +387,10 @@ class _Stats:
         self.observed |= o
         self.exit_diff |= e
 
-    def result(self, res, lifted) -> Result:
+    def result(self, res, lifted, unsupported: str | None = None) -> Result:
         static = {lifted[j].insn.addr for j in res.affected()}
+        if unsupported:
+            return Result("UNSUPPORTED", static, set(), set(), set(), note=unsupported)
         missed = self.observed - static
         missed_exit = self.exit_diff - set(res.exit_regs)
         if missed or missed_exit:
@@ -371,6 +409,9 @@ def check_scenario(src, fault_addr, model="data", regs="", noalias=False, init_r
     stub_hex: Thumb code run at every external call target (default eors r1, r0; bx lr)."""
     insns, lifted, k, res, corrupt, corrupt_mem = _static(src, fault_addr, model, regs, noalias)
     stub = bytes.fromhex(stub_hex) if stub_hex else DEFAULT_STUB
+    problem = stub_overlap(insns, stub)
+    if problem:
+        return _Stats().result(res, lifted, problem)
     init = {f"r{i}": 0 for i in range(13)}
     init.update(init_regs or {})
     init.setdefault("sp", RAM + RAM_SZ - 0x100)
@@ -401,8 +442,11 @@ def check(src, fault_addr, model="data", regs="", noalias=False, trials=300, see
           max_steps=20000):
     """Many run pairs from random states."""
     insns, lifted, k, res, corrupt, corrupt_mem = _static(src, fault_addr, model, regs, noalias)
-    rng = random.Random(seed)
     st = _Stats()
+    problem = stub_overlap(insns, DEFAULT_STUB)
+    if problem:
+        return st.result(res, lifted, problem)
+    rng = random.Random(seed)
     rams = [random_ram(rng) for _ in range(min(trials, 8))]     # memory images, reused
     for t in range(trials):
         if noalias:                               # disjoint buffers per base register
@@ -436,11 +480,12 @@ def main():
     r = check(open(a.listing).read(), a.fault, a.model, a.regs, a.noalias, a.trials, a.seed,
               a.max_steps)
     print(f"static affected : {sorted(map(hex, r.static))}")
-    print(f"observed differ : {sorted(map(hex, r.observed))}")
-    print(r.summary())
-    print()
+    if r.verdict != "UNSUPPORTED":
+        print(f"observed differ : {sorted(map(hex, r.observed))}")
+        print(r.summary())
+        print()
     print(r.verdict_line())
-    sys.exit({"PASS": 0, "UNSOUND": 1, "INCONCLUSIVE": 2}[r.verdict])
+    sys.exit({"PASS": 0, "UNSOUND": 1, "INCONCLUSIVE": 2, "UNSUPPORTED": 3}[r.verdict])
 
 
 if __name__ == "__main__":

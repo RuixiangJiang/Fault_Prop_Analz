@@ -302,14 +302,15 @@ def s1(res: SliceResult) -> list[int]:
 def flag_table(res: SliceResult) -> list[dict[str, list[str]]]:
     """flag_semantics for every instruction. External calls follow AAPCS: the callee
     does not read the flags and the caller cannot rely on them afterwards, so a call
-    writes all four; a conditional call (blvs inside an IT) only may write them and
-    reads the flags of its condition."""
+    writes all four; a conditional call (blvs inside an IT), or an indirect call whose
+    callee may be code of the snippet (blx r3 with an unknown target), only may write
+    them; the flags then flow on into the possible internal callees."""
     env = res.env or Env(set())
     out = []
     for L in res.lifted:
         sem = flag_semantics(L, env)
         if L.kind in ("call", "callind") and L.insn.addr not in env.internal_calls:
-            if L.conditional:
+            if L.conditional or L.insn.addr in env.mixed_calls:
                 sem = {"effective_read": sem["effective_read"], "must_write": [],
                        "may_write": list(FLAG_REGS), "preserved": []}
             else:
@@ -329,7 +330,10 @@ def _insn_succs(res: SliceResult, k: int) -> list[int]:
     return [EXIT if s == EXIT else cfg.blocks[s][0] for s in cfg.succ[b]]
 
 
-def _may_hint(L, cls: dict) -> str:
+def _may_hint(L, cls: dict, env=None) -> str:
+    if L.kind == "callind" and env is not None and L.insn.addr in env.mixed_calls:
+        return ("when its target is inside the snippet (only an external callee clobbers "
+                "the flags)")
     if L.conditional:
         if L.kind in ("call", "callind"):
             return "when its IT condition is false (an executed call clobbers the flags)"
@@ -345,22 +349,41 @@ def _returns_to_caller(res: SliceResult, k: int) -> bool:
                 and not e.ind_corrupt)
 
 
-def conversion_check(res: SliceResult, flags: list[dict],
-                     live_at_exit: bool = False) -> dict[int, dict]:
+def conversion_check(res: SliceResult, flags: list[dict], scope: str = "function",
+                     region: tuple[int, int] | None = None,
+                     live_at_exit: bool | None = None) -> dict[int, dict]:
     """For each S1 candidate that is not flag-setting yet: does a flag-setting form
     exist (s_form_info), and would the flags it writes reach a reader in the original
     program? A flag is followed forward until an instruction must-writes it; a
     may-writer (LSLS Rd, Rm, Rs; anything under an IT condition; a conditional call)
     does not stop it. A return to the snippet's caller makes the flags dead (AAPCS);
-    a conditional return (bxvs lr) only on its return edge. Other exits from the
-    snippet (falling off the end, a branch outside) also count as dead, unless
-    live_at_exit (a snippet cut out of a larger function).
+    a conditional return (bxvs lr) only on its return edge.
+
+    scope 'function'  the listing is a whole function: leaving it (falling off the
+                      end, a branch outside) is its end, the flags are dead there
+    scope 'region'    the protected region is cut out of a larger function: wherever
+                      control leaves the region, the code after it may read the flags
+    region            (first, last) instruction address of the protected region inside
+                      the listing (default: the whole listing). Only instructions in
+                      the region are conversion candidates. With scope 'function',
+                      code of the listing after the region is followed as usual.
+    live_at_exit      old switch: True = scope 'region'
 
     verdict  SAFE / UNSAFE / UNAVAILABLE (no flag-setting form; 'note' says why) /
              UNDECIDED (operands not recognised)"""
+    if live_at_exit is not None:
+        scope = "region" if live_at_exit else "function"
+    if scope not in ("function", "region"):
+        raise ValueError("scope must be 'function' or 'region'")
     L = res.lifted
+
+    def inside(j: int) -> bool:
+        return region is None or region[0] <= L[j].insn.addr <= region[1]
+
     out: dict[int, dict] = {}
     for k in s1(res):
+        if not inside(k):
+            continue
         info = s_form_info(L[k])
         if info["class"] == "already":
             continue
@@ -378,10 +401,11 @@ def conversion_check(res: SliceResult, flags: list[dict],
             found = None
             while queue and found is None:
                 j, mays = queue.pop(0)
-                if j == EXIT:
-                    if live_at_exit:
-                        found = ("exit", None, mays)
-                    continue
+                if j == EXIT or not inside(j):
+                    if scope == "region":
+                        found = ("region_exit", None if j == EXIT else j, mays)
+                    if j == EXIT or scope == "region":
+                        continue
                 if j in seen:
                     continue
                 seen.add(j)
@@ -400,15 +424,17 @@ def conversion_check(res: SliceResult, flags: list[dict],
             what, j, mays = found
             via = "; ".join(
                 f"{L[m].insn.text} ({L[m].insn.addr:#x}) may leave {f} unchanged "
-                f"{_may_hint(L[m], classify_mnemonic(L[m].insn.mnem))} "
+                f"{_may_hint(L[m], classify_mnemonic(L[m].insn.mnem), res.env)} "
                 f"[must-write {','.join(flags[m]['must_write']) or '-'}, may-write "
                 f"{','.join(flags[m]['may_write']) or '-'}, preserved "
                 f"{','.join(flags[m]['preserved']) or '-'}]" for m in mays)
             if what == "read":
                 txt = f"{f} is read by {L[j].insn.text} ({L[j].insn.addr:#x})"
             else:
-                txt = (f"{f} reaches the end of the snippet without being overwritten "
-                       f"(code after the snippet may read it: --flags-live-at-exit)")
+                txt = (f"{f} may be live at region exit ("
+                       + (f"control leaves the region to {L[j].insn.text} at {L[j].insn.addr:#x}"
+                          if j is not None else "the end of the snippet")
+                       + "; the code after the region may read it)")
             rec["reasons"].append({"flag": f, "kind": what,
                                    "reader": None if j is None else L[j].insn.addr,
                                    "may_preserve": [L[m].insn.addr for m in mays],
@@ -448,7 +474,8 @@ def print_cfg(res: SliceResult) -> None:
 
 
 def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = False,
-                 live_at_exit: bool = False, show_cfg: bool = False) -> None:
+                 scope: str = "function", region: tuple[int, int] | None = None,
+                 show_cfg: bool = False) -> None:
     L = res.lifted
     f = L[res.fault_idx].insn
     alias = ("no-alias (distinct base pointers assumed disjoint)" if res.noalias
@@ -459,6 +486,8 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
     print(f"  model       : {res.model}" + (f" {','.join(res.seed_regs)}" if res.seed_regs else ""))
     print(f"  corrupts    : {' '.join(res.seed_desc) or '(nothing architectural)'}")
     print(f"  alias model : {alias}")
+    print(f"  scope       : {scope}" + (f", protected region {region[0]:#010x}..{region[1]:#010x}"
+                                       if region else ""))
     print(f"  blocks/loops: {len(res.cfg.blocks)} blocks, "
           f"{len(res.cyclic)} in loops, {res.rounds} control round(s)")
     print()
@@ -486,7 +515,7 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
 
     s = s1(res)
     flags = flag_table(res)
-    conv = conversion_check(res, flags, live_at_exit)
+    conv = conversion_check(res, flags, scope, region)
     print(f"S1 - affected arithmetic instructions: {len(s)}"
           + (" (fault site included, marked >)" if s and s[0] == res.fault_idx else ""))
     if s:
@@ -499,8 +528,9 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
             fl = L[k].flags_written
             mark = ">" if k == res.fault_idx else ("*" if L[k].sleigh_cy_suspect or L[k].sleigh_lsr32_fixed else " ")
             c = conv.get(k)
-            cv = ("-" if c is None else f"{c['s_form']}: {c['verdict']}" if c["s_form"]
-                  else c["verdict"])
+            outside = region is not None and not region[0] <= ins.addr <= region[1]
+            cv = ("outside region" if outside else "-" if c is None else
+                  f"{c['s_form']}: {c['verdict']}" if c["s_form"] else c["verdict"])
             print(f" {mark}{k:>4}  {ins.addr:#010x}  {ins.text:<{w}}  {cls['op']:<6} "
                   f"{(','.join(fl) or '-'):<12} {s_form_info(L[k])['class']:<22} "
                   f"{'yes' if L[k].conditional else 'no':<8} {cv}")
@@ -529,10 +559,11 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
         print(f"note: {wmsg}")
 
 
-def to_json(res: SliceResult, path: str, live_at_exit: bool = False) -> None:
+def to_json(res: SliceResult, path: str, scope: str = "function",
+            region: tuple[int, int] | None = None) -> None:
     L = res.lifted
     flags = flag_table(res)
-    conv = conversion_check(res, flags, live_at_exit)
+    conv = conversion_check(res, flags, scope, region)
     recs = []
     for k, Lk in enumerate(L):
         ins = Lk.insn
@@ -569,6 +600,7 @@ def to_json(res: SliceResult, path: str, live_at_exit: bool = False) -> None:
                   "text": L[res.fault_idx].insn.text, "model": res.model,
                   "seed_regs": list(res.seed_regs), "corrupts": res.seed_desc},
         "noalias": res.noalias,
+        "scope": scope, "region": list(region) if region else None,
         "affected": res.affected(),
         "fault_reachable": res.fault_reachable,
         "output": ([res.fault_idx] if res.fault_reachable else []) + res.affected(),
