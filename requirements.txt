@@ -1,3 +1,5 @@
+# Same dependencies as pyproject.toml, for a plain `pip install -r requirements.txt`.
+# The usual setup is `pip install -e ".[dev]"`, which also installs the package itself.
 pypcode>=4.1          # Ghidra SLEIGH lifter (tested with 4.1.0)
-# optional, only for tools/validate_concrete.py and tests/test_concrete.py:
-# unicorn>=2.1
+unicorn>=2.1          # concrete checker and tests/stage1/test_concrete.py (optional)
+pytest>=7             # test runner (optional: each test file also runs as a script)
