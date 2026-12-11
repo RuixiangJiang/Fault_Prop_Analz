@@ -103,7 +103,7 @@ def main(argv=None) -> int:
     print_report(res, show_all=a.all, show_pcode=a.pcode, scope=scope, region=region,
                  show_cfg=a.cfg, tool_dir=a.toolchain_dir)                 # step 6
     if a.json:
-        to_json(res, a.json, scope, region, a.toolchain_dir)
+        to_json(res, a.json, scope, region, a.toolchain_dir, entries=tuple(a.entry))
         print(f"\nwrote {a.json}")
     return 0
 

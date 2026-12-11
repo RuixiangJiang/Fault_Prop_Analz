@@ -656,7 +656,10 @@ def print_report(res: SliceResult, show_all: bool = False, show_pcode: bool = Fa
 
 
 def to_json(res: SliceResult, path: str, scope: str = "function",
-            region: tuple[int, int] | None = None, tool_dir: str | None = None) -> None:
+            region: tuple[int, int] | None = None, tool_dir: str | None = None,
+            entries: tuple[int, ...] = ()) -> None:
+    """entries: the --entry addresses of the run (Stage 2 reruns the analysis and
+    needs the same entry points)."""
     L = res.lifted
     prop = s1(res)
     obs = s_observation(res, tool_dir)
@@ -702,6 +705,7 @@ def to_json(res: SliceResult, path: str, scope: str = "function",
                   "text": L[res.fault_idx].insn.text, "model": res.model,
                   "seed_regs": list(res.seed_regs), "corrupts": res.seed_desc},
         "noalias": res.noalias,
+        "entries": [a & ~1 for a in entries],   # --entry addresses (besides the defaults)
         "scope": scope, "region": list(region) if region else None,
         "affected": res.affected(),
         "fault_reachable": res.fault_reachable,

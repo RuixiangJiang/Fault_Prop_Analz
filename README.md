@@ -9,8 +9,8 @@ Pipeline:
 
 1. **Stage 1** (implemented): which instructions a faulted instruction may affect,
    and which arithmetic instructions could observe it through their flags.
-2. Stage 2: which of them can be converted to the flag-setting form without
-   changing any branch.
+2. **Stage 2** (implemented): which of them can be converted to the flag-setting
+   form without changing any branch, the converted program, and its monitor points.
 3. Stage 3: detection capability of the converted instructions.
 4. Stage 4: the smallest set of instructions that best separates faulty runs from
    benign ones.
@@ -28,6 +28,17 @@ src/fault_prop/            the package
         step6_report.py    S1 sets, flag semantics, s-forms, conversion check, JSON
         cli.py             python -m fault_prop.stage1
         validate.py        python -m fault_prop.stage1.validate (concrete check, Unicorn)
+    stage2/
+        step1_load.py      Stage-1 JSON files -> program and merged candidates
+        step2_golden.py    fault-free analysis, flag-liveness check per candidate
+        step3_encode.py    s-forms assembled with GNU as and checked against the originals
+        step4_select.py    decision per candidate, joint check (flag reaching definitions)
+        step5_patch.py     in-place patch, re-lift, static verification
+        step6_monitor.py   monitor points: observed flags per fault, free registers
+        step7_report.py    report, JSON, patched listing, patch list, .bin patch
+        cli.py             python -m fault_prop.stage2
+        validate.py        python -m fault_prop.stage2.validate (original vs patched, Unicorn)
+        README.md          what Stage 2 does, input, output, limitations
 tests/
     runner.py              runs a test file without pytest
     stage1/
@@ -35,6 +46,11 @@ tests/
         cases.py           snippet loader and the s-form table
         test_static.py     analysis tests (snippets + unit tests)
         test_concrete.py   checks against Unicorn
+    stage2/
+        snippets/          small annotated programs: Stage-1 runs and expected decisions
+        cases.py           snippet loader
+        test_static.py     snippets, reaching definitions vs Stage 1, encodings, poly_tomsg
+        test_concrete.py   Unicorn differential checks, including wrong patches
 examples/
     poly_tomsg/            ML-KEM-512 poly_tomsg at -O0 and -O3, with results
 ```
@@ -49,7 +65,8 @@ python -m venv .venv
 Plain-assembly input is assembled with GNU binutils (`arm-none-eabi-as`, `-ld`,
 `-objdump`); they are found on PATH, in the usual Homebrew / Arm GNU Toolchain /
 xPack locations, through `$ARM_TOOLCHAIN_BIN`, or with `--toolchain-dir`. objdump
-listings need no binutils.
+listings need no binutils for Stage 1; Stage 2 always needs them (it assembles the
+flag-setting forms).
 
 ## Stage 1
 
@@ -82,14 +99,39 @@ python -m fault_prop.stage1.validate prog.s --fault 0x08000000 --trials 300
 python -m fault_prop.stage1.validate prog.s --fault 0x08000000 --init r0=5,r1=3 --flip 1
 ```
 
+## Stage 2
+
+```
+python -m fault_prop.stage1 examples/poly_tomsg/poly_tomsg_O3.dis --fault 0xe --noalias --json s1.json
+python -m fault_prop.stage2 s1.json --json s2.json --listing-out patched.dis
+python -m fault_prop.stage2 s1_a.json s1_b.json s1_c.json --json s2.json    # several faults
+python -m fault_prop.stage2.validate s2.json --trials 200
+```
+
+Input: one or more Stage-1 JSON files of the same listing, one per fault. Each
+candidate gets a decision: `CONVERT` (flag-safe, same size: patched in place),
+`REASSEMBLE` (flag-safe, but the s-form is longer: convert in the assembly
+source), `ALREADY` (sets flags already), `UNSAFE` (a new flag write reaches a
+reader; the reader is named), `UNAVAILABLE`, ... The converted program is lifted
+again and verified; the report lists the monitor points with the flags each fault
+may change there (Stage 1 rerun on the converted program) and the registers free
+right after each one. `--listing-out` writes the converted program as an objdump
+listing (Stage 1 reads it), `--patch-bin` patches a raw firmware image. The
+checker runs the original and the converted program in Unicorn and compares them
+instruction by instruction. Details and limitations: `src/fault_prop/stage2/README.md`.
+
 ## Tests
 
 ```
 .venv/bin/python -m pytest                       # all stages
 .venv/bin/python tests/stage1/test_static.py     # without pytest
 .venv/bin/python tests/stage1/test_concrete.py   # needs unicorn
+.venv/bin/python tests/stage2/test_static.py     # needs binutils
+.venv/bin/python tests/stage2/test_concrete.py   # needs binutils and unicorn
 ```
 
 A test case for stage 1 is a file in `tests/stage1/snippets/` whose header gives
-the CLI arguments and the expected result (format in `tests/stage1/cases.py`).
+the CLI arguments and the expected result (format in `tests/stage1/cases.py`); a
+Stage-2 case gives the Stage-1 runs and the expected decisions
+(`tests/stage2/cases.py`).
 A later stage goes into `src/fault_prop/stageN/` and `tests/stageN/`.
