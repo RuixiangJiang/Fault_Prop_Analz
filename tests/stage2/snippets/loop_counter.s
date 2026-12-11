@@ -1,6 +1,8 @@
 @ subs overwrites every flag before bne in the loop: the add in the loop converts
 @ stage1: --fault 0x08000000
 @ decision: 0x08000004 CONVERT
+@ decision: 0x08000002 ALREADY
+@ decision: 0x08000008 ALREADY
 
 ldr    r0, [r4]
 movs   r3, #4

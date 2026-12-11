@@ -1,4 +1,4 @@
-"""Step 2 - fault-free analysis and flag-liveness check of every candidate.
+"""Step 2 - fault-free analysis and flag-liveness check of every instruction to decide.
 
 A converted instruction must not change what the program does when no fault occurs.
 The flags it newly writes are therefore checked on the fault-free program: Stage 1's
@@ -60,7 +60,7 @@ def golden_analysis(lifted: list[Lifted], noalias: bool = False,
 
 def golden_conversion(res: SliceResult, cand_idx: list[int], scope: str,
                       region: tuple[int, int] | None) -> tuple[dict[int, dict], list[dict]]:
-    """Conversion verdict of every candidate on the fault-free program, and the flag
+    """Conversion verdict of instructions cand_idx on the fault-free program, and the flag
     table (effective_read / must_write / may_write / preserved per instruction)."""
     flags = flag_table(res)
     return conversion_check(res, flags, scope, region, candidates=cand_idx), flags

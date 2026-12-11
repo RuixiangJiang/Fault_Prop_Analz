@@ -2,7 +2,7 @@
 @ stage1: --fault 0x08000002
 @ decision: 0x08000004 UNSAFE
 @ expect: ZR is read by bne.n
-@ validate: INCONCLUSIVE
+@ decision: 0x08000000 ALREADY
 
 cmp    r5, #0
 ldr    r0, [r4]

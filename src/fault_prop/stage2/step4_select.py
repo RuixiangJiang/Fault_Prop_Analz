@@ -1,6 +1,13 @@
-"""Step 4 - decide per candidate, and check the selection as a whole.
+"""Step 4 - decide per instruction, and check the selection as a whole.
 
-Decision per Stage-1 candidate
+Every data-processing instruction of the protected region (the listing, without
+--region) gets a decision, whether a fault reaches it or not: all safe instructions
+are converted, so the converted program does not depend on the faults or on the
+monitor points Stage 4 picks (the flag-setting forms cost nothing at run time;
+monitoring them is a separate choice). --candidates-only restricts the decisions to
+the Stage-1 candidates of the given faults.
+
+Decisions
     ALREADY            sets flags already (adds, cmp, tst, ...): a monitor as it is
     CONVERT            flag-safe on the fault-free program, encoded and checked
                        (step 3), same size (or shorter plus a nop): patched in place
@@ -11,8 +18,6 @@ Decision per Stage-1 candidate
     UNAVAILABLE        no flag-setting form exists (mla, ubfx, addw #1665, ...)
     UNDECIDED          operands Stage 1 does not recognise
     ENCODING_MISMATCH  the assembled s-form differs from what Stage 1 stated (step 3)
-    NOT_OBSERVING      flag-safe, but no fault makes its flags differ (only with
-                       --observing-only)
 
 Why the safe ones can all be converted together
     Converting c is safe alone when no path from c reaches a reader of a flag c newly
@@ -62,6 +67,7 @@ class Decision:
     may: list[str] = field(default_factory=list)
     note: str = ""
     reasons: list[str] = field(default_factory=list)
+    s1_candidate: bool = False                                     # S1 candidate of a fault
     observed: dict[str, list[str]] = field(default_factory=dict)   # fault label -> flags
     propagated: list[str] = field(default_factory=list)            # fault labels
     stage1_verdicts: dict[str, str] = field(default_factory=dict)  # fault label -> verdict
@@ -135,18 +141,17 @@ def describe(res: SliceResult, v: dict) -> str:
     return f"{head} reaches {r.text} ({r.addr:#x})"
 
 
-def decide(inp: Stage1Input, res: SliceResult, conv: dict[int, dict], flags: list[dict],
-           enc: dict[int, Encoding], observing_only: bool = False
-           ) -> tuple[dict[int, Decision], list[str]]:
-    """Decision per candidate (keyed by instruction index), and the joint-check log."""
+def decide(inp: Stage1Input, res: SliceResult, ks: list[int], conv: dict[int, dict],
+           flags: list[dict], enc: dict[int, Encoding]) -> tuple[dict[int, Decision], list[str]]:
+    """Decision per instruction ks (keyed by index), and the joint-check log."""
     L = res.lifted
-    idx_of = {Lk.insn.addr: k for k, Lk in enumerate(L)}
+    cands = set(inp.candidates)
     out: dict[int, Decision] = {}
-    for a in inp.candidates:
-        k = idx_of[a]
+    for k in ks:
+        a = L[k].insn.addr
         info = s_form_info(L[k])
         d = Decision(k, a, L[k].insn.text, info["class"], "", old_bytes=L[k].insn.raw,
-                     note=info["note"])
+                     note=info["note"], s1_candidate=a in cands)
         if info["class"] == "already":
             fs = flag_semantics(L[k], res.env)
             d.must, d.may = fs["must_write"], fs["may_write"]
@@ -175,9 +180,7 @@ def decide(inp: Stage1Input, res: SliceResult, conv: dict[int, dict], flags: lis
         e = enc.get(k)
         if e is not None:
             d.s_form, d.new_bytes, d.fit = e.text, e.raw, e.fit
-        if observing_only and not d.observed:
-            d.decision = "NOT_OBSERVING"
-        elif e is None or not e.ok:
+        if e is None or not e.ok:
             d.decision = "ENCODING_MISMATCH"
             d.reasons = e.problems if e is not None else ["not encoded"]
         else:

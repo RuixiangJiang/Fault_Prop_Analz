@@ -3,6 +3,7 @@
 @ decision: 0x08000004 UNSAFE
 @ decision: 0x08000008 ALREADY
 @ expect: CY is read by bcs.n
+@ decision: 0x08000000 ALREADY
 
 cmp    r5, r6
 ldr    r0, [r4]

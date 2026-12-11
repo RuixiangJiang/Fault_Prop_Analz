@@ -105,20 +105,23 @@ python -m fault_prop.stage1.validate prog.s --fault 0x08000000 --init r0=5,r1=3 
 python -m fault_prop.stage1 examples/poly_tomsg/poly_tomsg_O3.dis --fault 0xe --noalias --json s1.json
 python -m fault_prop.stage2 s1.json --json s2.json --listing-out patched.dis
 python -m fault_prop.stage2 s1_a.json s1_b.json s1_c.json --json s2.json    # several faults
-python -m fault_prop.stage2.validate s2.json --trials 200
+python -m fault_prop.stage2.validate s2.json --trials 256
 ```
 
-Input: one or more Stage-1 JSON files of the same listing, one per fault. Each
-candidate gets a decision: `CONVERT` (flag-safe, same size: patched in place),
-`REASSEMBLE` (flag-safe, but the s-form is longer: convert in the assembly
-source), `ALREADY` (sets flags already), `UNSAFE` (a new flag write reaches a
-reader; the reader is named), `UNAVAILABLE`, ... The converted program is lifted
-again and verified; the report lists the monitor points with the flags each fault
-may change there (Stage 1 rerun on the converted program) and the registers free
-right after each one. `--listing-out` writes the converted program as an objdump
-listing (Stage 1 reads it), `--patch-bin` patches a raw firmware image. The
-checker runs the original and the converted program in Unicorn and compares them
-instruction by instruction. Details and limitations: `src/fault_prop/stage2/README.md`.
+Input: one or more Stage-1 JSON files of the same listing, one per fault; Stage 1
+is run again for every fault with the merged entry points. Every data-processing
+instruction of the region gets a decision, so the converted program does not depend
+on the faults: `CONVERT` (flag-safe, same size: patched in place), `REASSEMBLE`
+(flag-safe, but the s-form is longer: convert in the assembly source), `ALREADY`
+(sets flags already), `UNSAFE` (a new flag write reaches a reader; the reader is
+named), `UNAVAILABLE`, ... The converted program is lifted again and verified, and
+Stage 1 is run on it for every fault. The report lists the monitor points with the
+flags each fault may change there, the registers and flags free right after each
+one, and their IT-block position. `--listing-out` writes the converted program as an
+objdump listing (Stage 1 reads it), `--patch-bin` patches a raw firmware image. The
+checker runs the original and the converted program in Unicorn from every entry point
+and NZCV value and compares them instruction by instruction. Details and
+limitations: `src/fault_prop/stage2/README.md`.
 
 ## Tests
 

@@ -4,7 +4,7 @@
 @ decision: 0x08000002 CONVERT
 @ decision: 0x08000006 ALREADY
 @ decision: 0x08000008 CONVERT
-@ expect: mul.w r2, r2, r0: UNSAFE in Stage 1 for fault 0x8000000:data, SAFE here (other --scope/--region)
+@ json: d['scope'] == 'function' and d['faults'][0]['original']['S1_candidates'] == [0x08000002, 0x08000006, 0x08000008]
 
 ldr    r0, [r4]
 add.w  r1, r0, #1

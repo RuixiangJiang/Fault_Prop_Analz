@@ -6,10 +6,13 @@ snippets/*.s   one small program per file, with its expected Stage-2 result in a
     @ <what it shows>
     @ stage1: <stage-1 CLI arguments>        one Stage-1 run (and JSON) per line
     @ stage2: <stage-2 CLI arguments>        optional (--scope, --observing-only, ...)
-    @ decision: <address> <DECISION>         expected decision of a candidate (repeatable)
+    @ decision: <address> <DECISION>         expected decision (repeatable; every decided
+                                             instruction must be listed)
     @ expect: <text>                         must appear in the Stage-2 report (repeatable)
     @ json: <Python expression over d>       must hold for the Stage-2 JSON d (repeatable)
-    @ validate: PASS | INCONCLUSIVE | UNSUPPORTED   verdict of the Unicorn check (default PASS)
+    @ validate: <VERDICT> [checker args]     one run of the Unicorn checker and its verdict
+                                             (repeatable; default: one random run, PASS)
+    @ verdict: <text>                        must appear in the checker output (repeatable)
 """
 from __future__ import annotations
 
@@ -30,7 +33,8 @@ class Snippet:
     decision: dict[int, str] = field(default_factory=dict)
     expect: list[str] = field(default_factory=list)
     json: list[str] = field(default_factory=list)
-    validate: str = "PASS"
+    validate: list[tuple[str, list[str]]] = field(default_factory=list)
+    verdict: list[str] = field(default_factory=list)
 
 
 def load_snippet(path: Path) -> Snippet:
@@ -40,7 +44,8 @@ def load_snippet(path: Path) -> Snippet:
         if not line.startswith("@ "):
             continue
         key, sep, val = line[2:].partition(": ")
-        if not sep or key not in ("stage1", "stage2", "decision", "expect", "json", "validate"):
+        if not sep or key not in ("stage1", "stage2", "decision", "expect", "json", "validate",
+                                  "verdict"):
             if not s.desc:
                 s.desc = line[2:]
             continue
@@ -51,10 +56,13 @@ def load_snippet(path: Path) -> Snippet:
         elif key == "decision":
             a, d = val.split()
             s.decision[int(a, 16)] = d
-        elif key in ("expect", "json"):
+        elif key in ("expect", "json", "verdict"):
             getattr(s, key).append(val)
         elif key == "validate":
-            s.validate = val.strip()
+            verdict, *args = val.split()
+            s.validate.append((verdict, args))
+    if not s.validate:
+        s.validate = [("PASS", [])]
     return s
 
 

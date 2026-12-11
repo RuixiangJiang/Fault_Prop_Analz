@@ -3,7 +3,7 @@
 @ stage1: --fault 0x08000002 --noalias
 @ decision: 0x08000004 CONVERT
 @ decision: 0x08000008 CONVERT
-@ json: [c['propagated'] for c in d['candidates']] == [['0x8000000:data:noalias'], ['0x8000000:data:noalias', '0x8000002:data:noalias']]
+@ json: [c['propagated'] for c in d['decisions']] == [['0x8000000:data:noalias'], ['0x8000000:data:noalias', '0x8000002:data:noalias']]
 @ json: sorted(d['monitors'][1]['observed']) == ['0x8000000:data:noalias', '0x8000002:data:noalias']
 
 ldr    r0, [r4]

@@ -2,7 +2,8 @@
 @ stage1: --fault 0x08000002
 @ decision: 0x08000004 UNSAFE
 @ expect: CY is read by adc.w r5, r5, #0 (0x8000008)
-@ validate: INCONCLUSIVE
+@ decision: 0x08000000 ALREADY
+@ decision: 0x08000008 CONVERT
 
 adds   r2, r2, r3
 ldr    r0, [r4]

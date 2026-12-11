@@ -3,10 +3,12 @@
     python -m pytest tests/stage2            (or: python tests/stage2/test_concrete.py)
 
 Every snippet is run through Stage 1 and Stage 2, then the differential checker runs
-the original and the patched program from random states (verdict as in the header,
-PASS by default). The checker itself is tested on wrong patches: a conversion whose
-flags reach a branch, one whose flags leave the region, and a live register listed
-as free must each be found. Needs unicorn and arm-none-eabi binutils.
+the original and the patched program (verdicts and output as in the header: random
+states by default, chosen states with --init/--mem, --nzcv). The checker itself is
+tested on wrong patches: a conversion whose flags reach a branch (a different next
+instruction, or only a different exit address), one whose flags leave the region,
+and a live register or a live flag listed as free must each be found. Needs unicorn
+and arm-none-eabi binutils.
 """
 from __future__ import annotations
 
@@ -42,16 +44,34 @@ def need():
         raise unittest.SkipTest("arm-none-eabi binutils not found")
 
 
+def run_checker(d: dict, args: list[str]) -> tuple[int, str]:
+    """python -m fault_prop.stage2.validate on a Stage-2 result, in-process."""
+    import json
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "s2.json")
+        json.dump(d, open(path, "w"))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = validate.main([path, "--trials", "40", "--seed", "7"] + args)
+    return rc, buf.getvalue()
+
+
 def _snippet_test(name):
     def t():
         need()
         s = SNIPPETS[name]
         rc, _, d, _ = pipeline(s.path, s.stage1, s.stage2)
         assert rc == 0
-        r, _ = validate.check(d, trials=40, seed=7)
-        assert r.verdict == s.validate, f"{name}: {r.verdict_line()}"
+        outputs = []
+        for verdict, args in s.validate:
+            _, out = run_checker(d, args)
+            last = out.strip().splitlines()[-1]
+            assert last.startswith(verdict + ":"), f"{name} {args}: {last}"
+            outputs.append(out)
+        for text in s.verdict:
+            assert any(text in o for o in outputs), f"{name}: checker output lacks {text!r}"
     t.__name__ = f"test_validate_{name}"
-    t.__doc__ = f"Unicorn check of snippet {name}: {SNIPPETS[name].validate}"
+    t.__doc__ = f"Unicorn check of snippet {name}: " + "; ".join(v for v, _ in SNIPPETS[name].validate)
     return t
 
 
@@ -77,10 +97,23 @@ def test_checker_finds_flags_reaching_a_branch():
     s = SNIPPETS["unsafe_branch_reader"]
     _, _, d, _ = pipeline(s.path, s.stage1)
     bad = _force(d, 0x08000004, "10f10101")                # adds.w r1, r0, #1
-    r, _ = validate.check(bad, init={"r5": 0, "r4": RAM}, mem_words={RAM: 5})
+    r, _ = validate.check(bad, init={"r5": 0, "r4": RAM}, mem_words={RAM: 5}, nzcv=[0])
     assert r.verdict == "MISMATCH" and "original runs" in r.first, r.verdict_line()
     r, _ = validate.check(bad, trials=60, seed=3)           # random states find it too
     assert r.verdict == "MISMATCH", r.verdict_line()
+
+
+def test_checker_finds_different_exit_address():
+    """adds.w forced in place of the UNSAFE add.w of exit_address: both runs execute the
+    same four instructions and leave normally, one by falling off the end, one by bne
+    to 0x08000080. Only the exit address differs."""
+    need()
+    s = SNIPPETS["exit_address"]
+    _, _, d, _ = pipeline(s.path, s.stage1)
+    bad = _force(d, 0x08000004, "10f10101")                # adds.w r1, r0, #1
+    r, _ = validate.check(bad, init={"r5": 0, "r4": RAM}, mem_words={RAM: 5}, nzcv=[0])
+    assert r.verdict == "MISMATCH" and "exit address differs: 0x800000a vs 0x8000080" in r.first, \
+        r.verdict_line()
 
 
 def test_checker_finds_flags_leaving_the_region():
@@ -111,7 +144,21 @@ def test_checker_finds_live_register_listed_as_free():
     bad = copy.deepcopy(d)
     bad["monitors"][0]["free_regs_after"] = ["r4"]
     r, _ = validate.check(bad, trials=20, seed=3)
-    assert r.verdict == "MISMATCH" and "free registers overwritten" in r.first, r.verdict_line()
+    assert r.verdict == "MISMATCH" and "free registers and flags overwritten" in r.first, \
+        r.verdict_line()
+
+
+def test_checker_finds_live_flag_listed_as_free():
+    """C listed as free after adds (bcs reads it): the run with the free flags
+    overwritten takes the other branch in some state."""
+    need()
+    s = SNIPPETS["flag_liveness"]
+    _, _, d, _ = pipeline(s.path, s.stage1)
+    bad = copy.deepcopy(d)
+    bad["monitors"][0]["free_flags_after"] = ["NG", "ZR", "CY", "OV"]
+    r, _ = validate.check(bad, trials=40, seed=3)
+    assert r.verdict == "MISMATCH" and "free registers and flags overwritten" in r.first, \
+        r.verdict_line()
 
 
 def test_validate_poly_tomsg():
@@ -119,13 +166,15 @@ def test_validate_poly_tomsg():
     random states (every converted instruction executed), also with the free
     registers overwritten after every monitor point."""
     need()
-    for f, fault, noalias, trials in (("poly_tomsg_O0.dis", "0x2a", True, 15),
+    for f, fault, noalias, trials in (("poly_tomsg_O0.dis", "0x2a", True, 16),
                                       ("poly_tomsg_O3.dis", "0xe", True, 40),
                                       ("poly_tomsg_O3.dis", "0xe", False, 40)):
         _, _, d, _ = pipeline(EXAMPLES / f, [["--fault", fault] + (["--noalias"] if noalias else [])])
         r, p = validate.check(d, trials=trials, seed=11)
         assert r.verdict == "PASS", f"{f}: {r.verdict_line()}"
-        assert r.covered == p.patched_addrs and r.clobbers > 0, f"{f}: coverage {r.summary(p)}"
+        assert r.covered == p.patched_addrs and r.monitored == set(p.monitors), \
+            f"{f}: coverage {r.summary(p)}"
+        assert r.partial == 0 and r.nzcv == set(range(16))
 
 
 def test_validate_cli():

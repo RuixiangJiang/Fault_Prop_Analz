@@ -10,68 +10,67 @@ from __future__ import annotations
 
 import argparse
 import sys
-from dataclasses import dataclass
 
 from ..stage1.step1_listing import ListingError
 from ..stage1.step2_lift import lift
-from .step1_load import Stage1Input, Stage2Error, load_stage1
+from ..stage1.step6_report import classify_mnemonic
+from .step1_load import Stage2Error, load_stage1, rerun_stage1
 from .step2_golden import golden_analysis, golden_conversion
 from .step3_encode import encode_s_forms, have_gnu_as
-from .step4_select import Decision, decide
-from .step5_patch import Patched, patch_and_verify
+from .step4_select import decide
+from .step5_patch import patch_and_verify
 from .step6_monitor import Monitor, monitors
-from .step7_report import apply_to_bin, listing_text, patch_list, print_report, to_json
-
-
-@dataclass
-class Stage2Result:
-    inp: Stage1Input
-    decisions: dict[int, Decision]
-    joint_log: list[str]
-    patched: Patched
-    monitors: list[Monitor]
-    notes: list[str]
-    differ: list[str]
+from .step7_report import (Stage2Result, apply_to_bin, listing_text, patch_list, print_report,
+                           to_json)
 
 
 def analyse(paths: list[str], scope: str | None = None, region: tuple[int, int] | None = None,
             region_given: bool = False, entries: tuple[int, ...] = (),
-            observing_only: bool = False, tool_dir: str | None = None) -> Stage2Result:
+            candidates_only: bool = False, tool_dir: str | None = None) -> Stage2Result:
     inp = load_stage1(paths, scope, region, entries, region_given)              # step 1
     lifted = lift(inp.insns)
     if inp.region is not None:
         addrs = {L.insn.addr for L in lifted}
         if inp.region[0] not in addrs or inp.region[1] not in addrs:
             raise Stage2Error("--region: both ends must be instruction addresses")
+    if not have_gnu_as(tool_dir):
+        raise Stage2Error("Stage 2 assembles the s-forms with GNU binutils (arm-none-eabi-as, "
+                          "-ld, -objdump); not found. Pass their directory with --toolchain-dir "
+                          "or set ARM_TOOLCHAIN_BIN")
+    notes = rerun_stage1(inp, lifted, tool_dir)
     res = golden_analysis(lifted, inp.noalias, inp.entries)                     # step 2
-    idx = {L.insn.addr: k for k, L in enumerate(lifted)}
-    cand = [idx[a] for a in inp.candidates]
-    conv, flags = golden_conversion(res, cand, inp.scope, inp.region)
+    entry_points = sorted(lifted[res.cfg.blocks[b][0]].insn.addr for b in res.cfg.entry_blocks)
+    if candidates_only:
+        cset = set(inp.candidates)
+        ks = [k for k, L in enumerate(lifted) if L.insn.addr in cset]
+    else:
+        r = inp.region
+        ks = [k for k, L in enumerate(lifted) if classify_mnemonic(L.insn.mnem)["arith"]
+              and (r is None or r[0] <= L.insn.addr <= r[1])]
+    conv, flags = golden_conversion(res, ks, inp.scope, inp.region)
     differ = []
-    for k in cand:
+    for k in ks:
         if k not in conv:
             continue
         for f in inp.faults:
             v = f.verdicts.get(lifted[k].insn.addr)
             if v is not None and v != conv[k]["verdict"]:
-                why = ("other --scope/--region" if (f.scope, f.region) != (inp.scope, inp.region)
-                       else "other alias model" if f.noalias != inp.noalias
-                       else "fault-induced control flow")
+                why = "other alias model" if f.noalias != inp.noalias else "fault-induced control flow"
                 differ.append(f"{lifted[k].insn.addr:#010x}  {lifted[k].insn.text}: {v} in "
                               f"Stage 1 for fault {f.label}, {conv[k]['verdict']} here ({why})")
-    if not have_gnu_as(tool_dir):
-        raise Stage2Error("Stage 2 assembles the s-forms with GNU binutils (arm-none-eabi-as, "
-                          "-ld, -objdump); not found. Pass their directory with --toolchain-dir "
-                          "or set ARM_TOOLCHAIN_BIN")
-    enc = encode_s_forms(lifted, [k for k in cand if conv.get(k, {}).get("verdict") == "SAFE"],
+    enc = encode_s_forms(lifted, [k for k in ks if conv.get(k, {}).get("verdict") == "SAFE"],
                          tool_dir)                                              # step 3
-    decisions, joint_log = decide(inp, res, conv, flags, enc, observing_only)   # step 4
+    decisions, joint_log = decide(inp, res, ks, conv, flags, enc)               # step 4
     patched = patch_and_verify(res, decisions, enc, inp.scope, inp.region,     # step 5
                                inp.noalias, inp.entries)
-    mons, notes = ([], ["monitor points skipped: the patched program failed verification"])
+    mons: list[Monitor] = []
     if patched.ok:
-        mons, notes = monitors(inp, decisions, patched.lifted, patched.res, tool_dir)  # step 6
-    return Stage2Result(inp, decisions, joint_log, patched, mons, notes, differ)
+        mons, more = monitors(inp, decisions, patched, tool_dir)               # step 6
+        notes += more
+    else:
+        notes.append("monitor points skipped: the patched program failed verification")
+    return Stage2Result(inp, decisions, joint_log, patched, mons, notes, differ, entry_points,
+                        candidates_only)
 
 
 def main(argv=None) -> int:
@@ -87,8 +86,10 @@ def main(argv=None) -> int:
     ap.add_argument("--entry", type=lambda s: int(s, 16), action="append", default=[],
                     metavar="ADDR", help="extra entry point (hex), as given to Stage 1; "
                     "needed only for files from a Stage 1 that did not record it")
-    ap.add_argument("--observing-only", action="store_true",
-                    help="convert only candidates whose flags some fault makes differ")
+    ap.add_argument("--candidates-only", action="store_true",
+                    help="decide only the Stage-1 candidates of the given faults (default: every "
+                         "data-processing instruction of the region, so the converted program "
+                         "does not depend on the faults)")
     ap.add_argument("--json", metavar="PATH", help="write the full result for Stage 3")
     ap.add_argument("--listing-out", metavar="PATH",
                     help="write the patched program as an objdump -d listing")
@@ -113,13 +114,13 @@ def main(argv=None) -> int:
         return 2
     try:
         r = analyse(a.stage1_json, a.scope, region, bool(a.region), tuple(a.entry),
-                    a.observing_only, a.toolchain_dir)
+                    a.candidates_only, a.toolchain_dir)
     except (Stage2Error, ListingError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    print_report(r.inp, r.decisions, r.joint_log, r.patched, r.monitors, r.notes, r.differ)
+    print_report(r)
     if a.json:
-        to_json(a.json, r.inp, r.decisions, r.joint_log, r.patched, r.monitors, r.notes, r.differ)
+        to_json(a.json, r)
         print(f"\nwrote {a.json}")
     if a.listing_out and r.patched.ok:
         with open(a.listing_out, "w") as fh:
@@ -128,7 +129,7 @@ def main(argv=None) -> int:
     if a.patch_bin and r.patched.ok:
         try:
             data = open(a.patch_bin, "rb").read()
-            out = apply_to_bin(data, a.bin_base, patch_list(r.decisions))
+            out = apply_to_bin(data, a.bin_base, r.inp.insns, patch_list(r.decisions))
         except (OSError, ValueError) as e:
             print(f"error: --patch-bin: {e}", file=sys.stderr)
             return 2

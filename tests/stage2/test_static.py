@@ -4,10 +4,10 @@
 
 Every snippet in tests/stage2/snippets is run through Stage 1 (one JSON per
 '@ stage1:' line) and the Stage-2 CLI, and checked against its header (decision of
-every candidate, report text, JSON). The other tests check single parts: the
-reaching-definitions check against Stage 1's conversion check on every Stage-1
+every decided instruction, report text, JSON). The other tests check single parts:
+the reaching-definitions check against Stage 1's conversion check on every Stage-1
 snippet, the s-form encodings, the patched listing, the .bin patcher, the input
-checks, and the poly_tomsg example. Everything here needs arm-none-eabi binutils
+checks and the Stage-1 rerun, and the poly_tomsg example. Everything here needs arm-none-eabi binutils
 (Stage 2 assembles the s-forms) and is skipped without them.
 """
 from __future__ import annotations
@@ -80,7 +80,7 @@ def _snippet_test(name):
         s = SNIPPETS[name]
         rc, report, d, listing = pipeline(s.path, s.stage1, s.stage2)
         assert rc == 0, f"{name}: exit code {rc}\n{report}"
-        got = {c["addr"]: c["decision"] for c in d["candidates"]}
+        got = {c["addr"]: c["decision"] for c in d["decisions"]}
         assert got == s.decision, (f"{name}: decisions "
                                    + ", ".join(f"{a:#x} {v}" for a, v in sorted(got.items()))
                                    + "; expected "
@@ -241,21 +241,40 @@ def test_listing_roundtrip_keeps_functions():
 
 
 def test_apply_to_bin():
-    """Patches go into a raw image at the right offset; a wrong base or image is refused."""
+    """Patches go into a raw image at the right offset; a wrong base is refused, and so
+    is an image that differs from the analysed program anywhere, not only at the
+    patched addresses: with the cmp replaced by a nop, the add's flags would reach
+    beq."""
     need_binutils()
-    s = SNIPPETS["mul_pad"]
-    rc, _, d, _ = pipeline(s.path, s.stage1)
-    image = b"\xff" * 16 + b"".join(bytes.fromhex(i["bytes"]) for i in d["instructions"])
+    from fault_prop.stage2.step1_load import rebuild_insns
+    src = ("ldr r0, [r4]\nadd.w r1, r0, #1\ncmp r5, #0\nbeq.n done\nmov.w r2, #1\n"
+           "done:\nnop\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "prog.s")
+        open(path, "w").write(src)
+        rc, _, d, _ = pipeline(path, [["--fault", "0x08000000"]])
+    assert rc == 0 and d["patches"][0]["addr"] == 0x08000002
+    insns = rebuild_insns(d["instructions"])
+    image = b"\xff" * 16 + b"".join(i.raw for i in insns)
     base = 0x08000000 - 16
-    out = apply_to_bin(image, base, d["patches"])
+    out = apply_to_bin(image, base, insns, d["patches"])
     want = b"\xff" * 16 + b"".join(bytes.fromhex(i["bytes"]) for i in d["patched_instructions"])
     assert out == want
     for bad_base in (base + 2, base - 0x1000):
         try:
-            apply_to_bin(image, bad_base, d["patches"])
+            apply_to_bin(image, bad_base, insns, d["patches"])
         except ValueError:
             continue
         raise AssertionError(f"base {bad_base:#x} accepted")
+    cmp = next(i for i in insns if i.mnem == "cmp")
+    other = bytearray(image)
+    other[cmp.addr - base:cmp.end - base] = bytes.fromhex("00bf")     # cmp -> nop
+    try:
+        apply_to_bin(bytes(other), base, insns, d["patches"])
+    except ValueError as e:
+        assert f"{cmp.addr:#010x}" in str(e), e
+    else:
+        raise AssertionError("image with the cmp replaced by a nop accepted")
 
 
 def test_input_checks():
@@ -290,24 +309,30 @@ def test_input_checks():
             assert cli2.main([a, "--patch-bin", s2]) == 2       # --bin-out missing
 
 
-POLY = [  # listing, fault, --noalias, expected decision counts
-    ("poly_tomsg_O0.dis", "0x2a", True, {"CONVERT": 4, "ALREADY": 8, "UNAVAILABLE": 3}),
-    ("poly_tomsg_O3.dis", "0xe", True, {"CONVERT": 10, "ALREADY": 1, "UNAVAILABLE": 2}),
-    ("poly_tomsg_O3.dis", "0xe", False, {"CONVERT": 52, "ALREADY": 5, "UNAVAILABLE": 9}),
+POLY = [  # listing, fault, --noalias, expected decision counts, S1 candidates
+    ("poly_tomsg_O0.dis", "0x2a", True,
+     {"CONVERT": 8, "REASSEMBLE": 2, "ALREADY": 17, "UNAVAILABLE": 4}, 15),
+    ("poly_tomsg_O3.dis", "0xe", True, {"CONVERT": 52, "ALREADY": 5, "UNAVAILABLE": 9}, 13),
+    ("poly_tomsg_O3.dis", "0xe", False, {"CONVERT": 52, "ALREADY": 5, "UNAVAILABLE": 9}, 66),
 ]
 
 
 def test_poly_tomsg():
-    """The paper example: decision counts at the glitched load, the patched program
-    passes every static check, every converted instruction keeps its size."""
+    """The paper example: every data-processing instruction is decided (the result does
+    not depend on the fault or the alias model, only the S1 candidates do); the
+    patched program passes every static check; every in-place conversion keeps its
+    size; the fault affects the same instructions in both programs."""
     need_binutils()
-    for f, fault, noalias, want in POLY:
+    for f, fault, noalias, want, ncand in POLY:
         rc, report, d, _ = pipeline(EXAMPLES / f, [["--fault", fault] + (["--noalias"] if noalias else [])])
         got = {k: v for k, v in d["summary"].items() if v}
         assert rc == 0 and got == want, f"{f} {fault} noalias={noalias}: {got}"
+        assert sum(c["s1_candidate"] for c in d["decisions"]) == ncand
         assert d["verification"]["ok"] and not d["verification"]["joint"]
         assert all(len(p["old_bytes"]) == len(p["new_bytes"]) for p in d["patches"])
         assert len(d["monitors"]) == want["CONVERT"] + want["ALREADY"]
+        flt = d["faults"][0]
+        assert flt["original"]["affected"] == flt["patched"]["affected"]
 
 
 def test_poly_tomsg_o3_merged_faults():
@@ -318,11 +343,25 @@ def test_poly_tomsg_o3_merged_faults():
     loads = [f"{i.addr:#x}" for i in insns if i.mnem.startswith("ldrsh")]
     rc, _, d, _ = pipeline(EXAMPLES / "poly_tomsg_O3.dis", [["--fault", a, "--noalias"] for a in loads])
     assert rc == 0 and len(d["faults"]) == len(loads) == 8
-    conv = [c for c in d["candidates"] if c["decision"] == "CONVERT"]
-    assert d["verification"]["ok"] and len(conv) >= 10
-    assert all(c["propagated"] for c in d["candidates"])
+    conv = [c for c in d["decisions"] if c["decision"] == "CONVERT"]
+    assert d["verification"]["ok"] and len(conv) == 52
+    cands = [c for c in d["decisions"] if c["s1_candidate"]]
+    assert len(cands) == 61
     for m in d["monitors"]:
         assert set(m["observed"]) <= {f["label"] for f in d["faults"]}
+
+
+def test_stage1_rerun_matches_files():
+    """With the same entry points, Stage 2's rerun of Stage 1 gives the candidates of
+    the file (no note); a file made without the --entry another file used gets the
+    candidates of the merged entry points."""
+    need_binutils()
+    with tempfile.TemporaryDirectory() as tmp:
+        a = os.path.join(tmp, "a.json")
+        stage1_json(EXAMPLES / "poly_tomsg_O3.dis", ["--fault", "0xe", "--noalias"], a)
+        r = cli2.analyse([a])
+        assert sorted(r.inp.faults[0].candidates) == sorted(r.inp.faults[0].file_candidates[a])
+        assert not [n for n in r.notes if "candidate(s)" in n]
 
 
 if __name__ == "__main__":
