@@ -5,7 +5,8 @@ one per fault, all for the same listing. A JSON holds the whole program (address
 bytes, text, function of every instruction), so Stage 2 needs no listing.
 
 Checks and merge rules
-    program   every file must list the same instructions (address and bytes)
+    program   every file must list the same instructions (address, bytes and function
+              symbol: the symbols are entry points of the CFG)
     scope     every file must have the same --scope and --region, or Stage 2 is given
               them on its command line (they decide flag liveness)
     alias     --noalias is used for the fault-free analysis only if every file used
@@ -127,14 +128,20 @@ def load_stage1(paths: list[str], scope: str | None = None,
         docs.append((p, d))
 
     p0, d0 = docs[0]
-    prog = [(r["addr"], r["bytes"]) for r in d0["instructions"]]
+    # the function symbols belong to the program: they are entry points of the CFG
+    prog = [(r["addr"], r["bytes"], r.get("func")) for r in d0["instructions"]]
     warnings: list[str] = []
     for p, d in docs[1:]:
-        other = [(r["addr"], r["bytes"]) for r in d["instructions"]]
+        other = [(r["addr"], r["bytes"], r.get("func")) for r in d["instructions"]]
         if other != prog:
-            diff = next((a for a, b in zip(prog, other) if a != b), None)
-            where = f" (first difference at {diff[0]:#x})" if diff else \
-                f" ({len(prog)} vs {len(other)} instructions)"
+            diff = next(((a, b) for a, b in zip(prog, other) if a != b), None)
+            if diff is None:
+                where = f" ({len(prog)} vs {len(other)} instructions)"
+            elif diff[0][:2] == diff[1][:2]:
+                where = (f" (function symbol at {diff[0][0]:#x}: {diff[1][2]!r} in {p}, "
+                         f"{diff[0][2]!r} in {p0})")
+            else:
+                where = f" (first difference at {diff[0][0]:#x})"
             raise Stage2Error(f"{p} and {p0} describe different programs{where}")
 
     if scope is None:

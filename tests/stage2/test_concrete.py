@@ -161,6 +161,26 @@ def test_checker_finds_live_flag_listed_as_free():
         r.verdict_line()
 
 
+def test_checker_refuses_unverified_result():
+    """A Stage-2 result whose static verification failed is not run: check() raises,
+    the command exits with 2."""
+    need()
+    s = SNIPPETS["convert_basic"]
+    _, _, d, _ = pipeline(s.path, s.stage1)
+    bad = copy.deepcopy(d)
+    bad["verification"] = {"joint": [], "patched": ["0x8000002: made-up problem"], "ok": False}
+    try:
+        validate.check(bad, trials=4)
+    except ValueError as e:
+        assert "failed its static verification" in str(e) and "made-up problem" in str(e), e
+    else:
+        raise AssertionError("unverified result checked")
+    import contextlib
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        rc, _ = run_checker(bad, [])
+    assert rc == 2 and "failed its static verification" in err.getvalue()
+
+
 def test_validate_poly_tomsg():
     """The paper example at the glitched load: original and patched program agree on
     random states (every converted instruction executed), also with the free

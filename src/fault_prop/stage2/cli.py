@@ -121,7 +121,8 @@ def main(argv=None) -> int:
     print_report(r)
     if a.json:
         to_json(a.json, r)
-        print(f"\nwrote {a.json}")
+        print(f"\nwrote {a.json}" + ("" if r.patched.ok else
+                                     " (it records the failed verification: the checker refuses it)"))
     if a.listing_out and r.patched.ok:
         with open(a.listing_out, "w") as fh:
             fh.write(listing_text(r.patched.insns, a.listing_out))

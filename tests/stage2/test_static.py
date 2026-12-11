@@ -244,7 +244,8 @@ def test_apply_to_bin():
     """Patches go into a raw image at the right offset; a wrong base is refused, and so
     is an image that differs from the analysed program anywhere, not only at the
     patched addresses: with the cmp replaced by a nop, the add's flags would reach
-    beq."""
+    beq. A patch must replace one whole instruction with as many bytes (a longer one
+    would overwrite the next instruction), once."""
     need_binutils()
     from fault_prop.stage2.step1_load import rebuild_insns
     src = ("ldr r0, [r4]\nadd.w r1, r0, #1\ncmp r5, #0\nbeq.n done\nmov.w r2, #1\n"
@@ -266,6 +267,22 @@ def test_apply_to_bin():
         except ValueError:
             continue
         raise AssertionError(f"base {bad_base:#x} accepted")
+    p0 = d["patches"][0]
+    for bad, text in (({**p0, "new_bytes": p0["new_bytes"] + "00bf"}, "new bytes for 4 old"),
+                      ({**p0, "addr": p0["addr"] + 2}, "not an instruction"),
+                      ({**p0, "old_bytes": "00bf00bf"}, "not an instruction")):
+        try:
+            apply_to_bin(image, base, insns, [bad])
+        except ValueError as e:
+            assert text in str(e), e
+        else:
+            raise AssertionError(f"patch {bad} accepted")
+    try:
+        apply_to_bin(image, base, insns, [p0, p0])
+    except ValueError as e:
+        assert "two patches" in str(e), e
+    else:
+        raise AssertionError("two patches at one address accepted")
     cmp = next(i for i in insns if i.mnem == "cmp")
     other = bytearray(image)
     other[cmp.addr - base:cmp.end - base] = bytes.fromhex("00bf")     # cmp -> nop
@@ -278,8 +295,9 @@ def test_apply_to_bin():
 
 
 def test_input_checks():
-    """Files of different programs are refused; different --scope must be overridden;
-    a Stage-2 or other JSON is not taken as Stage-1 input; --entry is recorded."""
+    """Files of different programs are refused (bytes, or function symbols, which are
+    entry points); different --scope must be overridden; a Stage-2 or other JSON is
+    not taken as Stage-1 input; --entry is recorded."""
     need_binutils()
     with tempfile.TemporaryDirectory() as d:
         a, b, c, e = (os.path.join(d, n) for n in ("a.json", "b.json", "c.json", "e.json"))
@@ -295,6 +313,16 @@ def test_input_checks():
             else:
                 raise AssertionError(f"{paths} accepted")
         assert load_stage1([a, c], scope="function").scope == "function"
+        f = os.path.join(d, "f.json")                   # same bytes, another function symbol
+        doc = json.load(open(a))
+        doc["instructions"][1]["func"] = "helper"
+        json.dump(doc, open(f, "w"))
+        try:
+            load_stage1([a, f])
+        except Stage2Error as err:
+            assert "function symbol at 0x8000002: 'helper'" in str(err), err
+        else:
+            raise AssertionError("files with different function symbols accepted")
         assert json.load(open(e))["entries"] == [0x08000006]
         assert load_stage1([a, e]).entries == (0x08000006,)
         s2 = os.path.join(d, "s2.json")

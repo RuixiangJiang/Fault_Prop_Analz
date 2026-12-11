@@ -118,7 +118,8 @@ python -m fault_prop.stage2 s1_e.json s1_2a.json --json s2.json --listing-out pa
 A Stage-1 JSON holds the whole program (address, bytes, text and function of every
 instruction), so Stage 2 needs no listing. Merge rules:
 
-- **Program**: every file must list the same instructions (address and bytes).
+- **Program**: every file must list the same instructions (address, bytes and
+  function symbol; the symbols are entry points of the CFG).
 - **Scope and region**: every file must have the same `--scope` and `--region`,
   or Stage 2 is given them (`--scope`, `--region`), which also overrides them.
 - **Alias model**: the fault-free analysis uses `--noalias` only if every file
@@ -215,7 +216,9 @@ of the original listing (literal pools) are not in it. `--patch-bin` writes the
 in-place patches into a raw image (`arm-none-eabi-objcopy -O binary fw.elf fw.bin`)
 after checking that *every* instruction of the analysed program is in the image with
 its original bytes: the conversions are safe for that program only (with the `cmp`
-before a `beq` replaced by a `nop`, an add's flags would reach the `beq`).
+before a `beq` replaced by a `nop`, an add's flags would reach the `beq`). Each patch
+must replace one whole instruction with the same number of bytes, so no other
+instruction is overwritten or moved.
 
 ## 4. Validation
 
@@ -231,8 +234,9 @@ Each state runs three times:
 2. patched program: same instruction sequence (inserted `nop`s skipped), same
    registers after every instruction (all but NZCV), same stored bytes, same end
    (status, exit address, registers, memory); with `--scope region`, also the same
-   flags wherever control leaves the region, except by a return to the caller (the
-   flags are dead there, as in the static check);
+   flags wherever control leaves the region, except by a return to the caller (a jump
+   to the value `lr` had at entry, `--init lr=...` or the checker's own; the flags are
+   dead there, as in the static check);
 3. patched program with the free registers and free flags overwritten by random
    values right after every monitor point (what inserted `mrs`/`tst` instructions
    would do): same instruction sequence, stored bytes, exit address, memory,
@@ -245,6 +249,9 @@ are random. A chosen state (`--init`, `--mem`) runs from every entry point with 
 NZCV values; `--entry` and `--nzcv` (0-15, or the set flags such as `C`, `NZ`,
 `none`) narrow that. External calls run the stub `adds r1, r1, r0 ; bx lr`, which
 writes all four flags (the AAPCS rule the analysis assumes).
+
+A Stage-2 result whose static verification failed (`verification.ok` is false) is
+refused (exit code 2): its patched program is not the one Stage 2 vouches for.
 
 A trial is *completed* when the original run leaves the program normally, *partial*
 when it raises an exception or hits the step limit; a partial trial compares the

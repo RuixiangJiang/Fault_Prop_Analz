@@ -70,8 +70,10 @@ def apply_to_bin(data: bytes, base: int, insns: list[Insn], patches: list[dict])
     """Write the patches into a raw image loaded at base. Every instruction of the
     analysed program must be in the image with its original bytes, not only the
     patched ones: the conversions are safe for that program (a cmp replaced by a nop
-    elsewhere can make an add's flags reach a branch). Data words of the listing
-    (literal pools) are not in the analysed program and are not checked."""
+    elsewhere can make an add's flags reach a branch). Each patch must replace one
+    whole instruction of that program with the same number of bytes, so that no
+    other instruction is overwritten or moved. Data words of the listing (literal
+    pools) are not in the analysed program and are not checked."""
     buf = bytearray(data)
     end = base + len(buf)
     for i in insns:
@@ -83,12 +85,23 @@ def apply_to_bin(data: bytes, base: int, insns: list[Insn], patches: list[dict])
             raise ValueError(f"{i.addr:#010x}: image has {got.hex()}, the analysed program "
                              f"{i.raw.hex()} ({i.text}); wrong --bin-base, or the image is not "
                              "the analysed program")
+    by_addr = {i.addr: i for i in insns}
+    done: set[int] = set()
     for p in patches:
-        off = p["addr"] - base
+        a = p["addr"]
         old, new = bytes.fromhex(p["old_bytes"]), bytes.fromhex(p["new_bytes"])
-        if bytes(buf[off:off + len(old)]) != old:
-            raise ValueError(f"{p['addr_hex']}: image has {buf[off:off + len(old)].hex()}, "
-                             f"patch expects {old.hex()}")
+        i = by_addr.get(a)
+        if i is None or old != i.raw:
+            raise ValueError(f"patch at {a:#010x}: its old bytes {old.hex()} are not an "
+                             "instruction of the analysed program")
+        if len(new) != len(old):
+            raise ValueError(f"patch at {a:#010x}: {len(new)} new bytes for {len(old)} old "
+                             "ones; an in-place patch keeps every address (a longer s-form "
+                             "needs reassembly)")
+        if a in done:
+            raise ValueError(f"two patches at {a:#010x}")
+        done.add(a)
+        off = a - base
         buf[off:off + len(new)] = new
     return bytes(buf)
 

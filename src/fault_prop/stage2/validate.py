@@ -10,7 +10,8 @@ without a fault, and checks two claims:
                reader would show up as a different branch, a different IT-predicated
                execution, or a different register (adc, mrs). With --scope region,
                the flags must also be equal wherever control leaves the region, except
-               by a return to the caller (the flags are dead there, AAPCS).
+               by a return to the caller (a jump to lr's value at entry: the flags are
+               dead there, AAPCS).
   free regs    a third run of the patched program overwrites, right after every
   and flags    monitor point, the registers and the flags Stage 2 lists as free there
                with random values (what inserted mrs / tst instructions would do). The
@@ -41,6 +42,9 @@ Trials
 Coverage (patched instructions and monitor points that ran) is reported separately
 for completed and partial trials. Code after the point where a partial run stopped is
 not checked by that trial.
+
+A Stage-2 result whose static verification failed (verification.ok false) is not
+checked: fix Stage 2 first.
 
 Verdict
     PASS          no difference, and the completed trials ran some patched instruction
@@ -104,6 +108,7 @@ class Trace:
     ram: bytes
     clobbered: set = field(default_factory=set)     # monitor points whose free state was overwritten
     overwrites: int = 0                              # number of overwrites
+    ret: int = NEVER                                 # return address of the caller (lr at entry)
 
 
 def watch_list(insns) -> dict[int, list]:
@@ -155,6 +160,7 @@ def run(insns, start: int, init_regs: dict, init_ram: bytes, nzcv: int = 0,
         uc.reg_write(REGS[n], v)
     if "lr" not in init_regs:
         uc.reg_write(A.UC_ARM_REG_LR, NEVER | 1)
+    ret = init_regs.get("lr", NEVER | 1) & ~1      # a jump here is a return to the caller
     uc.reg_write(A.UC_ARM_REG_APSR_NZCV, (nzcv & 0xF) << 28)
     addrs = {i.addr for i in insns}
     steps: list = []
@@ -208,7 +214,7 @@ def run(insns, start: int, init_regs: dict, init_ram: bytes, nzcv: int = 0,
         status = "hung"
     final = snapshot(uc)
     final["pc"] = pc
-    return Trace(steps, final, status, bytes(uc.mem_read(RAM, RAM_SZ)), clobbered, count[0])
+    return Trace(steps, final, status, bytes(uc.mem_read(RAM, RAM_SZ)), clobbered, count[0], ret)
 
 
 @dataclass
@@ -231,6 +237,12 @@ def load(s2: dict | str) -> Programs:
             s2 = json.load(fh)
     if s2.get("stage") != 2:
         raise ValueError("not a Stage-2 JSON (python -m fault_prop.stage2 ... --json)")
+    ver = s2.get("verification") or {}
+    if not ver.get("ok"):
+        first = (ver.get("patched") or ["(no verification record)"])[0]
+        raise ValueError("the Stage-2 result failed its static verification "
+                         f"(verification.ok is not true; first problem: {first}); the patched "
+                         "program is not checked")
     region = tuple(s2["region"]) if s2["region"] else None
     if region is not None and region[1] + 2 in set(s2["pads"]):
         region = (region[0], region[1] + 2)
@@ -258,7 +270,7 @@ def first_difference(p: Programs, g: Trace, t: Trace, clobbered: bool) -> str | 
     gs = g.steps if full else g.steps[:-1]
     ts = ts if full else ts[:-1]
     inside = (lambda a: True) if p.region is None else (lambda a: p.region[0] <= a <= p.region[1])
-    returned = full and g.final["pc"] == NEVER        # left by a return to the caller
+    returned = full and g.final["pc"] == g.ret        # left by a return to the caller
     for n, ((ga, gst, gw), (ta, tst, tw)) in enumerate(zip(gs, ts)):
         if ga != ta:
             prev = f" after {gs[n - 1][0]:#x}" if n else ""
