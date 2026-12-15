@@ -1,11 +1,33 @@
 {
-  "description": "poly_tomsg(msg, a) as indcpa_dec calls it, after poly_reduce: every coefficient is a Barrett-reduced centered representative in [-1664, 1664] (barrett_reduce, Kyber reference reduce.c; its image over all int16 inputs is exactly these 3329 values). msg and a are disjoint buffers in the SRAM region of the Cortex-M memory map.",
+  "description": "poly_tomsg(msg, a) as indcpa_dec calls it, after poly_reduce: every coefficient is a Barrett-reduced centered representative in [-1664, 1664] (barrett_reduce, Kyber reference reduce.c; its image over all int16 inputs is exactly these 3329 values). msg and a are disjoint buffers in the SRAM region of the Cortex-M memory map. The caller gets msg (32 bytes, the decoded message); a must stay unchanged.",
   "objects": {
-    "msg": {"size": 32, "align": 1},
-    "a": {"size": 512, "align": 2, "elements": {"type": "int16", "range": [-1664, 1664]}}
+    "msg": {
+      "size": 32,
+      "align": 1
+    },
+    "a": {
+      "size": 512,
+      "align": 2,
+      "elements": {
+        "type": "int16",
+        "range": [-1664, 1664]
+      }
+    }
   },
-  "registers": {"r0": "msg", "r1": "a"},
-  "memory": [["0x20000000", "0x3fffffff"]],
+  "registers": {
+    "r0": "msg",
+    "r1": "a"
+  },
+  "memory": [
+    ["0x20000000", "0x3fffffff"]
+  ],
   "stack_bytes": 64,
-  "flags": "any"
+  "flags": "any",
+  "outputs": {
+    "objects": ["msg"],
+    "registers": []
+  },
+  "preserve": {
+    "objects": ["a"]
+  }
 }

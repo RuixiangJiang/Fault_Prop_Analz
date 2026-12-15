@@ -3,14 +3,18 @@
     python -m pytest tests/stage3            (or: python tests/stage3/test_stage3.py)
 
 Snippets (tests/stage3/snippets): each runs through Stage 1, Stage 2 and Stage 3, and
-every monitor point's benign set must equal the one in its header, derived by hand
-from the input domain. With unicorn, the run is repeated with the checks (witness
-replay, benign sweep) and a small fault campaign, which must pass. The other tests:
-the symbolic P-code semantics against Unicorn on random states (every instruction
-of the Stage-1 snippets and of poly_tomsg), the domain checks, the refusal of
-unverified Stage-2 results, and poly_tomsg O3 at 0x32 (the benign sets of the README,
-checks, and a reduced campaign). Needs z3-solver and arm-none-eabi binutils (Stage 2
-assembles the s-forms); the concrete parts need unicorn.
+every monitor point's benign set (and its unconfirmed values) must equal the one in
+its header, derived by hand from the input domain. With unicorn, the run is repeated
+with the checks (witness replay, benign sweep) and a small fault campaign, which must
+pass. The other tests: the symbolic P-code semantics against Unicorn on random states
+(every instruction of the Stage-1 snippets and of poly_tomsg), every domain check,
+sampled inputs against the symbolic constraints, a solver 'unknown' at a branch, the
+Unicorn properties the IT-block handling relies on, fault injection inside IT blocks
+and into memory accesses against hand-computed results, the refusal of fault models
+that do not apply, the campaign rates, the refusal of unverified Stage-2 results, and
+poly_tomsg O3 at 0x32 (the benign sets of the README, checks, and reduced campaigns).
+Needs z3-solver and arm-none-eabi binutils (Stage 2 assembles the s-forms); the
+concrete parts need unicorn.
 """
 from __future__ import annotations
 
@@ -91,13 +95,22 @@ def _snippet_test(name, concrete):
         assert rc == 0, f"{name}: exit code {rc}\n{report}\n{err}"
         got = _sets(d)
         assert got == s.benign, f"{name}: benign sets {_show(got)}; expected {_show(s.benign)}"
+        un = {m["addr"]: set(m["unconfirmed"]) for m in d["monitors"] if m["unconfirmed"]}
+        assert un == s.unconfirmed, f"{name}: unconfirmed {_show(un)}; expected " \
+            f"{_show(s.unconfirmed)}"
+        assert all(m["complete"] for m in d["monitors"]), name
+        assert all(m["exact"] == (m["addr"] not in un) for m in d["monitors"]), name
         for text in s.expect:
             assert text in report, f"{name}: report lacks {text!r}"
         for expr in s.json:
             assert eval(expr, {}, {"d": d}), f"{name}: JSON check failed: {expr}"
         if concrete:
             assert d["ok"] and d["checks"]["ok"], f"{name}: checks failed\n{report}"
-            assert all(not c["golden_outside"] for c in d["campaigns"]), name
+            for c in d["campaigns"]:
+                sm = c["summary"]
+                assert not c["golden_outside"], name
+                assert sm["detected_not_activated"] == 0, f"{name}: detection without fault"
+                assert sm["attempted"] == sm["injected"] == len(c["runs"]), name
             for expr in s.campaign:
                 assert eval(expr, {}, {"d": d}), f"{name}: campaign check failed: {expr}"
     kind = "checks and campaign" if concrete else "benign sets"
@@ -191,24 +204,288 @@ def test_pcode_semantics_match_unicorn():
 
 
 def test_domain_checks():
-    """Domain errors: an object that fits no memory region, overlapping fixed bases,
-    an element range outside its type, an unknown register name."""
+    """Every field of the domain is checked, with the field named in the error."""
     need()
     base = {"objects": {"a": {"size": 16, "align": 4}}, "registers": {"r0": "a"},
-            "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0}
-    load_domain(base, (0x08000000, 0x08000100))
-    for change, text in [
-            ({"memory": [["0x20000000", "0x20000020"]]}, "no placement"),
-            ({"objects": {"a": {"size": 4, "elements": {"type": "int8", "range": [-200, 3]}}}},
-             "outside"),
-            ({"registers": {"r0": "a", "r15": 3}}, "register"),
-            ({"registers": {"r0": "b"}}, "object")]:
+            "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0,
+            "outputs": {"objects": ["a"]}}
+    code = (0x08000000, 0x08000100)
+    load_domain(base, code)
+    cases = [
+        ({"objects": {"a": {"size": 16, "align": 3}}}, "power of two"),
+        ({"objects": {"a": {"size": 16, "align": 0}}}, "power of two"),
+        ({"objects": {"a": {"size": 0}}}, "must be positive"),
+        ({"objects": {"a": {"size": 0x20000}}}, "do not fit"),
+        ({"objects": {"a": {"size": 16, "algin": 4}}}, "unknown key"),
+        ({"objects": {"a": {"size": 4, "elements": {"type": "int8", "range": [-200, 3]}}}},
+         "outside"),
+        ({"objects": {"a": {"size": 5, "elements": {"type": "int16", "range": [0, 3]}}}},
+         "multiple of the element size"),
+        ({"objects": {"a": {"size": 0x8000}, "b": {"size": 0x8000}}}, "cannot all be placed"),
+        ({"memory": [["0x20000000", "0x20000020"]]}, "does not fit"),
+        ({"memory": [["0x08000000", "0x0800ffff"]]}, "overlaps the listing"),
+        ({"memory": [["0x20000000", "0x1ffffffff"]]}, "32-bit"),
+        ({"memory": [["0x20000000", "0x2000ffff"], ["0x20008000", "0x2001ffff"]]}, "overlap"),
+        ({"memory": [["0x0f000000", "0x0f00ffff"]]}, "return address"),
+        ({"stack_bytes": 12}, "multiple of 8"),
+        ({"stack_bytes": -8}, "multiple of 8"),
+        ({"flags": 16}, "flags"),
+        ({"registers": {"r0": "a", "r15": 3}}, "unknown key"),
+        ({"registers": {"r0": "b"}}, "no object named b"),
+        ({"registers": {"r2": {"range": [5, 3]}}}, "empty"),
+        ({"registers": {"r2": {"range": [-1, 0x80000000]}}}, "32-bit"),
+        ({"registers": {"r2": 0x100000000}}, "32-bit"),
+        ({"outptus": {}}, "unknown key"),
+        ({"outputs": {"objects": ["b"]}}, "not an object"),
+        ({"outputs": {"registers": ["pc"]}}, "r0-r12"),
+        ({"preserve": {"objects": ["a"]}}, "listed as output and as preserved"),
+    ]
+    for change, text in cases:
         try:
-            load_domain({**base, **change}, (0x08000000, 0x08000100))
+            load_domain({**base, **change}, code)
         except Stage3Error as e:
             assert text in str(e), f"{change}: {e}"
         else:
             raise AssertionError(f"{change}: accepted")
+
+
+def test_domain_sample_agrees_with_constraints():
+    """Concrete inputs (alignment by b - b % align, placement by tries or the solver's
+    model) satisfy the symbolic constraints (alignment by b & (align - 1) == 0), signed
+    and unsigned register ranges included; the default preserved registers are the
+    AAPCS callee-saved ones minus the outputs."""
+    need()
+    import z3
+    code = (0x08000000, 0x08000100)
+    doms = [
+        {"objects": {"a": {"size": 30, "align": 8}, "b": {"size": 7, "align": 2},
+                     "c": {"size": 4, "align": 4, "elements": {"type": "int16",
+                                                               "range": [-3, 3]}}},
+         "registers": {"r0": "a", "r1": {"range": [-5, 5]}, "r2": {"range": [7, 9]}},
+         "memory": [["0x20000001", "0x2000017f"]], "stack_bytes": 8, "flags": 6,
+         "outputs": {"registers": ["r4", "r0"]}},
+        {"objects": {"x": {"size": 0x7f00, "align": 256}}, "registers": {},   # tight: solver
+         "memory": [["0x20000000", "0x20007fff"]], "stack_bytes": 64}]
+    for spec in doms:
+        dom = load_domain(spec, code)
+        rng = random.Random(1)
+        for _ in range(30):
+            inp = dom.sample(rng)
+            subs = [(b, z3.BitVecVal(inp["bases"][o], 32)) for o, b in dom.bases.items()]
+            subs += [(dom.reg_init(r, 32), z3.BitVecVal(inp["regs"][r] & 0xFFFFFFFF, 32))
+                     for r in ("r1", "r2") if r in dom.registers]
+            for c in dom.constraints:
+                t = z3.simplify(z3.substitute(c, *subs))
+                assert not z3.is_false(t), f"{spec}: sample {inp['bases']} breaks {c}"
+    d0 = load_domain(doms[0], code)
+    assert d0.preserve["registers"] == ["r5", "r6", "r7", "r8", "r9", "r10", "r11", "sp"]
+
+
+def test_branch_feasibility_unknown_stops():
+    """A solver answer of unknown for either side of a branch stops Stage 3 (it is
+    neither sat nor unsat: dropping or keeping the side could both be wrong)."""
+    need()
+    import z3
+    from fault_prop.stage3.step2_symexec import SymExec, _State
+
+    class Unknown:
+        def push(self):
+            pass
+
+        def pop(self):
+            pass
+
+        def add(self, *a):
+            pass
+
+        def check(self, *a):
+            return z3.unknown
+
+        def reason_unknown(self):
+            return "timeout (test)"
+
+    sx = SymExec.__new__(SymExec)             # only decide() is used
+    sx.solver, sx.queries = Unknown(), 0
+    st = _State({}, {}, 0, [])
+    x = z3.BitVec("x", 32)
+    try:
+        sx.decide(st, x == 3, "0x8 (beq): ")
+    except Stage3Error as e:
+        assert "feasibility unknown" in str(e) and "timeout (test)" in str(e), str(e)
+    else:
+        raise AssertionError("unknown accepted")
+
+
+def _program(name):
+    """Stage-2 result of a snippet: (Stage2Input, lifted, domain, Machine)."""
+    from fault_prop.stage1.step2_lift import lift
+    from fault_prop.stage3.step1_load import load_stage2
+    from fault_prop.stage3.step4_concrete import Machine
+    s = SNIPPETS[name]
+    rc, rep, s2, _ = pipeline(s.path, s.stage1)
+    assert rc == 0, rep
+    tmp = tempfile.mkdtemp()
+    json.dump(s2, open(os.path.join(tmp, "s2.json"), "w"))
+    S2 = load_stage2(os.path.join(tmp, "s2.json"))
+    code = (min(i.addr for i in S2.patched), max(i.end for i in S2.patched))
+    dom = load_domain(s.domain, code)
+    return S2, lift(S2.patched), dom, Machine(S2.patched, dom, [m["addr"] for m in S2.monitors])
+
+
+def _run(m, dom, buf0, fault=None, site=None, nzcv=0):
+    rng = random.Random(4)
+    inp = dom.sample(rng)
+    inp["elems"]["buf"][0] = buf0
+    inp["nzcv"] = nzcv
+    uc = m.new(inp, m.image(inp, rng))
+    r = m.run(uc, 0x08000000, fault=fault, fault_site=site)
+    base = inp["bases"]["buf"]
+    words = [int.from_bytes(bytes(uc.mem_read(base + 4 * i, 4)), "little") for i in (0, 1)]
+    return r, words, inp
+
+
+def test_unicorn_probe():
+    """The installed Unicorn behaves as the concrete runs assume inside IT blocks."""
+    need(concrete=True)
+    from fault_prop.stage3.step4_concrete import _asm_probe
+    assert all(_asm_probe().values()), _asm_probe()
+
+
+def test_injection_inside_it_block():
+    """Faults at the first slot of an ITE block, each against the hand-computed result:
+    golden buf[1] = buf[0] + 1; skip leaves r2's input value and the else slot does not
+    run; a write-back flip changes the stored value; with buf[0] >= 5 the slot does
+    not execute and the fault is not reached. Stopping at the IT instruction and
+    continuing from the saved state gives the same results."""
+    need(concrete=True)
+    from unicorn.arm_const import UC_ARM_REG_PC
+    from fault_prop.stage3.step4_concrete import Fault
+    _, _, dom, m = _program("it_fault")
+    site, it = 0x08000008, 0x08000006
+    r, w, inp = _run(m, dom, 3)
+    assert r.status == "returned" and w[1] == 4
+    r, w, inp = _run(m, dom, 3, Fault("skip"), site)
+    assert (r.fault_reached, r.fault_injected) == (True, True)
+    assert w[1] == inp["regs"]["r2"] and w[1] != 9, (w, inp["regs"]["r2"])
+    r, w, _ = _run(m, dom, 3, Fault("reg-writeback", "r2", "flip", 16), site)
+    assert w[1] == 4 ^ 16 and r.fault_injected
+    r, w, _ = _run(m, dom, 7, Fault("skip"), site)
+    assert w[1] == 9 and not r.fault_reached and not r.fault_injected
+    # from a state saved at the IT instruction
+    rng = random.Random(4)
+    inp = dom.sample(rng)
+    inp["elems"]["buf"][0] = 3
+    uc = m.new(inp, m.image(inp, rng))
+    pre = m.run(uc, 0x08000000, stop_site=it, stop_k=0)
+    assert pre.status == "stopped" and uc.reg_read(UC_ARM_REG_PC) & ~1 == it
+    ctx = uc.context_save()
+    for f, want in ((Fault("skip"), inp["regs"]["r2"]),
+                    (Fault("reg-writeback", "r2", "flip", 1 << 20), 4 ^ (1 << 20)),
+                    (Fault("none"), 4)):
+        uc.context_restore(ctx)
+        r = m.run(uc, it, fault=f, fault_site=site)
+        b = inp["bases"]["buf"]
+        assert int.from_bytes(bytes(uc.mem_read(b + 4, 4)), "little") == want, f.label()
+
+
+def test_flag_and_computation_inside_it_block():
+    """At the converted adds.w in the last IT slot (r1 = 3, so r1 + 1 = 4: nzcv): a
+    flipped Z is what the monitor reads (nZcv); a computation fault on bit 31 gives
+    r2 = 4 ^ 2^31 with N from the wrong result and C, V as computed (Nzcv)."""
+    need(concrete=True)
+    from fault_prop.stage3.step4_concrete import Fault
+    _, _, dom, m = _program("it_flag")
+    site = 0x08000008
+    r, w, _ = _run(m, dom, 3)
+    assert (site, 0b0000) in r.records and w[1] == 4
+    r, w, _ = _run(m, dom, 3, Fault("flag", "Z", "flip", 1, 1), site)
+    assert (site, 0b0100) in r.records and w[1] == 4 and r.fault_injected
+    r, w, _ = _run(m, dom, 3, Fault("computation", "r2", "flip", 1 << 31, nz=("N", "Z")), site)
+    assert (site, 0b1000) in r.records and w[1] == 4 ^ (1 << 31)
+
+
+def test_memory_data_injection():
+    """Load corruption: the register gets the wrong data, memory keeps the right value.
+    Store corruption: memory gets the wrong data. buf[0] = 3."""
+    need(concrete=True)
+    from fault_prop.stage3.step4_concrete import Fault
+    _, _, dom, m = _program("memory_fault")
+    r, w, _ = _run(m, dom, 3, Fault("memory-data", "0", "flip", 16, 32, access="read"),
+                   0x08000000)
+    assert w == [3, (3 ^ 16) + 1] and r.fault_injected
+    r, w, _ = _run(m, dom, 3, Fault("memory-data", "0", "flip", 16, 32, access="write"),
+                   0x08000004)
+    assert w == [3, 4 ^ 16] and r.final["r1"] == 4 and r.fault_injected
+
+
+def test_fault_models_refused():
+    """A model that does not apply to the instruction is refused with the reason;
+    models Stage 3 does not implement and unknown names are refused by name."""
+    need(concrete=True)
+    from fault_prop.stage3.step5_campaign import check_model, fault_values
+    S2, lifted, _, _ = _program("memory_fault")
+    L = {x.insn.addr: x for x in lifted}
+    ldr, adds, st, bx = (L[a] for a in (0x08000000, 0x08000002, 0x08000004, 0x08000006))
+    for ins, model, text in [
+            (ldr, "computation", "memory access is not a computation"),
+            (adds, "memory-data", "accesses no memory"),
+            (ldr, "flag", "writes no flag"),
+            (bx, "reg-writeback", "writes back no register"),
+            (bx, "computation", "branch is not a computation"),
+            (adds, "reg-file", "no register named")]:
+        try:
+            fault_values(ins, model)
+        except Stage3Error as e:
+            assert text in str(e), f"{model} at {ins.insn.text}: {e}"
+        else:
+            raise AssertionError(f"{model} at {ins.insn.text} accepted")
+    assert [f.label() for f in fault_values(adds, "flag")[1]] == \
+        ["flip N", "flip Z", "flip C", "flip V"]
+    assert len(fault_values(st, "memory-data")[1]) == 34
+    for name, text in [("pc", "not supported"), ("opcode", "not supported"),
+                       ("data-flow", "unknown")]:
+        try:
+            check_model(name)
+        except Stage3Error as e:
+            assert text in str(e), e
+        else:
+            raise AssertionError(name)
+    s = SNIPPETS["memory_fault"]
+    rc, _, s2, _ = pipeline(s.path, s.stage1)
+    rc, _, _, err = stage3(s2, s.domain, ["--no-check", "--fault-models", "computation"])
+    assert rc == 2 and "memory access is not a computation" in err, err
+
+
+def test_campaign_rates():
+    """Only the output decides: output-corrupt and crash runs are faulty (positives);
+    side-effect-corrupt and ineffective runs have the right output and count as
+    fault-free (negatives), so detecting them is a false positive. Rates are per
+    model over the runs that reached the fault; a detection without an activated
+    fault is counted (it is an error)."""
+    need()
+    from fault_prop.stage3.step4_concrete import Fault
+    from fault_prop.stage3.step5_campaign import Campaign, FaultRun
+    c = Campaign(0x10, "adds r0, #1", "reg-writeback", "x", ["r0"],
+                 [Fault("reg-writeback", "r0", "flip", 1)], 1, "test")
+    rows = [(True, True, True, "output-corrupt", [0x20]),            # TP
+            (True, True, True, "crash", []),                          # FN
+            (True, True, True, "side-effect-corrupt", [0x20]),        # FP
+            (True, True, True, "ineffective", [0x20, 0x24]),          # FP
+            (True, True, False, "ineffective", []),                   # TN
+            (False, False, False, "ineffective", [])]                 # not reached
+    c.runs = [FaultRun(i, 0, None, 0, *r) for i, r in enumerate(rows)]
+    sm = c.summary()
+    assert (sm["attempted"], sm["activated"], sm["faulty"], sm["correct_output"]) == (5, 4, 2, 3)
+    assert (sm["tp"], sm["fn"], sm["fp"], sm["tn"]) == (1, 1, 2, 1)
+    assert (sm["tpr"], sm["fpr"]) == (0.5, 2 / 3)
+    assert sm["per_monitor"] == {0x20: {"tp": 1, "fp": 2, "only_tp": 1},
+                                 0x24: {"tp": 0, "fp": 1, "only_tp": 0}}
+    assert sm["per_fault"]["r0 flip bit 0"] == {"runs": 5, "activated": 4, "faulty": 2,
+                                                "tp": 1, "fp": 2}
+    assert not sm["effects"]["side-effect-corrupt"]["faulty"] and sm["effects"]["crash"]["faulty"]
+    assert sm["detected_not_activated"] == 0
+    c.runs.append(FaultRun(9, 0, None, 0, True, True, False, "ineffective", [0x20]))
+    assert c.summary()["detected_not_activated"] == 1
 
 
 def test_refuses_unverified_stage2():
@@ -262,18 +539,27 @@ def test_poly_tomsg_benign_sets():
 
 
 def test_poly_tomsg_checks_and_campaign():
-    """poly_tomsg O3: witness replay and benign sweep pass; a campaign over 128 inputs
-    has no detection of a golden run, detects some effective runs, and the faulted
-    register's next use (0x36) is among the detectors."""
+    """poly_tomsg O3: witness replay and benign sweep pass; campaigns over 128 inputs,
+    one per model (skip, reg-writeback): no golden run flagged, every run reached and
+    injected, no detection without an activated fault, TP + FN = faulty runs and
+    FP + TN = runs with the right output, some faulty runs detected, and the faulted
+    register's next use (0x36) among the detectors."""
     need(concrete=True)
-    rc, report, d, err = _poly(["--random-runs", "50", "--inputs", "128"])
+    rc, report, d, err = _poly(["--random-runs", "50", "--inputs", "128",
+                                "--fault-models", "skip,reg-writeback"])
     assert rc == 0, report + err
     assert d["checks"]["ok"] and d["checks"]["replayed"] == 154
-    c = d["campaigns"][0]
-    sm = c["summary"]
-    assert not c["golden_outside"] and sm["runs"] == 128 * 35
-    assert 0 < sm["detected_effective"] <= sm["effective"]
-    assert "0x36" in sm["per_monitor"]
+    assert [c["model"] for c in d["campaigns"]] == ["skip", "reg-writeback"]
+    for c, n in zip(d["campaigns"], (1, 34)):
+        sm = c["summary"]
+        assert not c["golden_outside"] and sm["runs"] == 128 * n
+        assert sm["attempted"] == sm["injected"] == sm["runs"]
+        assert sm["detected_not_activated"] == 0
+        assert sm["tp"] + sm["fn"] == sm["faulty"] and sm["fp"] + sm["tn"] == sm["correct_output"]
+        assert sm["faulty"] + sm["correct_output"] == sm["attempted"]
+    sm = d["campaigns"][1]["summary"]
+    assert 0 < sm["tp"] < sm["faulty"] and sm["fp"] > 0
+    assert sm["per_monitor"]["0x36"]["tp"] > 0
 
 
 if __name__ == "__main__":

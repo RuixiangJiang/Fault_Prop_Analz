@@ -45,7 +45,7 @@ src/fault_prop/            the package
         step2_symexec.py   symbolic execution of the P-code over the domain (Z3)
         step3_benign.py    benign flag set per monitor point: enumeration until unsat
         step4_concrete.py  Unicorn runs: witness replay, benign sweep
-        step5_campaign.py  fault campaign: effective runs, detecting monitor points, TPR
+        step5_campaign.py  fault campaign per model: effects, detecting monitor points, TPR, FPR
         step6_report.py    report, JSON (detection matrix for Stage 4)
         cli.py             python -m fault_prop.stage3
         README.md          what Stage 3 does, completeness, input, output, limitations
@@ -143,20 +143,30 @@ limitations: `src/fault_prop/stage2/README.md`.
 python -m fault_prop.stage1 examples/poly_tomsg/poly_tomsg_O3.dis --fault 0x32 --noalias --json s1.json
 python -m fault_prop.stage2 s1.json --json s2.json
 python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json --json s3.json
+python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
+    --fault-models skip,reg-writeback,computation --json s3.json
 python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json --no-campaign
 ```
 
-Input: a Stage-2 result and the input domain of the function (JSON: buffers, element
-ranges, registers, memory regions; `examples/poly_tomsg/domain.json`). The converted
-program is executed symbolically (Z3) over the domain, every path and every execution
-of every monitor point, and the solver enumerates the NZCV values each monitor point
-can show until no other value is satisfiable: the benign sets are complete for the
-domain, and each value has a witness input. Unicorn replays every witness and sweeps
-valid inputs (no value may fall outside a set). The fault campaign runs, per input,
-the golden run and every fault value (skip, bit flips, 0, all ones) and records which
-monitor points see a value outside their set; `--json` writes the sets and this
-detection matrix for Stage 4. Details and limitations:
-`src/fault_prop/stage3/README.md`.
+Input: a Stage-2 result and the domain of the function (JSON: buffers, element
+ranges, registers, memory regions, outputs, preserved state;
+`examples/poly_tomsg/domain.json`). The converted program is executed symbolically
+(Z3) over the domain, every path and every execution of every monitor point, and the
+solver enumerates the NZCV values each monitor point can show until no other value
+is satisfiable: each benign set is **complete** for the domain. It is also **exact**
+when every value has an input that shows it whatever an external call returns
+(values that need a particular unknown are listed as unconfirmed). Unicorn replays
+every confirmed value's witness and sweeps valid inputs (no value may fall outside a
+set). The fault campaign injects one named fault model at a time (instruction skip,
+register write-back, register, computation, memory data or flag corruption; a model
+that does not apply to the instruction is refused), records per run whether the
+fault was reached, injected and activated, its effect on the function's outputs
+(output-corrupt, side-effect-corrupt, crash, hang, exit-error, ineffective) and
+which monitor points see a value outside their set. Only the output decides: a run
+whose output is right counts as fault-free, so detecting it is a false alarm. Per
+model it reports TPR (faulty runs detected) and FPR (runs with the right output
+flagged); `--json` writes the sets and this detection matrix for Stage 4. Details
+and limitations: `src/fault_prop/stage3/README.md`.
 
 ## Tests
 

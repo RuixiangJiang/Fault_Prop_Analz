@@ -3,21 +3,24 @@
 The P-code of every instruction (Stage 1's lifting, SLEIGH fixes included) is
 executed on Z3 bit-vector terms. The initial state is the input domain of step 1:
 object base addresses, element values, registers and flags are Z3 variables with the
-domain's constraints. A branch whose condition the solver can decide is followed; one
-it cannot decide splits the path. Every time a monitor point executes, the path
+domain's constraints. At a conditional branch the solver checks both sides: a side
+that is unsat is dropped, if both are sat the path splits, and an `unknown` for
+either side stops the analysis. Every time a monitor point executes, the path
 records its NZCV value (a 4-bit term N:Z:C:V) together with the path condition.
 
 Memory is a set of objects (the domain's buffers and the stack frame). An address
 must simplify to an object's base plus a constant; such loads and stores are exact.
-A load that resolves to no object returns a fresh variable (any value: the result
-stays complete, it may be less exact; the report lists it). A store that resolves to
-no object, or that leaves its object, stops the analysis: a write to an unknown
-location could change any later value, and the benign sets would no longer be
-guaranteed complete.
+A load that resolves to no object returns an unknown value (a fresh variable named
+unknown...: the sets stay complete, step 3 marks the values that need it as
+unconfirmed). A store that resolves to no object, or that leaves its object, stops
+the analysis: a write to an unknown location could change any later value, and the
+benign sets would no longer be guaranteed complete.
 
-External calls (AAPCS): r0-r3, r12, lr and the flags get fresh values and every
-object's contents become unknown. A return to the caller (a jump to lr's value at
-entry) ends a path, as does leaving the listing.
+External calls (AAPCS): r0-r3, r12 and the flags get unknown values, lr the return
+address, and every object and the stack below sp become unknown. A return to the
+caller (a jump to lr's value at entry) ends a path. Control going anywhere else that
+is not an instruction of the listing (a branch outside it, a fall through its end, a
+jump into the middle of an instruction) stops the analysis.
 """
 from __future__ import annotations
 
@@ -59,10 +62,12 @@ class SymResult:
     occurrences: list[Occurrence]
     paths: int
     steps: int
-    notes: list[str]           # inexact spots (fresh values for unresolved loads, ...)
+    notes: list[str]           # where unknown values enter (external calls, loads outside)
     ends: list[str]            # how each path ended
     watched: dict = field(default_factory=dict)   # site -> [{register: term}] per execution
     loaded: set = field(default_factory=set)      # objects that some load reads
+    queries: int = 0                              # branch feasibility checks
+    fresh: int = 0                                # unknown values created
 
 
 def _bv(v: int, bits: int):
@@ -200,6 +205,7 @@ class SymExec:
         for name, (off, size) in self.rmap.items():
             self.rname_exact.setdefault((off, size), name)
         self.solver = z3.Solver()
+        self.queries = 0                         # branch feasibility checks
         self.solver.add(*domain.constraints)
         self.notes: list[str] = []
         self._fresh = 0
@@ -302,10 +308,13 @@ class SymExec:
             return True
         if z3.is_false(t):
             return False
-        return self.decide(st, z3.Extract(31, 1, target) == z3.Extract(31, 1, self.dom.ret)) is True
+        return self.decide(st, t, "return check: ") is True
 
-    def decide(self, st: _State, cond) -> bool | None:
-        """True / False if the solver can decide cond on this path, None if both hold."""
+    def decide(self, st: _State, cond, where: str = "") -> bool | None:
+        """True / False if only that side of cond is feasible on this path, None if
+        both are. The solver must answer sat or unsat for both sides: unknown would
+        drop a feasible side (an incomplete set) or keep an infeasible one, so it
+        stops the analysis."""
         c = z3.simplify(cond)
         if z3.is_true(c):
             return True
@@ -313,16 +322,26 @@ class SymExec:
             return False
         s = self.solver
         s.push()
-        s.add(*st.path)
-        can_t = s.check(c) == z3.sat
-        can_f = s.check(z3.Not(c)) == z3.sat
-        s.pop()
+        try:
+            s.add(*st.path)
+            rt = s.check(c)
+            reason = s.reason_unknown() if rt == z3.unknown else ""
+            rf = s.check(z3.Not(c))
+            if rf == z3.unknown:
+                reason = reason or s.reason_unknown()
+        finally:
+            s.pop()
+        self.queries += 2
+        if z3.unknown in (rt, rf):
+            raise Stage3Error(f"{where}branch feasibility unknown (solver: {reason}); the benign "
+                              "sets could not be guaranteed complete")
+        can_t, can_f = rt == z3.sat, rf == z3.sat
         if can_t and not can_f:
             return True
         if can_f and not can_t:
             return False
         if not can_t and not can_f:
-            raise Stage3Error("infeasible path reached (inconsistent domain?)")
+            raise Stage3Error(f"{where}infeasible path reached (inconsistent domain?)")
         return None
 
     # ---------------------------------------------------------------- one instruction
@@ -349,7 +368,8 @@ class SymExec:
 
     def run_insn(self, st: _State, L: Lifted, i: int = 0, uniq: dict | None = None) -> list:
         """Execute L's P-code from op i. Returns [(state, outcome)] with outcome
-        ('next', addr, executed) | ('return',) | ('exit', addr)."""
+        ('next', addr, executed) | ('return',). The run loop checks that addr is an
+        instruction of the listing."""
         uniq = {} if uniq is None else uniq
         ops = L.ops
         while i < len(ops):
@@ -357,7 +377,8 @@ class SymExec:
             oc = op.opcode
             if oc in ("BRANCH", "CBRANCH"):
                 cond = True if oc == "BRANCH" else (self.get(st, uniq, op.ins[1]) != 0)
-                d = True if oc == "BRANCH" else self.decide(st, cond)
+                d = True if oc == "BRANCH" else self.decide(
+                    st, cond, f"{L.insn.addr:#x} ({L.insn.text}): ")
                 if d is None:                    # split the path
                     out = []
                     for take in (True, False):
@@ -378,7 +399,7 @@ class SymExec:
                 if oc == "CALLIND" and a not in self.L:
                     self._external_call(st, L)
                     return [(st, ("next", L.insn.end, True))]
-                return [(st, ("next", a, False) if a in self.L else ("exit", a))]
+                return [(st, ("next", a, False))]
             if oc == "CALL":
                 a = op.ins[0].offset
                 if a in self.L:
@@ -420,9 +441,7 @@ class SymExec:
             j = i + (tgt.offset - (1 << 64) if tgt.offset >= 1 << 63 else tgt.offset)
             return self.run_insn(st, L, j, uniq)
         a = tgt.offset
-        if a == L.insn.end:                      # IT condition false: not executed
-            return [(st, ("next", a, False))]
-        return [(st, ("next", a, False) if a in self.L else ("exit", a))]
+        return [(st, ("next", a, False))]        # a == L.insn.end: IT condition false
 
     def _external_call(self, st: _State, L: Lifted) -> None:
         """AAPCS call to code outside the listing: r0-r3, r12 and the flags become
@@ -490,26 +509,32 @@ class SymExec:
                     s2.steps += 1
                     self._after(s2, L, out, occ)
                     if out[0] == "next":
-                        s2.pc = out[1]
+                        s2.pc = self._target(L, out[1])
                         work.append(s2)
                     else:
-                        ends.append(self._end(out))
+                        ends.append("return to the caller")
                 st, out = outs[0]
                 st.steps += 1
                 self._after(st, L, out, occ)
                 if out[0] != "next":
-                    ends.append(self._end(out))
+                    ends.append("return to the caller")
                     break
-                st.pc = out[1]
-                if st.pc not in self.L:
-                    ends.append(self._end(("exit", st.pc)))
-                    break
+                st.pc = self._target(L, out[1])
             steps += st.steps
-        return SymResult(occ, paths, steps, self.notes, ends, self.watched, self.loaded)
+        return SymResult(occ, paths, steps, self.notes, ends, self.watched, self.loaded,
+                         self.queries, self._fresh)
 
-    @staticmethod
-    def _end(out) -> str:
-        return "return to the caller" if out[0] == "return" else f"left the listing to {out[1]:#x}"
+    def _target(self, L: Lifted, a: int) -> int:
+        """The next pc must be an instruction of the listing: code elsewhere is not
+        analysed, so a path that goes there has unknown monitor executions."""
+        if a in self.L:
+            return a
+        lo, hi = self.code
+        where = ("into the middle of an instruction" if lo <= a < hi else
+                 "past the end of the listing" if a == L.insn.end else "outside the listing")
+        raise Stage3Error(f"{L.insn.addr:#x} ({L.insn.text}): control goes to {a:#x}, "
+                          f"{where}; Stage 3 cannot follow it (the benign sets could not be "
+                          "guaranteed complete)")
 
     @staticmethod
     def _executed(L: Lifted, out) -> bool:

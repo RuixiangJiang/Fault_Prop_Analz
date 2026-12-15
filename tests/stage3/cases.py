@@ -8,7 +8,10 @@ snippets/*.s   one small program per file; its header ('@' comment lines) gives 
     @ domain: <domain JSON on one line>      valid inputs (see the Stage 3 README)
     @ stage3: <stage-3 CLI arguments>        optional (--inputs 40, --entry ...)
     @ benign: <address> <v1,v2,...>          expected benign set of a monitor point
-                                             (NZCV letters, upper case = set; repeatable)
+                                             (NZCV letters, upper case = set; one line
+                                             for every monitor point)
+    @ unconfirmed: <address> <v1,...>        its values that depend on an unknown value
+                                             (default: none, the set is exact)
     @ expect: <text>                         must appear in the Stage-3 report
     @ json: <Python expression over d>       must hold for the Stage-3 JSON d
     @ campaign: <Python expression over d>   must hold for the JSON of the run with checks
@@ -22,7 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 SNIPPET_DIR = Path(__file__).resolve().parent / "snippets"
-KEYS = ("stage1", "domain", "stage3", "benign", "expect", "json", "campaign", "error")
+KEYS = ("stage1", "domain", "stage3", "benign", "unconfirmed", "expect", "json", "campaign",
+        "error")
 
 
 def parse_nzcv(text: str) -> int:
@@ -41,6 +45,7 @@ class Snippet:
     domain: dict = field(default_factory=dict)
     stage3: list[str] = field(default_factory=list)
     benign: dict[int, set[int]] = field(default_factory=dict)
+    unconfirmed: dict[int, set[int]] = field(default_factory=dict)
     expect: list[str] = field(default_factory=list)
     json: list[str] = field(default_factory=list)
     campaign: list[str] = field(default_factory=list)
@@ -64,9 +69,9 @@ def load_snippet(path: Path) -> Snippet:
             s.stage3 = val.split()
         elif key == "domain":
             s.domain = json.loads(val)
-        elif key == "benign":
+        elif key in ("benign", "unconfirmed"):
             a, vals = val.split(None, 1)
-            s.benign[int(a, 16)] = {parse_nzcv(v) for v in vals.split(",")}
+            getattr(s, key)[int(a, 16)] = {parse_nzcv(v) for v in vals.split(",")}
         elif key == "error":
             s.error = val
         else:

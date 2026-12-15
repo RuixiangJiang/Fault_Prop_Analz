@@ -41,7 +41,8 @@ fault can only be seen at the monitor points after it.
 ```
 python -m fault_prop.stage1 examples/poly_tomsg/poly_tomsg_O3.dis --fault 0x32 --noalias --json s1.json
 python -m fault_prop.stage2 s1.json --json s2.json
-python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json --json s3.json
+python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
+    --fault-models skip,reg-writeback,computation --json s3.json
 ```
 
 **Domain** (`domain.json`). In the Kyber reference decryption (`indcpa_dec`),
@@ -49,14 +50,16 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json --j
 Barrett-reduced centered representative. `barrett_reduce` maps every int16 to
 exactly the 3329 values [-1664, 1664] (checked over all 65536 inputs). `msg` (32
 bytes) and `a` (512 bytes) are disjoint buffers anywhere in SRAM, the stack has 64
-bytes below sp, the flags at entry are any value.
+bytes below sp, the flags at entry are any value. The caller gets `msg` (the output);
+`a`, the callee-saved registers and the caller's frame must stay unchanged.
 
 **Stage 2**: 52 instructions converted, 5 already flag-setting, 9 without a
 flag-setting form (`addw`, `ubfx`, ...): 57 monitor points; the patched program
 passes the static verification.
 
-**Benign sets** (complete for the domain; upper case = flag set). One path, 2597
-instructions, 1731 monitor executions, 1885 solver queries; 154 values in all.
+**Benign sets** (upper case = flag set). One path, 2597 instructions, 1731 monitor
+executions, 1885 solver queries; 154 values in all. The function calls nothing, so
+no value depends on an unknown: every set is complete and exact.
 
 | address | instruction | origin | executions | benign NZCV |
 |---|---|---|---|---|
@@ -131,44 +134,60 @@ every set seen.
 
 **Campaign**: each input faults one execution k = t mod 32 of `0x32`, the faulted
 coefficient `a[8k+1]` takes each of its 3329 values once, the other coefficients
-are random; 35 fault values per input.
+are random. Three fault models apply to `addw` and each is run and reported on its
+own (flag corruption and memory data corruption do not apply: `addw` writes no flag
+and accesses no memory). Every run reached the site, every fault was injected, every
+faulty run returned to the caller; no golden run was flagged.
 
-| | runs | effective | detected | detected and effective |
-|---|---|---|---|---|
-| all fault values | 116,515 | 40,476 | 43,907 | 17,661 |
+Only the output decides whether a run is faulty: a run whose `msg` is wrong is a
+positive, a run whose `msg` is right counts as fault-free (a negative), whatever
+happened inside it, and a detection there is a false alarm. Every faulty run here is
+output-corrupt (no crash, hang, exit error or side effect).
 
-TPR: **43.6 %** of the effective runs (37.7 % of all faulty runs). No golden run
-was flagged; every run ended normally.
+| model | runs | faulty | right output | TP | FP | TPR | FPR |
+|---|---|---|---|---|---|---|---|
+| instruction skip | 3329 | 1664 | 1665 | 0 | 1 | **0.00 %** | 0.06 % |
+| register write-back corruption | 113,186 | 38,812 | 74,374 | 17,661 | 26,245 | **45.50 %** | **35.29 %** |
+| computation corruption | 113,186 | 38,812 | 74,374 | 17,661 | 26,245 | **45.50 %** | **35.29 %** |
 
-| fault value | effective | detected (effective) |
-|---|---|---|
-| skip | 1664 | 0 |
-| flip bit 0-7 | 0-2 each | 0 |
-| flip bit 8-14 | 254-2945 each | 0 |
-| flip bit 15 | 783 | 783 |
-| flip bit 16 | 1566 | 1044 |
-| flip bit 17-23 | 195-3231 each | all but 408 (bit 18) |
-| flip bit 24, 26-28 | 1560-3329 each | 0 |
-| flip bit 25 | 2704 | 2704 |
-| flip bit 29-31 | 0 | 0 (all 3329 runs detected each) |
-| set 0 | 1664 | 1664 |
-| set 0xffffffff | 1665 | 0 |
+`addw` sets no flags, so computation corruption gives exactly the write-back runs.
+Every run was activated but one (write-back sets `lr` to all ones when it already is,
+a = -833).
 
-| monitor point | detects | effective | only it |
+Register write-back corruption, per fault value (3329 runs each):
+
+| fault value | faulty | TP | FP |
 |---|---|---|---|
-| `0x36 rsbs r4, lr, lr, lsl #6` | 9989 | 4368 | 3329 |
-| `0x3a rsbs lr, lr, r4, lsl #8` | 27,675 | 11,258 | 9831 |
-| `0x3e adds.w lr, lr, lr, lsl #2` | 30,747 | 7304 | 9052 |
-| `0x42 movs.w lr, lr, lsr #27` | 7050 | 587 | 0 |
-| `0x46 ands.w lr, lr, #2` | 7050 | 587 | 0 |
-| `0x4a orrs.w r3, r3, lr` | 7050 | 587 | 0 |
-| `0x54 movs.w lr, lr, lsl #1` | 7050 | 587 | 0 |
+| flip bit 0-7 | 0-2 each | 0 | 1 (bit 0), else 0 |
+| flip bit 8-14 | 254-2945 each | 0 | 0 |
+| flip bit 15 | 783 | 783 | 2546 |
+| flip bit 16 | 1566 | 1044 | 0 |
+| flip bit 17-23 | 195-3231 each | all but 408 (bit 18) | 98-3134 each |
+| flip bit 24, 26-28 | 1560-3329 each | 0 | 0 |
+| flip bit 25 | 2704 | 2704 | 625 |
+| flip bit 29-31 | 0 | 0 | 3329 each |
+| set 0 | 1664 | 1664 | 1665 |
+| set 0xffffffff | 1665 | 0 | 0 |
+
+| monitor point | TP | FP | faulty runs only it detects |
+|---|---|---|---|
+| `0x36 rsbs r4, lr, lr, lsl #6` | 4368 | 5620 | 2704 |
+| `0x3a rsbs lr, lr, r4, lsl #8` | 11,258 | 16,416 | 7653 |
+| `0x3e adds.w lr, lr, lr, lsl #2` | 7304 | 23,442 | 3177 |
+| `0x42 movs.w lr, lr, lsr #27` | 587 | 6463 | 0 |
+| `0x46 ands.w lr, lr, #2` | 587 | 6463 | 0 |
+| `0x4a orrs.w r3, r3, lr` | 587 | 6463 | 0 |
+| `0x54 movs.w lr, lr, lsl #1` | 587 | 6463 | 0 |
 
 Only the instructions of the same coefficient detect anything, plus `0x54` (the
 next coefficient's first shift), which shows the V flag `0x3e` left behind (`movs`
 with a shift keeps V). `0x42`, `0x46`, `0x4a` and `0x54` detect the same runs,
 all of them also detected by `0x3e`, so `0x36`, `0x3a` and `0x3e` alone reach the
-same TPR; each of the three detects runs that the other two miss.
-The effective faults that no monitor point sees give a value that a valid
-coefficient could also give: skipping the `addw` leaves `lr = 2a`, inside the range
-of `2a + 1665`, and the flags after it depend only on the sign and the range.
+same TPR and FPR; each of the three detects faulty runs that the other two miss
+(2704, 7653 and 3699; the table's 3177 for `0x3e` leaves out the runs `0x42`-`0x54`
+also see). The faulty runs that no monitor point sees give a value that
+a valid coefficient could also give: skipping the `addw` leaves `lr = 2a`, inside
+the range of `2a + 1665`, and the flags after it depend only on the sign and the
+range. The false alarms come from corruptions that throw the value out of range in
+bits the message bit does not depend on: `t = (lr * 80635 >> 28) & 1` is computed
+modulo 2^32, so bits 29-31 of `lr` never reach bit 28 of the product.
