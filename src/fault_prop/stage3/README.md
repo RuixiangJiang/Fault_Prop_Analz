@@ -46,11 +46,23 @@ Completeness rests on three things.
    Z3 terms over the inputs; addresses are resolved to (object, offset), so a load
    reads exactly what was stored. Where the program does something the domain does
    not describe, Stage 3 either stops (a store outside every object, an indirect
-   jump to an unknown target, an external call that gets a pointer into the
-   caller's frame) or uses an **unknown value**: the result of a call to code
-   outside the listing (r0-r3, r12, the flags, every object, the stack below sp),
-   a load outside every object. An unknown value can take any value, so the set
-   stays complete.
+   jump to an unknown target, an external call that can reach the caller's frame)
+   or uses an **unknown value**: what a call to code outside the listing may change
+   (r0-r3, r12, every flag it may write - N, Z, C, V, Q and GE - every object, the
+   stack below sp, and its stack arguments), a load outside every object. An unknown
+   value can take any value, so the set stays complete.
+
+   **External calls and the caller's frame.** The frame from sp up to the top of
+   the stack is kept across a call, so the callee must not be able to reach it.
+   Every value the callee receives is checked: r0-r3, every word of every object,
+   and its stack arguments. If one can point into `[sp, top of the stack)` under
+   the path condition, the solver gives an example (`r0 ... (e.g. sp + 0x0)`) and
+   Stage 3 stops. This works for any form of address (`sp + r1` with r1 from the
+   domain, an address stored in an object), not only base + constant. Only values
+   derived from sp are checked: inputs, constants and earlier calls' results
+   predate the frame and are taken not to point into it. The callee's stack
+   arguments are `call_stack_args` words at sp (domain, default 0); the callee owns
+   them and may write them, so they become unknown.
 3. **Enumeration until unsat.** For each execution e of m, the solver gets
    `domain ∧ path(e) ∧ nzcv(e) ∉ B_m` until it answers unsat (`unknown` stops
    Stage 3). At that point no valid input on that path gives a new value. B_m is
@@ -70,7 +82,10 @@ the quantifier. Every confirmed value keeps its model as a witness input.
 Step 4 checks both attributes concretely, independently of the symbolic semantics:
 each confirmed value's witness is replayed in Unicorn and must show it (else the
 monitor point is not exact), and a sweep of valid inputs must show no value outside
-B_m (else it is not complete, and the run fails). The sweep can only find a
+B_m. Every golden run of the campaign is checked the same way. A monitor point that
+any concrete fault-free run shows outside its set is **not complete** (all such
+points are kept in `violated_monitors`, whatever the length of the example lists),
+and the run fails. The sweep can only find a
 counterexample, not prove completeness. The P-code semantics themselves (pypcode's
 SLEIGH specification plus Stage 3's Z3 translation) are tested against Unicorn
 instruction by instruction (`tests/stage3`).
@@ -110,20 +125,33 @@ matches Stage 1's: `data` → `reg-writeback`, `skip` → `skip`, `regs` → `re
 
 - **Inputs.** Step 2 records which registers the site reads at each execution. If
   every execution reads exactly one input element (poly_tomsg at `0x32`: execution
-  k reads `a[8k+1]`), the campaign sweeps that element over its whole range:
-  input t faults execution k = t mod K, with element value number t; the other
-  elements are random. For poly_tomsg, 3329 inputs: every value of the faulted
-  coefficient is tried with every fault value. Otherwise, `--inputs N` random
-  inputs (default 1000); inputs whose run never executes the site are counted and
-  skipped.
-- **Runs.** Each input runs to just before the faulted execution, the state is
-  saved, the golden run continues without the fault, and every faulty run restarts
-  from the saved state.
+  k reads `a[8k+1]`), the campaign sweeps that element: input t faults execution
+  k = t mod K, with sample value number t; the other elements are random. The
+  sample is the whole range if it has at most `--inputs` values (default 4096),
+  else a **stratified** sample: the boundaries (both ends and their neighbours,
+  0, ±1, the middle, powers of two and those minus one, of either sign) and one
+  random value from each equal-width stratum of the rest. For poly_tomsg, 3329
+  inputs: every value of the faulted coefficient with every fault value; with
+  `--inputs 128`, 128 values spread over [-1664, 1664] with its boundaries.
+  Otherwise, `--inputs N` random inputs (default 1000; elements uniform, a boundary
+  value one time in eight); inputs whose run never executes the site are counted
+  and skipped. No range is ever listed whole: a uint32 range is sampled.
+- **Runs.** Each input runs to just before the faulted execution. The state is
+  saved: the registers and every mapped page. The golden run continues without the
+  fault, and every faulty run restarts from the saved state. A write hook records
+  every page a run's stores touch (memory outside the domain's objects and code
+  pages included), and exactly those pages are restored before the next run
+  (translations of a restored page are dropped, in case a stray store hit code). The
+  golden run and every faulty run get what is left of the step budget
+  (`--max-steps`) after the run to the saved state, so a whole run has one budget.
 - **Reached, injected, activated.** Per faulty run: the faulted execution happened
   (reached); the fault was applied (injected: the NOP ran, the register or flag was
   written, the memory access happened); the architectural state right after the
-  instruction (pc, r0-r12, sp, lr, NZCV, the bytes of every object and of the stack)
-  differs from the golden run's (activated). A flip is always activated; setting a
+  instruction differs from the golden run's (activated). That state is pc, r0-r12,
+  sp, lr, N Z C V Q and GE, the IT state, and the bytes of every page either run
+  wrote so far (memory outside the objects and code bytes included). Unicorn does
+  not expose the IT state inside a block, so it is tracked from the IT instructions
+  that ran (IT address, next slot). A flip is always activated; setting a
   register to the value it already has, or skipping an instruction that would not
   change anything, is not. These are counts of how far the fault got; they decide
   nothing about whether the run is faulty.
@@ -145,11 +173,12 @@ matches Stage 1's: `data` → `reg-writeback`, `skip` → `skip`, `regs` → `re
   `crash`, `hang`, `exit-error`. A run that returns the right output is treated as a
   **fault-free run** (a negative), whatever happened inside it: `ineffective` and
   `side-effect-corrupt`. Detecting a negative is a false alarm.
-- **Rates**, per model, over the runs that reached the fault:
-  **TPR** = detected faulty runs / faulty runs, **FPR** = detected runs with the
-  right output / runs with the right output; the report also gives TP, FN, FP and
-  TN, per fault value and per monitor point (TP, FP, and the faulty runs only it
-  detects). A run cannot be detected without an activated fault (its records equal
+- **Rates**, per model, over the runs that reached the fault, from TP and FN
+  (faulty runs detected or not) and FP and TN (runs with the right output flagged
+  or not): **TPR** = TP / (TP + FN), **FPR** = FP / (FP + TN), **precision** =
+  TP / (TP + FP), **accuracy** = (TP + TN) / all. The same matrix and rates per
+  monitor point, as if it were the only check, with its **unique TP** (faulty runs
+  no other point detects); TP and FP per fault value. A run cannot be detected without an activated fault (its records equal
   the golden run's); the campaign counts such runs and fails if there are any. The
   benign sets stay those of fault-free runs: the flag values of a faulty run with
   the right output are not added, since the same values can occur in runs whose
@@ -157,24 +186,36 @@ matches Stage 1's: `data` → `reg-writeback`, `skip` → `skip`, `regs` → `re
 
 ### IT blocks in the concrete runs
 
-Unicorn (QEMU) translates an IT block as a whole: it does not call the code hook for
-an instruction whose IT condition fails, a stop requested inside a block takes
-effect only after it, and a pc written inside a block does not skip the
-instruction. Stage 3 therefore:
+Unicorn (QEMU) translates an IT block as a whole:
+- it does not call the code hook for an instruction whose IT condition fails;
+- it tests a slot's condition *before* calling that slot's hook, so a flag written
+  from a hook after slot i comes too late for slot i+1;
+- a stop requested inside a block (or a one-instruction run) takes effect only
+  after it, and a pc written inside a block does not skip the instruction;
+- register writes from a hook and code patches (with the translation cache
+  dropped) do take effect inside a block;
+- XPSR read in a hook shows N Z C V Q and GE, but not the IT bits.
 
+Stage 3 therefore:
 - records an execution when the hook is called, and evaluates no condition itself:
-  a fault that changes the flags, or skips the IT instruction (the slots then run
-  unconditionally), is recorded as the hardware runs it (the symbolic side also
-  counts only executed instructions);
-- stops a run only outside IT blocks: for a site inside a block, the saved state is
-  just before that block's IT instruction;
-- implements a skip by replacing the instruction with a NOP of the same size for
-  that one execution (code patched, translation cache dropped, restored after it),
-  so the IT state still advances and the later slots keep their conditions;
-- writes register, flag and memory corruptions from the hook, which takes effect
-  inside a block.
+  a fault that skips the IT instruction (the slots then run unconditionally) is
+  recorded as the hardware runs it (the symbolic side also counts only executed
+  instructions);
+- stops a run only outside IT blocks: for a fault site inside a block, the saved
+  state is just before that block's IT instruction;
+- runs that block **slot by slot** in every faulty run: each slot runs alone in a
+  one-slot IT trampoline with the slot's condition (on a scratch page at
+  `0x0e000000`), so it decodes and is predicated exactly as in the block, and the
+  fault is applied between slots, before the next condition test. A skip simply
+  does not run the slot (the IT state still advances). For every input, a
+  fault-free slot-by-slot run must reproduce the native golden run (records, end,
+  registers, outputs), or Stage 3 stops. Slots whose meaning depends on their
+  address (a literal load, `adr`, an immediate branch: their P-code differs when
+  lifted at another address) cannot run elsewhere, so a site in such a block is
+  refused;
+- tracks the IT state for the post state itself.
 
-`probe_unicorn()` checks these properties of the installed Unicorn when the checks
+`probe_unicorn()` checks the properties above that Stage 3 relies on when the checks
 or the campaign start, and stops with an error if one does not hold.
 
 ## 2. Input
@@ -197,7 +238,7 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
 | `--no-campaign` | skip the fault campaign |
 | `--fault-models M,...` | fault models of the campaign (default: the one matching Stage 1's) |
 | `--fault-regs R,...` | registers of `reg-file` (default: Stage 1's `--regs`) |
-| `--inputs N` | campaign inputs (default: the swept element's whole range, else 1000) |
+| `--inputs N` | campaign inputs (default: the swept element's whole range up to 4096 values, stratified beyond; else 1000 random) |
 | `--max-steps N` | instructions a concrete run may take before it counts as a hang (default 200000) |
 | `--seed N` | random seed |
 
@@ -216,7 +257,8 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
   "stack_bytes": 64,
   "flags": "any",
   "outputs":  {"objects": ["msg"], "registers": []},
-  "preserve": {"objects": ["a"]}
+  "preserve": {"objects": ["a"]},
+  "call_stack_args": 0
 }
 ```
 
@@ -234,8 +276,11 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
   caller's frame above it; lr is the caller's return address (odd, outside the
   listing).
 - `memory`: disjoint regions inside the 32-bit address space, not overlapping the
-  listing or the page at `0x0f000000` (the concrete runs' return address).
+  listing or the pages at `0x0f000000` (the concrete runs' return address) and
+  `0x0e000000` (their IT-slot trampolines).
 - `flags`: NZCV at entry, `"any"` or a number 0-15.
+- `call_stack_args` (default 0): 4-byte words an external callee receives on the
+  stack at sp (0-64). They become unknown at every external call.
 - `outputs` (needed by the campaign): the objects and registers the caller gets.
 - `preserve`: objects and registers that must not change; `registers` defaults to
   the AAPCS callee-saved r4-r11 and sp (minus any output). The caller's frame is
@@ -261,9 +306,10 @@ its origin (`already` or `converted`) and its number of executions (unconfirmed
 values in brackets), the checks (witnesses replayed, sweep runs and executions,
 values outside the sets, values the sweep did not show), and per fault site and
 model: targets, inputs, fault values, reached / injected / activated runs, faulty
-runs and runs with the right output, the effects with their detections, TPR and
-FPR, a table per fault value (runs, activated, faulty, TP, FP) and a table per
-detecting monitor point (TP, FP, faulty runs only it detects).
+runs and runs with the right output, the effects with their detections, TP FN FP
+TN, TPR, FPR, precision and accuracy, a table per fault value (runs, activated,
+faulty, TP, FP) and a table per detecting monitor point (TP, FN, FP, TN, TPR, FPR,
+precision, unique TP).
 
 ### JSON (`--json`)
 
@@ -273,8 +319,9 @@ detecting monitor point (TP, FP, faulty runs only it detects).
 | `entry` | the entry address |
 | `monitors` | per monitor point: `addr`, `text`, `origin`, `executions`, `benign` (the complete set; NZCV values, 4 bits N:Z:C:V), `confirmed`, `unconfirmed`, `complete`, `exact`, `depends_on` (unknown values its flags or path depend on), `mask` (16-bit: bit v set iff v is benign), `benign_text` (`nZCv`, upper case = set), `flags` (per flag: the values it takes), `witnesses` (confirmed value -> input) |
 | `symbolic` | paths, instructions, monitor executions, branch and enumeration queries, time, notes, ends |
-| `checks` | witness replay and sweep results, `ok` |
-| `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, golden runs and benign values outside the sets (must be empty), `faulty_effects`, `summary` (attempted, injected, activated, faulty, correct_output, TP, FN, FP, TN, TPR, FPR, `effects`, per fault value, per monitor point: `tp`, `fp`, `only_tp`), `runs`: one row per faulty run `[t, k, operand, fault, reached, injected, activated, effect, faulty, detected_by]` |
+| `checks` | witness replay and sweep results (`violated`: every value outside a set, per monitor), `ok` |
+| `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, golden runs and benign values outside the sets (`golden_outside` examples, `golden_violated` all; must be empty), `faulty_effects`, `summary` (attempted, injected, activated, faulty, correct_output, `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `effects`, per fault value, per monitor point: `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `unique_tp`), `runs`: one row per faulty run `[t, k, operand, fault, reached, injected, activated, effect, faulty, detected_by]` |
+| `violated_monitors` | monitor points some concrete fault-free run showed outside their set (sweep and golden runs; must be empty) |
 | `ok` | checks passed, no golden run flagged, no detection without an activated fault |
 
 `runs` is the detection matrix for Stage 4: row r is detected by monitor m iff m is
@@ -305,11 +352,11 @@ flag-setting instructions, 57 monitor points.
   without an activated fault; every faulty run returned (effects: only
   output-corrupt and ineffective, so faulty = output-corrupt).
 
-  | Model | Runs | Faulty | Right output | TP | FP | TPR | FPR |
-  | --- | --- | --- | --- | --- | --- | --- | --- |
-  | instruction skip | 3329 | 1664 | 1665 | 0 | 1 | **0.00 %** | 0.06 % |
-  | register write-back corruption | 113,186 | 38,812 | 74,374 | 17,661 | 26,245 | **45.50 %** | **35.29 %** |
-  | computation corruption | 113,186 | 38,812 | 74,374 | 17,661 | 26,245 | **45.50 %** | **35.29 %** |
+  | Model | Runs | Faulty | Right output | TP | FN | FP | TN | TPR | FPR | Precision | Accuracy |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | instruction skip | 3329 | 1664 | 1665 | 0 | 1664 | 1 | 1664 | **0.00 %** | 0.06 % | 0.00 % | 49.98 % |
+  | register write-back corruption | 113,186 | 38,812 | 74,374 | 17,661 | 21,151 | 26,245 | 48,129 | **45.50 %** | **35.29 %** | 40.22 % | 58.13 % |
+  | computation corruption | 113,186 | 38,812 | 74,374 | 17,661 | 21,151 | 26,245 | 48,129 | **45.50 %** | **35.29 %** | 40.22 % | 58.13 % |
 
   `addw` sets no flags, so computation corruption gives the same runs as write-back
   corruption here. A third of the write-back runs that leave `msg` right are
@@ -326,8 +373,9 @@ with these sets, and the baseline Stage 4 has to keep (TPR 45.50 % at FPR
 35.29 % for write-back corruption, every monitor point checked). For write-back
 corruption, `0x42`, `0x46`, `0x4a` and `0x54` detect the same runs, all of which
 `0x3e` detects too; `0x36`, `0x3a` and `0x3e` together detect every detected run,
-and each of them detects faulty runs the other two miss. Their false alarms differ
-widely: `0x3e` raises 23,442 for 7304 faulty runs, `0x36` 5620 for 4368.
+and each of them detects faulty runs the other two miss. Alone, they differ widely:
+`0x3a` has TPR 29.01 % at FPR 22.07 % (precision 40.68 %), `0x3e` 18.82 % at
+31.52 % (precision 23.76 %), `0x36` 11.25 % at 7.56 % (precision 43.73 %).
 
 ## 5. Limitations
 
@@ -336,10 +384,16 @@ widely: `0x3e` raises 23,442 for 7304 faulty runs, `0x36` 5620 for 4368.
   outside the domain may show other values (false alarms); a domain wider than the
   real one hides faults.
 - **One function, its listing.** The entry is one function; calls to code outside
-  the listing are summarised (r0-r3, r12, the flags, every object and the stack
-  below sp become unknown values). Values that need an unknown to take a
-  particular value are unconfirmed, and their monitor point is not exact. A
-  branch or tail call outside the listing stops Stage 3.
+  the listing are summarised (r0-r3, r12, the flags, every object, the stack below
+  sp and the stack arguments become unknown values). Values that need an unknown to
+  take a particular value are unconfirmed, and their monitor point is not exact. A
+  branch or tail call outside the listing stops Stage 3, as does a call that can
+  reach the caller's frame. Only values derived from sp are taken to point into
+  the frame; the callee is taken to follow the AAPCS (it writes the frame only
+  through pointers it receives, and its own stack arguments).
+- **IT blocks with address-dependent slots.** A fault site in an IT block whose
+  slots include a literal load, `adr` or an immediate branch is refused (the
+  slot-by-slot run cannot execute those elsewhere).
 - **Input-dependent loops** are explored path by path, up to `max_paths` (64) and
   `max_steps` per path; beyond that Stage 3 stops. Code with long data-dependent
   loops (rejection sampling, variable-time code) needs a smaller domain or a

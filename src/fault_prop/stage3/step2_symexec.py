@@ -16,8 +16,10 @@ unconfirmed). A store that resolves to no object, or that leaves its object, sto
 the analysis: a write to an unknown location could change any later value, and the
 benign sets would no longer be guaranteed complete.
 
-External calls (AAPCS): r0-r3, r12 and the flags get unknown values, lr the return
-address, and every object and the stack below sp become unknown. A return to the
+External calls (AAPCS): r0-r3, r12 and every flag the callee may change (N, Z, C, V,
+Q, GE) get unknown values, lr the return address, and every object, the stack below
+sp and the callee's stack arguments become unknown. If any value the callee receives
+can point into the caller's frame (checked with the solver), the analysis stops. A return to the
 caller (a jump to lr's value at entry) ends a path. Control going anywhere else that
 is not an instruction of the listing (a branch outside it, a fall through its end, a
 jump into the middle of an instruction) stops the analysis.
@@ -212,6 +214,7 @@ class SymExec:
         self.watch = set(watch)
         self.watched: dict[int, list[dict]] = {a: [] for a in self.watch}   # inputs per execution
         self.loaded: set[str] = set()            # objects some load reads
+        self._stack_memo: dict[int, bool] = {}
 
     # ---------------------------------------------------------------- helpers
     def fresh(self, bits: int, what: str):
@@ -444,34 +447,110 @@ class SymExec:
         return [(st, ("next", a, False))]        # a == L.insn.end: IT condition false
 
     def _external_call(self, st: _State, L: Lifted) -> None:
-        """AAPCS call to code outside the listing: r0-r3, r12 and the flags become
-        unknown, lr the return address; the callee may write every object and the
-        stack below sp, but not the caller's frame (sp and above). A pointer into the
-        frame in r0-r3 would let it write there too: refused."""
+        """AAPCS call to code outside the listing.
+
+        Unknown afterwards: r0-r3, r12, every flag the callee may change (N, Z, C, V,
+        Q, GE1-4), every object, the stack below sp, and the domain's call_stack_args
+        words at sp (the callee's stack arguments). lr is the return address.
+
+        The caller's frame (sp and above) is kept, so the callee must not be able to
+        reach it: if any value it receives - r0-r3, a word of an object, a stack
+        argument - can point into [sp, top of the stack), the solver finds an input
+        for it and Stage 3 stops. Only values derived from sp can point there (inputs
+        and constants predate the frame); for those the check is exact, whatever the
+        form of the address (sp + r1, a pointer stored in an object, ...)."""
+        where = f"{L.insn.addr:#x} ({L.insn.text})"
         self._note(f"{L.insn.text} at {L.insn.addr:#x}: external call, r0-r3, r12, the "
-                   "flags, every object and the stack below sp become unknown")
-        sp_obj, sp_off, _ = self.resolve(self.rget(st, *self.rmap["sp"]))
+                   "flags (N, Z, C, V, Q, GE), every object, the stack below sp and the "
+                   "stack arguments become unknown")
+        sp = self.rget(st, *self.rmap["sp"])
+        sp_obj, sp_off, _ = self.resolve(sp)
         if sp_obj != "stack":
-            raise Stage3Error(f"{L.insn.addr:#x} ({L.insn.text}): sp is not inside the stack "
-                              "at an external call")
+            raise Stage3Error(f"{where}: sp is not inside the stack at an external call")
+        nargs = 4 * self.dom.call_stack_args
+        if sp_off + nargs > self.dom.size("stack"):
+            raise Stage3Error(f"{where}: {self.dom.call_stack_args} stack arguments do not fit "
+                              "above sp")
+        top = z3.ZeroExt(1, self.dom.bases["stack"]) + self.dom.size("stack")
+
+        def check(v, what):
+            if not self._mentions_stack(v):
+                return
+            v33 = z3.ZeroExt(1, v)
+            cond = z3.And(z3.UGE(v33, z3.ZeroExt(1, sp)), z3.ULT(v33, top))
+            s = self.solver
+            s.push()
+            try:
+                s.add(*st.path)
+                r = s.check(cond)
+                reason = s.reason_unknown() if r == z3.unknown else ""
+                m = s.model() if r == z3.sat else None
+            finally:
+                s.pop()
+            self.queries += 1
+            if r == z3.unknown:
+                raise Stage3Error(f"{where}: cannot decide whether {what} can point into the "
+                                  f"caller's stack frame (solver: {reason})")
+            if r == z3.sat:
+                ex = m.eval(v - sp, model_completion=True).as_long()
+                raise Stage3Error(f"{where}: {what} can point into the caller's stack frame "
+                                  f"(e.g. sp + {ex:#x}); the callee could write it, so the "
+                                  "benign sets could not be guaranteed complete")
+
         for r in ("r0", "r1", "r2", "r3"):
-            obj, off, _ = self.resolve(self.rget(st, *self.rmap[r]))
-            if obj == "stack" and off >= sp_off:
-                raise Stage3Error(f"{L.insn.addr:#x} ({L.insn.text}): {r} points into the "
-                                  "caller's stack frame at an external call; what the callee "
-                                  "writes there is unknown")
+            check(self.rget(st, *self.rmap[r]), r)
+        for obj, mem in st.mem.items():                 # pointers the callee can load
+            if obj == "stack":
+                lo, hi = sp_off, sp_off + nargs          # its stack arguments
+            else:
+                lo, hi = 0, self.dom.size(obj)
+            starts = set()
+            for k, t in mem.items():
+                if lo <= k < hi and self._mentions_stack(t):
+                    starts |= {w for w in range(k - 3, k + 1) if lo <= w and w + 4 <= hi}
+            for w in sorted(starts):
+                word = z3.Concat(*[mem.get(w + b, self.dom.init_byte(obj, w + b))
+                                   for b in (3, 2, 1, 0)])
+                check(word, f"the word at {obj} + {w}" if obj != "stack" else
+                      f"the stack argument at sp + {w - sp_off}")
         for r in ("r0", "r1", "r2", "r3", "r12"):
-            o, s = self.rmap[r]
-            self.rput(st, o, s, self.fresh(32, r))
-        o, s = self.rmap["lr"]
-        self.rput(st, o, s, _bv(L.insn.end | 1, 32))
-        for f in FLAG_REGS:
-            o, s = self.rmap[f]
-            self.rput(st, o, s, z3.ZeroExt(7, self.fresh(1, f)))
+            o, sz = self.rmap[r]
+            self.rput(st, o, sz, self.fresh(32, r))
+        o, sz = self.rmap["lr"]
+        self.rput(st, o, sz, _bv(L.insn.end | 1, 32))
+        for f in FLAG_REGS + ("Q", "GE1", "GE2", "GE3", "GE4"):
+            o, sz = self.rmap[f]
+            self.rput(st, o, sz, z3.ZeroExt(7, self.fresh(1, f)))
+        if "cpsr" in self.rmap:                          # the whole-register view too
+            o, sz = self.rmap["cpsr"]
+            self.rput(st, o, sz, self.fresh(8 * sz, "cpsr"))
         for obj in st.mem:
-            top = sp_off if obj == "stack" else self.dom.size(obj)
-            for k in range(top):
+            if obj == "stack":
+                rng = list(range(sp_off)) + list(range(sp_off, sp_off + nargs))
+            else:
+                rng = range(self.dom.size(obj))
+            for k in rng:
                 st.mem[obj][k] = self.fresh(8, obj)
+
+    def _mentions_stack(self, t) -> bool:
+        """Whether term t depends on the stack's base address (a DAG walk, memoised)."""
+        memo = self._stack_memo
+        stack = [t]
+        while stack:
+            n = stack[-1]
+            k = n.get_id()
+            if k in memo:
+                stack.pop()
+                continue
+            kids = n.children()
+            todo = [c for c in kids if c.get_id() not in memo]
+            if todo:
+                stack.extend(todo)
+                continue
+            stack.pop()
+            memo[k] = (z3.eq(n, self.dom.bases["stack"]) if not kids
+                       else any(memo[c.get_id()] for c in kids))
+        return memo[t.get_id()]
 
     def nzcv(self, st: _State):
         f = [self.rget(st, self.rmap[n][0], 1) for n in FLAG_REGS]

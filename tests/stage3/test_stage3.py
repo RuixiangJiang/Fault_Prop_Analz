@@ -6,15 +6,20 @@ Snippets (tests/stage3/snippets): each runs through Stage 1, Stage 2 and Stage 3
 every monitor point's benign set (and its unconfirmed values) must equal the one in
 its header, derived by hand from the input domain. With unicorn, the run is repeated
 with the checks (witness replay, benign sweep) and a small fault campaign, which must
-pass. The other tests: the symbolic P-code semantics against Unicorn on random states
-(every instruction of the Stage-1 snippets and of poly_tomsg), every domain check,
-sampled inputs against the symbolic constraints, a solver 'unknown' at a branch, the
-Unicorn properties the IT-block handling relies on, fault injection inside IT blocks
-and into memory accesses against hand-computed results, the refusal of fault models
-that do not apply, the campaign rates, the refusal of unverified Stage-2 results, and
-poly_tomsg O3 at 0x32 (the benign sets of the README, checks, and reduced campaigns).
-Needs z3-solver and arm-none-eabi binutils (Stage 2 assembles the s-forms); the
-concrete parts need unicorn.
+pass. Among them: external calls that can reach the caller's frame through sp + r1
+or a pointer stored in an object (refused), one that provably cannot, stack
+arguments, GE flags changed by a callee, a stray store outside an object that the
+next faulty run must not see, and flag-setting instructions in every slot of an IT
+block. The other tests: the symbolic P-code semantics against Unicorn on random
+states, every domain check, sampled inputs against the symbolic constraints,
+stratified samples, a solver 'unknown' at a branch, the Unicorn properties the
+concrete runs rely on, fault injection in every IT slot and into memory accesses
+against hand-computed results (natively and slot by slot), one step budget per
+whole run, the refusal of fault models that do not apply, the campaign rates (only
+the output decides), the refusal of unverified Stage-2 results, and poly_tomsg O3 at
+0x32 (the benign sets of the README, checks, and reduced campaigns). Needs z3-solver
+and arm-none-eabi binutils (Stage 2 assembles the s-forms); the concrete parts need
+unicorn.
 """
 from __future__ import annotations
 
@@ -108,7 +113,7 @@ def _snippet_test(name, concrete):
             assert d["ok"] and d["checks"]["ok"], f"{name}: checks failed\n{report}"
             for c in d["campaigns"]:
                 sm = c["summary"]
-                assert not c["golden_outside"], name
+                assert not c["golden_outside"] and not c["golden_violated"], name
                 assert sm["detected_not_activated"] == 0, f"{name}: detection without fault"
                 assert sm["attempted"] == sm["injected"] == len(c["runs"]), name
             for expr in s.campaign:
@@ -345,7 +350,8 @@ def _run(m, dom, buf0, fault=None, site=None, nzcv=0):
 
 
 def test_unicorn_probe():
-    """The installed Unicorn behaves as the concrete runs assume inside IT blocks."""
+    """The installed Unicorn behaves as the concrete runs assume: IT blocks (hooks,
+    register writes, NOP patches) and Q / GE readable from XPSR in a hook."""
     need(concrete=True)
     from fault_prop.stage3.step4_concrete import _asm_probe
     assert all(_asm_probe().values()), _asm_probe()
@@ -356,7 +362,8 @@ def test_injection_inside_it_block():
     golden buf[1] = buf[0] + 1; skip leaves r2's input value and the else slot does not
     run; a write-back flip changes the stored value; with buf[0] >= 5 the slot does
     not execute and the fault is not reached. Stopping at the IT instruction and
-    continuing from the saved state gives the same results."""
+    continuing from the saved state, natively or slot by slot, gives the same
+    results."""
     need(concrete=True)
     from unicorn.arm_const import UC_ARM_REG_PC
     from fault_prop.stage3.step4_concrete import Fault
@@ -379,13 +386,15 @@ def test_injection_inside_it_block():
     pre = m.run(uc, 0x08000000, stop_site=it, stop_k=0)
     assert pre.status == "stopped" and uc.reg_read(UC_ARM_REG_PC) & ~1 == it
     ctx = uc.context_save()
-    for f, want in ((Fault("skip"), inp["regs"]["r2"]),
-                    (Fault("reg-writeback", "r2", "flip", 1 << 20), 4 ^ (1 << 20)),
-                    (Fault("none"), 4)):
-        uc.context_restore(ctx)
-        r = m.run(uc, it, fault=f, fault_site=site)
-        b = inp["bases"]["buf"]
-        assert int.from_bytes(bytes(uc.mem_read(b + 4, 4)), "little") == want, f.label()
+    for manual in (False, True):
+        for f, want in ((Fault("skip"), inp["regs"]["r2"]),
+                        (Fault("reg-writeback", "r2", "flip", 1 << 20), 4 ^ (1 << 20)),
+                        (Fault("none"), 4)):
+            uc.context_restore(ctx)
+            r = m.run(uc, it, fault=f, fault_site=site, manual=manual)
+            b = inp["bases"]["buf"]
+            got = int.from_bytes(bytes(uc.mem_read(b + 4, 4)), "little")
+            assert got == want, (manual, f.label())
 
 
 def test_flag_and_computation_inside_it_block():
@@ -402,6 +411,99 @@ def test_flag_and_computation_inside_it_block():
     assert (site, 0b0100) in r.records and w[1] == 4 and r.fault_injected
     r, w, _ = _run(m, dom, 3, Fault("computation", "r2", "flip", 1 << 31, nz=("N", "Z")), site)
     assert (site, 0b1000) in r.records and w[1] == 4 ^ (1 << 31)
+
+
+def test_faults_in_every_it_slot():
+    """ITTTT CC with adds.w in slots 1-3 (r1 = 3: no carry, every slot runs; golden
+    buf[1..4] = 4, 5, 6, 7; r3-r5 start at 0). Runs stop at the IT instruction and
+    run the block slot by slot, as the campaign does. A flipped C makes the later
+    slots fail their condition: at slot 1 they all stay 0, at slot 2 r4 and r5, at
+    slot 3 r5. A flipped N changes no condition (only the monitor's value).
+    Computation on slot 2 (bit 31) sets N from the wrong result and keeps C, so slots
+    3-4 still run. A skip of slot 2 leaves r3 at 0 and slots 3-4 still run (the IT
+    state advances). Without a fault the slot-by-slot run equals the native run.
+    (Natively, Unicorn tests a slot's condition before the hook that could flip the
+    flag: the flipped C at slot 1 would change nothing.)"""
+    need(concrete=True)
+    from fault_prop.stage3.step4_concrete import Fault
+    _, _, dom, m = _program("it_slots")
+    it, s1, s2, s3 = 0x0800000a, 0x0800000c, 0x08000010, 0x08000014
+
+    def outs(fault=None, site=s1, manual=True):
+        rng = random.Random(4)
+        inp = dom.sample(rng)
+        inp["elems"]["buf"][0] = 3
+        uc = m.new(inp, m.image(inp, rng))
+        pre = m.run(uc, 0x08000000, stop_site=it, stop_k=0)
+        assert pre.status == "stopped"
+        r = m.run(uc, it, fault=fault or Fault("none"), fault_site=site, manual=manual)
+        assert r.status == "returned", r.status
+        b = inp["bases"]["buf"]
+        return r, [int.from_bytes(bytes(uc.mem_read(b + 4 * i, 4)), "little")
+                   for i in range(1, 5)]
+
+    flip = lambda f: Fault("flag", f, "flip", 1, 1)               # noqa: E731
+    r0, w = outs(manual=False)
+    r1, w1 = outs()
+    assert w == w1 == [4, 5, 6, 7] and r0.records == r1.records and r0.final == r1.final
+    assert outs(flip("C"), s1)[1] == [4, 0, 0, 0]
+    assert outs(flip("C"), s1, manual=False)[1] == [4, 5, 6, 7]      # too late natively
+    assert outs(flip("C"), s2)[1] == [4, 5, 0, 0]
+    assert outs(flip("C"), s3)[1] == [4, 5, 6, 0]
+    r, w = outs(flip("N"), s2)
+    assert w == [4, 5, 6, 7] and (s2, 0b1000) in r.records and r.fault_injected
+    r, w = outs(Fault("computation", "r3", "flip", 1 << 31, nz=("N", "Z")), s2)
+    assert w == [4, 5 ^ (1 << 31), 6, 7] and (s2, 0b1000) in r.records
+    r, w = outs(Fault("skip"), s2)
+    assert w == [4, 0, 6, 7] and r.fault_injected and s2 not in [a for a, _ in r.records]
+    r, w = outs(Fault("reg-writeback", "r2", "flip", 1 << 4), s1)
+    assert w == [4 ^ 16, 5, 6, 7]
+
+
+def test_stratified_values():
+    """A sample of a range holds its boundaries (ends and neighbours, 0, +-1, powers of
+    two) and one value per stratum, sorted and distinct; a uint32 range is never
+    listed (its cover values are a 4096-value sample)."""
+    need()
+    code = (0x08000000, 0x08000100)
+    dom = load_domain({"objects": {"a": {"size": 512, "align": 2, "elements": {
+        "type": "int16", "range": [-1664, 1664]}}, "u": {"size": 8, "elements": {
+            "type": "uint32", "range": [0, 0xFFFFFFFF]}}},
+        "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0}, code)
+    a, u = dom.objects["a"], dom.objects["u"]
+    v = a.sample_values(128, random.Random(1))
+    assert len(v) == len(set(v)) == 128 and v == sorted(v)
+    assert {-1664, -1663, -1, 0, 1, 1663, 1664, 1024, -1024, 1023} <= set(v)
+    gaps = [y - x for x, y in zip(v, v[1:])]
+    assert max(gaps) <= 2 * 3329 // (128 - len(a.boundaries())) + 1, max(gaps)
+    assert a.sample_values(5000, random.Random(1)) == list(range(-1664, 1665))
+    assert len(a.cover_values()) == 3329
+    assert u.n_values == 1 << 32 and len(u.cover_values()) == 4096
+    assert {0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF} <= set(u.cover_values())
+    inp = dom.sample(random.Random(2), cover=7)
+    assert len(inp["elems"]["u"]) == 2
+
+
+def test_one_budget_per_run():
+    """A run continued from a saved state gets what the prefix left of the budget:
+    with max_steps = the whole run's length the golden continuation returns, with one
+    instruction less it hangs (separate budgets would let both halves finish)."""
+    need(concrete=True)
+    from fault_prop.stage3.step4_concrete import Fault, Machine
+    S2, _, dom, m = _program("effects")
+    rng = random.Random(3)
+    inp = dom.sample(rng)
+    img = m.image(inp, rng)
+    whole = m.run(m.new(inp, img), 0x08000000)
+    assert whole.status == "returned"
+    for steps, want in ((whole.steps, "returned"), (whole.steps - 1, "hung")):
+        mm = Machine(S2.patched, dom, [x["addr"] for x in S2.monitors], max_steps=steps)
+        uc = mm.new(inp, img)
+        pre = mm.run(uc, 0x08000000, stop_site=0x08000004, stop_k=3)
+        assert pre.status == "stopped" and 0 < pre.steps < steps
+        r = mm.run(uc, 0x08000004, fault=Fault("none"), fault_site=0x08000004,
+                   budget=mm.max_steps - pre.steps)
+        assert r.status == want, (steps, r.status)
 
 
 def test_memory_data_injection():
@@ -459,8 +561,9 @@ def test_fault_models_refused():
 def test_campaign_rates():
     """Only the output decides: output-corrupt and crash runs are faulty (positives);
     side-effect-corrupt and ineffective runs have the right output and count as
-    fault-free (negatives), so detecting them is a false positive. Rates are per
-    model over the runs that reached the fault; a detection without an activated
+    fault-free (negatives), so detecting them is a false positive. Rates (TPR, FPR,
+    precision, accuracy) are per model over the runs that reached the fault, and per
+    monitor point as if it were the only check; a detection without an activated
     fault is counted (it is an error)."""
     need()
     from fault_prop.stage3.step4_concrete import Fault
@@ -477,9 +580,12 @@ def test_campaign_rates():
     sm = c.summary()
     assert (sm["attempted"], sm["activated"], sm["faulty"], sm["correct_output"]) == (5, 4, 2, 3)
     assert (sm["tp"], sm["fn"], sm["fp"], sm["tn"]) == (1, 1, 2, 1)
-    assert (sm["tpr"], sm["fpr"]) == (0.5, 2 / 3)
-    assert sm["per_monitor"] == {0x20: {"tp": 1, "fp": 2, "only_tp": 1},
-                                 0x24: {"tp": 0, "fp": 1, "only_tp": 0}}
+    assert (sm["tpr"], sm["fpr"], sm["precision"], sm["accuracy"]) == (0.5, 2 / 3, 1 / 3, 0.4)
+    assert sm["per_monitor"] == {
+        0x20: {"tp": 1, "fn": 1, "fp": 2, "tn": 1, "tpr": 0.5, "fpr": 2 / 3,
+               "precision": 1 / 3, "accuracy": 0.4, "unique_tp": 1},
+        0x24: {"tp": 0, "fn": 2, "fp": 1, "tn": 2, "tpr": 0.0, "fpr": 1 / 3,
+               "precision": 0.0, "accuracy": 0.4, "unique_tp": 0}}
     assert sm["per_fault"]["r0 flip bit 0"] == {"runs": 5, "activated": 4, "faulty": 2,
                                                 "tp": 1, "fp": 2}
     assert not sm["effects"]["side-effect-corrupt"]["faulty"] and sm["effects"]["crash"]["faulty"]
@@ -542,8 +648,9 @@ def test_poly_tomsg_checks_and_campaign():
     """poly_tomsg O3: witness replay and benign sweep pass; campaigns over 128 inputs,
     one per model (skip, reg-writeback): no golden run flagged, every run reached and
     injected, no detection without an activated fault, TP + FN = faulty runs and
-    FP + TN = runs with the right output, some faulty runs detected, and the faulted
-    register's next use (0x36) among the detectors."""
+    FP + TN = runs with the right output (overall and per monitor), some faulty runs
+    detected, the faulted register's next use (0x36) among the detectors, and the 128
+    coefficient values a stratified sample of the whole range with its boundaries."""
     need(concrete=True)
     rc, report, d, err = _poly(["--random-runs", "50", "--inputs", "128",
                                 "--fault-models", "skip,reg-writeback"])
@@ -560,6 +667,11 @@ def test_poly_tomsg_checks_and_campaign():
     sm = d["campaigns"][1]["summary"]
     assert 0 < sm["tp"] < sm["faulty"] and sm["fp"] > 0
     assert sm["per_monitor"]["0x36"]["tp"] > 0
+    pm = sm["per_monitor"]["0x36"]
+    assert pm["tp"] + pm["fn"] == sm["faulty"] and pm["fp"] + pm["tn"] == sm["correct_output"]
+    ops = {r[2] for r in d["campaigns"][1]["runs"]}       # stratified, not the first 128
+    assert len(ops) == 128 and {-1664, -1663, -1, 0, 1, 1663, 1664} <= ops
+    assert max(ops) - min(ops) == 3328
 
 
 if __name__ == "__main__":

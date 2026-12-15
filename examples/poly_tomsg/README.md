@@ -144,11 +144,11 @@ positive, a run whose `msg` is right counts as fault-free (a negative), whatever
 happened inside it, and a detection there is a false alarm. Every faulty run here is
 output-corrupt (no crash, hang, exit error or side effect).
 
-| model | runs | faulty | right output | TP | FP | TPR | FPR |
-|---|---|---|---|---|---|---|---|
-| instruction skip | 3329 | 1664 | 1665 | 0 | 1 | **0.00 %** | 0.06 % |
-| register write-back corruption | 113,186 | 38,812 | 74,374 | 17,661 | 26,245 | **45.50 %** | **35.29 %** |
-| computation corruption | 113,186 | 38,812 | 74,374 | 17,661 | 26,245 | **45.50 %** | **35.29 %** |
+| model | runs | faulty | right output | TP | FN | FP | TN | TPR | FPR | precision | accuracy |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| instruction skip | 3329 | 1664 | 1665 | 0 | 1664 | 1 | 1664 | **0.00 %** | 0.06 % | 0.00 % | 49.98 % |
+| register write-back corruption | 113,186 | 38,812 | 74,374 | 17,661 | 21,151 | 26,245 | 48,129 | **45.50 %** | **35.29 %** | 40.22 % | 58.13 % |
+| computation corruption | 113,186 | 38,812 | 74,374 | 17,661 | 21,151 | 26,245 | 48,129 | **45.50 %** | **35.29 %** | 40.22 % | 58.13 % |
 
 `addw` sets no flags, so computation corruption gives exactly the write-back runs.
 Every run was activated but one (write-back sets `lr` to all ones when it already is,
@@ -169,23 +169,26 @@ Register write-back corruption, per fault value (3329 runs each):
 | set 0 | 1664 | 1664 | 1665 |
 | set 0xffffffff | 1665 | 0 | 0 |
 
-| monitor point | TP | FP | faulty runs only it detects |
-|---|---|---|---|
-| `0x36 rsbs r4, lr, lr, lsl #6` | 4368 | 5620 | 2704 |
-| `0x3a rsbs lr, lr, r4, lsl #8` | 11,258 | 16,416 | 7653 |
-| `0x3e adds.w lr, lr, lr, lsl #2` | 7304 | 23,442 | 3177 |
-| `0x42 movs.w lr, lr, lsr #27` | 587 | 6463 | 0 |
-| `0x46 ands.w lr, lr, #2` | 587 | 6463 | 0 |
-| `0x4a orrs.w r3, r3, lr` | 587 | 6463 | 0 |
-| `0x54 movs.w lr, lr, lsl #1` | 587 | 6463 | 0 |
+Each monitor point as the only check (TP + FN = 38,812 faulty runs, FP + TN =
+74,374 runs with the right output):
+
+| monitor point | TP | FN | FP | TN | TPR | FPR | precision | unique TP |
+|---|---|---|---|---|---|---|---|---|
+| `0x36 rsbs r4, lr, lr, lsl #6` | 4368 | 34,444 | 5620 | 68,754 | 11.25 % | 7.56 % | 43.73 % | 2704 |
+| `0x3a rsbs lr, lr, r4, lsl #8` | 11,258 | 27,554 | 16,416 | 57,958 | 29.01 % | 22.07 % | 40.68 % | 7653 |
+| `0x3e adds.w lr, lr, lr, lsl #2` | 7304 | 31,508 | 23,442 | 50,932 | 18.82 % | 31.52 % | 23.76 % | 3177 |
+| `0x42 movs.w lr, lr, lsr #27` | 587 | 38,225 | 6463 | 67,911 | 1.51 % | 8.69 % | 8.33 % | 0 |
+| `0x46 ands.w lr, lr, #2` | 587 | 38,225 | 6463 | 67,911 | 1.51 % | 8.69 % | 8.33 % | 0 |
+| `0x4a orrs.w r3, r3, lr` | 587 | 38,225 | 6463 | 67,911 | 1.51 % | 8.69 % | 8.33 % | 0 |
+| `0x54 movs.w lr, lr, lsl #1` | 587 | 38,225 | 6463 | 67,911 | 1.51 % | 8.69 % | 8.33 % | 0 |
 
 Only the instructions of the same coefficient detect anything, plus `0x54` (the
 next coefficient's first shift), which shows the V flag `0x3e` left behind (`movs`
 with a shift keeps V). `0x42`, `0x46`, `0x4a` and `0x54` detect the same runs,
 all of them also detected by `0x3e`, so `0x36`, `0x3a` and `0x3e` alone reach the
 same TPR and FPR; each of the three detects faulty runs that the other two miss
-(2704, 7653 and 3699; the table's 3177 for `0x3e` leaves out the runs `0x42`-`0x54`
-also see). The faulty runs that no monitor point sees give a value that
+(2704, 7653 and 3699; the table's unique TP of 3177 for `0x3e` leaves out the runs
+`0x42`-`0x54` also see). The faulty runs that no monitor point sees give a value that
 a valid coefficient could also give: skipping the `addw` leaves `lr = 2a`, inside
 the range of `2a + 1665`, and the flags after it depend only on the sign and the
 range. The false alarms come from corruptions that throw the value out of range in

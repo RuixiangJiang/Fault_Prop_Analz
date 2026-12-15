@@ -20,7 +20,8 @@ Domain file (JSON)
       "stack_bytes": 256,                            stack the function may use below sp
       "flags": "any",                                NZCV at entry: "any" or 0-15
       "outputs":  {"objects": ["msg"], "registers": []},     what the caller gets
-      "preserve": {"objects": ["a"], "registers": [...]}     what must stay unchanged
+      "preserve": {"objects": ["a"], "registers": [...]},    what must stay unchanged
+      "call_stack_args": 0                           stack words an external callee gets
     }
 
 Objects are disjoint and lie inside "memory"; their contents are given by
@@ -30,6 +31,9 @@ sp at entry is 8-byte aligned and has stack_bytes (a multiple of 8) below it, pl
 bytes above it for the caller's frame. lr at entry is the caller's return address:
 odd (Thumb) and outside the listing. Memory regions must not overlap each other or
 the listing.
+
+call_stack_args (default 0): 4-byte words an external callee may receive on the
+stack, at sp; it may also write them, so they become unknown at every external call.
 
 outputs and preserve are used by the fault campaign only (step 5): a fault is
 output-corrupt when an output differs from the fault-free run, side-effect-corrupt
@@ -52,7 +56,9 @@ ELEM = {"int8": (1, True), "uint8": (1, False), "int16": (2, True), "uint16": (2
         "int32": (4, True), "uint32": (4, False)}
 FLAG1 = ("NG", "ZR", "CY", "OV", "Q", "GE1", "GE2", "GE3", "GE4", "TB")
 CALLER_AREA = 64          # bytes above sp at entry (the caller's frame) in the stack object
+COVER_MAX = 4096          # most values a cover sweep or a campaign sweep takes from a range
 NEVER = 0x0F000000        # return address used by the concrete runs (as Stage 1/2 checkers)
+SCRATCH = 0x0E000000      # page of the concrete runs' IT-slot trampolines
 
 
 class Stage3Error(Exception):
@@ -70,6 +76,7 @@ class ObjSpec:
     align: int = 1
     elem_type: str | None = None
     elem_range: tuple[int, int] | None = None
+    _cover: list | None = None
 
     @property
     def width(self) -> int:
@@ -79,9 +86,57 @@ class ObjSpec:
     def count(self) -> int:
         return self.size // self.width if self.elem_type else 0
 
-    def values(self) -> list[int]:
+    @property
+    def n_values(self) -> int:
         lo, hi = self.elem_range
-        return list(range(lo, hi + 1))
+        return hi - lo + 1
+
+    def boundaries(self) -> list[int]:
+        """Values worth testing in any sample of the range: both ends and their
+        neighbours, zero and +-1, the middle, and the powers of two (and those minus
+        one) of either sign that the range holds."""
+        lo, hi = self.elem_range
+        cand = {lo, lo + 1, hi - 1, hi, 0, 1, -1, (lo + hi) // 2}
+        for k in range(1, 8 * self.width + 1):
+            cand |= {1 << k, (1 << k) - 1, -(1 << k), -(1 << k) + 1}
+        return sorted(v for v in cand if lo <= v <= hi)
+
+    def sample_values(self, n: int, rng: random.Random) -> list[int]:
+        """n distinct values of the range, sorted: the whole range if it has at most n
+        values, else every boundary value (as many as fit, both ends first) and one
+        random value from each of the remaining equal-width strata of the range."""
+        lo, hi = self.elem_range
+        if n >= self.n_values:
+            return list(range(lo, hi + 1))
+        b = self.boundaries()
+        if len(b) > n:                                   # keep the ends, thin the rest
+            inner = [v for v in b if v not in (lo, hi)]
+            step = len(inner) / max(n - 2, 1)
+            b = sorted({lo, hi} | {inner[int(i * step)] for i in range(max(n - 2, 0))})[:n]
+        chosen = set(b)
+        m = n - len(chosen)
+        width = self.n_values / m if m else 0
+        for i in range(m):                               # one value per stratum
+            a, z = lo + int(i * width), lo + int((i + 1) * width) - 1
+            z = max(a, min(z, hi))
+            v = rng.randint(a, z)
+            tries = 0
+            while v in chosen and tries < 8:
+                v, tries = rng.randint(a, z), tries + 1
+            chosen.add(v)
+        v = lo
+        while len(chosen) < n:                           # strata collided with boundaries
+            if v not in chosen:
+                chosen.add(v)
+            v += 1
+        return sorted(chosen)
+
+    def cover_values(self) -> list[int]:
+        """The values the cover sweep puts at every position: the whole range, or for
+        a range of more than COVER_MAX values a stratified sample with the boundaries."""
+        if self._cover is None:
+            self._cover = self.sample_values(COVER_MAX, random.Random(1234))
+        return self._cover
 
 
 @dataclass
@@ -96,6 +151,7 @@ class Domain:
     outputs: dict = field(default_factory=lambda: {"objects": [], "registers": []})
     preserve: dict = field(default_factory=lambda: {"objects": [], "registers": []})
     has_outputs: bool = False           # "outputs" given in the file
+    call_stack_args: int = 0            # words an external callee may get (and write) at sp
     bases: dict = field(default_factory=dict)        # object -> Z3 base address
     elems: dict = field(default_factory=dict)        # object -> [Z3 element]
     constraints: list = field(default_factory=list)
@@ -191,8 +247,9 @@ class Domain:
     # ------------------------------------------------------------------ concrete
     def sample(self, rng: random.Random, cover: int | None = None) -> dict:
         """A concrete valid input: object bases, element values, registers, NZCV.
-        cover=r: element i of every object gets value number (r + i) of its range,
-        so runs r = 0 .. |range|-1 put every value at every position."""
+        cover=r: element i of every object gets value number (r + i) of its cover
+        values (the whole range, or a stratified sample of a large one), so runs
+        r = 0 .. len-1 put every cover value at every position."""
         bases: dict[str, int] = {}
         for name, o in self.objects.items():
             for _ in range(2000):
@@ -214,10 +271,13 @@ class Domain:
         elems: dict[str, list[int]] = {}
         for name, o in self.objects.items():
             if o.elem_type:
-                vals = o.values()
-                if cover is None:
-                    elems[name] = [rng.choice(vals) for _ in range(o.count)]
+                lo, hi = o.elem_range
+                if cover is None:                          # uniform, with the boundary
+                    b = o.boundaries()                     # values one time in eight
+                    elems[name] = [rng.choice(b) if rng.random() < 0.125
+                                   else rng.randint(lo, hi) for _ in range(o.count)]
                 else:
+                    vals = o.cover_values()
                     elems[name] = [vals[(cover + i) % len(vals)] for i in range(o.count)]
         regs: dict[str, int] = {}
         for r in [f"r{i}" for i in range(13)]:
@@ -253,7 +313,7 @@ class Domain:
 GPR13 = [f"r{i}" for i in range(13)]
 AAPCS_PRESERVED = [f"r{i}" for i in range(4, 12)] + ["sp"]
 _KEYS = {"description", "objects", "registers", "memory", "stack_bytes", "flags",
-         "outputs", "preserve"}
+         "outputs", "preserve", "call_stack_args"}
 
 
 def _int(v, what: str) -> int:
@@ -304,9 +364,11 @@ def load_domain(path_or_dict, code: tuple[int, int]) -> Domain:
         if lo < code[1] and code[0] <= hi:
             raise Stage3Error(f"memory[{k}]: [{lo:#x}, {hi:#x}] overlaps the listing "
                               f"[{code[0]:#x}, {code[1]:#x})")
-        if lo <= NEVER + 0xFFF and NEVER <= hi:
-            raise Stage3Error(f"memory[{k}]: [{lo:#x}, {hi:#x}] overlaps the page at {NEVER:#x} "
-                              "that the concrete runs use as the caller's return address")
+        for page, use in ((NEVER, "the caller's return address"),
+                          (SCRATCH, "the IT-slot trampolines")):
+            if lo <= page + 0xFFF and page <= hi:
+                raise Stage3Error(f"memory[{k}]: [{lo:#x}, {hi:#x}] overlaps the page at "
+                                  f"{page:#x} that the concrete runs use for {use}")
         mem.append((lo, hi))
     for a in range(len(mem)):
         for b in range(a + 1, len(mem)):
@@ -416,9 +478,12 @@ def load_domain(path_or_dict, code: tuple[int, int]) -> Domain:
         both = set(outputs[kind]) & set(preserve[kind])
         if both:
             raise Stage3Error(f"{', '.join(sorted(both))}: listed as output and as preserved")
+    nargs = _int(d.get("call_stack_args", 0), "call_stack_args")
+    if not 0 <= nargs <= 64:
+        raise Stage3Error(f"call_stack_args {nargs}: must be 0-64 (4-byte words)")
     dom = Domain(d.get("description", ""), objs, regs, mem, stack,
                  None if flags == "any" else flags, code, outputs, preserve,
-                 "outputs" in d).build()
+                 "outputs" in d, nargs).build()
     s = z3.Solver()
     s.add(*dom.constraints)
     r = s.check()

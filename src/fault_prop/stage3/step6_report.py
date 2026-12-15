@@ -15,7 +15,8 @@ JSON (--json)
     checks        witness replay and benign sweep results
     campaigns     one per fault site and fault model: site, model, model name,
                   targets, fault values, how inputs were chosen, summary (counts,
-                  TPR, FPR, effects, per fault value, per monitor: TP, FP), runs
+                  TP FN FP TN, TPR, FPR, precision, accuracy, effects, per fault
+                  value, per monitor: the same matrix and rates, unique TP), runs
                   [[t, k, operand, fault value index, reached, injected, activated,
                   effect, faulty, [detecting monitors]]] - the detection matrix for
                   Stage 4; faulty = 1 when the output is wrong or not delivered (a
@@ -45,11 +46,22 @@ class Stage3Result:
     campaigns: list[Campaign] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
+    @property
+    def violated_monitors(self) -> set[int]:
+        """Monitor points a concrete fault-free run showed a value outside the set:
+        the benign sweep and every golden run of the campaigns (all of them; the
+        lists of examples in the report are capped)."""
+        out = set(self.checks.violated) if self.checks is not None else set()
+        for c in self.campaigns:
+            out |= set(c.golden_violated)
+        return out
+
     def complete(self, m: int) -> bool:
         """Every value m shows in a fault-free run with a valid input is in its set:
         the solver enumeration ended with unsat (else Stage 3 stops), and no concrete
-        run showed a value outside it."""
-        return self.checks is None or all(a != m for a, *_ in self.checks.outside)
+        fault-free run - benign sweep or campaign golden run - showed a value outside
+        it."""
+        return m not in self.violated_monitors
 
     def exact(self, m: int) -> bool:
         """Complete, and every value has an input that shows it (confirmed for every
@@ -60,9 +72,8 @@ class Stage3Result:
 
     @property
     def ok(self) -> bool:
-        return ((self.checks is None or self.checks.ok)
-                and all(not c.golden_outside and not c.summary()["detected_not_activated"]
-                        for c in self.campaigns))
+        return ((self.checks is None or self.checks.ok) and not self.violated_monitors
+                and all(not c.summary()["detected_not_activated"] for c in self.campaigns))
 
 
 def _pct(x) -> str:
@@ -114,9 +125,9 @@ def print_report(r: Stage3Result) -> None:
                  else ""))
         for mon, v, what in c.replay_failures[:10]:
             print(f"      {mon:#x} {nzcv_text(v)}: {what}")
-        print(f"  benign sweep   : {c.runs} runs ({c.cover_runs} cover runs: every element value "
+        print(f"  benign sweep   : {c.runs} runs ({c.cover_runs} cover runs: every cover value "
               f"at every position; {c.runs - c.cover_runs} random), {c.executions} monitor "
-              f"executions, {len(c.outside)} outside the sets" +
+              f"executions, {sum(map(len, c.violated.values()))} values outside the sets" +
               (f", {c.abnormal} runs did not return" if c.abnormal else ""))
         for a, v, kind, run in c.outside[:10]:
             print(f"      {a:#x} showed {nzcv_text(v)} ({kind} run {run})")
@@ -139,17 +150,21 @@ def print_report(r: Stage3Result) -> None:
               + (", ..." if len(c.faults) > 3 else "") + f"), one execution each, "
               f"{c.golden_runs} inputs")
         print(f"  runs        : {sm['runs']}; reached {sm['attempted']}, injected "
-              f"{sm['injected']}, activated {sm['activated']}; golden runs outside the "
-              f"sets: {len(c.golden_outside)}")
+              f"{sm['injected']}, activated {sm['activated']}; golden-run values outside "
+              f"the sets: {sum(map(len, c.golden_violated.values()))}")
+        for t_, a, v in c.golden_outside[:10]:
+            print(f"      input {t_}: {a:#x} showed {nzcv_text(v)}")
         print(f"  outcome     : {sm['faulty']} faulty (output wrong or not delivered), "
               f"{sm['correct_output']} with the right output (counted as fault-free)")
         print("  effects     : " + ", ".join(
             f"{e} {v['runs']} ({v['detected']} detected)" for e, v in sm["effects"].items()
             if v["runs"]))
+        print(f"  matrix      : TP {sm['tp']}, FN {sm['fn']}, FP {sm['fp']}, TN {sm['tn']}")
         print(f"  TPR         : {_pct(sm['tpr'])} ({sm['tp']} of {sm['faulty']} faulty runs "
               "detected)")
         print(f"  FPR         : {_pct(sm['fpr'])} ({sm['fp']} of {sm['correct_output']} "
               "runs with the right output flagged)")
+        print(f"  precision   : {_pct(sm['precision'])}; accuracy {_pct(sm['accuracy'])}")
         if sm["detected_not_activated"]:
             print(f"  ERROR       : {sm['detected_not_activated']} runs detected without an "
                   "activated fault")
@@ -159,11 +174,13 @@ def print_report(r: Stage3Result) -> None:
             print(f"  {lab:<22} {v['runs']:>6} {v['activated']:>9} {v['faulty']:>7} "
                   f"{v['tp']:>6} {v['fp']:>6}")
         if sm["per_monitor"]:
-            print(f"  {'monitor':<10}  {'instruction':<{w}}  {'TP':>6} {'FP':>6} "
-                  f"{'only it (TP)':>12}")
+            print("  per monitor point, as the only check:")
+            print(f"  {'monitor':<10}  {'instruction':<{w}}  {'TP':>6} {'FN':>6} {'FP':>6} "
+                  f"{'TN':>6} {'TPR':>7} {'FPR':>7} {'prec.':>7} {'unique TP':>9}")
             for a, v in sorted(sm["per_monitor"].items()):
-                print(f"  {a:#010x}  {text[a]:<{w}}  {v['tp']:>6} {v['fp']:>6} "
-                      f"{v['only_tp']:>12}")
+                print(f"  {a:#010x}  {text[a]:<{w}}  {v['tp']:>6} {v['fn']:>6} {v['fp']:>6} "
+                      f"{v['tn']:>6} {_pct(v['tpr']):>7} {_pct(v['fpr']):>7} "
+                      f"{_pct(v['precision']):>7} {v['unique_tp']:>9}")
     for n in sym.notes + ben.notes + r.notes:
         print(f"note: {n}")
 
@@ -192,7 +209,9 @@ def to_json(path: str, r: Stage3Result) -> None:
         checks = {"replayed": c.replayed, "not_replayed": c.not_replayed,
                   "replay_failures": [list(x) for x in c.replay_failures],
                   "sweep_runs": c.runs, "cover_runs": c.cover_runs, "executions": c.executions,
-                  "outside": [list(x) for x in c.outside], "abnormal": c.abnormal, "ok": c.ok}
+                  "outside": [list(x) for x in c.outside],
+                  "violated": {f"{a:#x}": sorted(v) for a, v in c.violated.items()},
+                  "abnormal": c.abnormal, "ok": c.ok}
     camps = []
     for c in r.campaigns:
         sm = c.summary()
@@ -202,7 +221,9 @@ def to_json(path: str, r: Stage3Result) -> None:
             "model_name": c.name, "targets": c.targets, "anchor": c.anchor,
             "faults": [f.label() for f in c.faults], "executions": c.executions,
             "inputs": c.sweep, "golden_runs": c.golden_runs,
-            "golden_outside": [list(x) for x in c.golden_outside], "summary": sm,
+            "golden_outside": [list(x) for x in c.golden_outside],
+            "golden_violated": {f"{a:#x}": sorted(v) for a, v in c.golden_violated.items()},
+            "summary": sm,
             "effects": list(EFFECTS), "faulty_effects": list(FAULTY),
             "run_fields": ["t", "k", "operand", "fault", "reached", "injected", "activated",
                            "effect", "faulty", "detected_by"],
@@ -232,6 +253,7 @@ def to_json(path: str, r: Stage3Result) -> None:
                      "ends": sorted(set(r.sym.ends))},
         "checks": checks,
         "campaigns": camps,
+        "violated_monitors": sorted(r.violated_monitors),
         "ok": r.ok,
     }
     with open(path, "w") as fh:

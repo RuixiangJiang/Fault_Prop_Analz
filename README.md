@@ -164,8 +164,9 @@ fault was reached, injected and activated, its effect on the function's outputs
 (output-corrupt, side-effect-corrupt, crash, hang, exit-error, ineffective) and
 which monitor points see a value outside their set. Only the output decides: a run
 whose output is right counts as fault-free, so detecting it is a false alarm. Per
-model it reports TPR (faulty runs detected) and FPR (runs with the right output
-flagged); `--json` writes the sets and this detection matrix for Stage 4. Details
+model it reports the confusion matrix with TPR, FPR, precision and accuracy, overall
+and per monitor point; `--json` writes the sets and this detection matrix for
+Stage 4. Details
 and limitations: `src/fault_prop/stage3/README.md`.
 
 ## Tests

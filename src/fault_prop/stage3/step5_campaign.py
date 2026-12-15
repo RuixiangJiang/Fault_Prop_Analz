@@ -26,15 +26,23 @@ Stage 3 does not implement (pc / control-flow corruption, instruction replacemen
 memory address corruption, multiple faults).
 
 Runs. A fault hits the k-th execution of the fault site. For each input:
-    1. run to just before the k-th execution, save the state (for a site inside an
-       IT block: just before the IT instruction of that block, since Unicorn cannot
-       stop inside a block)
+    1. run to just before the k-th execution, save the state: registers, and every
+       mapped page (for a site inside an IT block: just before the IT instruction of
+       that block, since Unicorn cannot stop inside a block; the faulty runs then
+       execute that block slot by slot, so a corrupted flag reaches the next slot's
+       condition - Machine.run, manual - and a fault-free slot-by-slot run must equal
+       the native golden run for every input)
     2. continue without a fault: the golden run
-    3. for each model and each fault value: restore the state, continue with the fault
+    3. for each model and each fault value: restore the registers and every page a
+       store wrote since the saved state (a write hook records them, code pages
+       included; translations of restored pages are dropped), continue with the fault
+The golden run and every faulty run get what is left of the step budget after the
+run to the saved state, so a whole run has one budget.
 Each faulty run records whether the faulted execution was reached, whether the fault
-was injected, and whether it was activated (the architectural state right after the
-instruction - registers, flags, pc, the bytes of every object and of the stack -
-differs from the golden run's).
+was injected, and whether it was activated: the architectural state right after the
+instruction differs from the golden run's - pc, r0-r12, sp, lr, N Z C V Q GE, the IT
+state, and the bytes of every page either run wrote (memory outside the domain's
+objects and code bytes included).
 
 Effect of a run, against the golden run (the domain's outputs and preserve):
     crash                 Unicorn stopped with an error (bad access, bad instruction)
@@ -51,19 +59,24 @@ exit-error). A run that returns the right output is treated as a fault-free run 
 negative), whatever happened inside it: ineffective and side-effect-corrupt runs.
 Detecting a negative is a false alarm.
 
-Rates per model, over the runs that reached the fault:
-    TPR = detected faulty runs / faulty runs           (true positives / positives)
-    FPR = detected correct-output runs / correct-output runs
+Rates per model, over the runs that reached the fault (TP, FN: faulty runs detected or
+not; FP, TN: correct-output runs detected or not):
+    TPR = TP / (TP + FN)        FPR = FP / (FP + TN)
+    precision = TP / (TP + FP)  accuracy = (TP + TN) / all
+and the same matrix per monitor point (as if it were the only check), with the faulty
+runs only it detects (unique TP).
 Reached, injected and activated are counts of the fault's progress, not bases of a
 rate. A detection without an activated fault is impossible (the run then equals the
 golden run) and is counted as an error.
 
 Inputs. Step 2 records, for every execution of the fault site, the terms of the
 registers it reads. If each execution reads exactly one input element (poly_tomsg at
-0x32: lr = 2 * a[8k+1]), the campaign sweeps that element over its whole range:
-input t faults execution k = t mod K with element value number t, the other elements
-random, so every value of the faulted operand is tried with every fault value.
-Otherwise the inputs are random.
+0x32: lr = 2 * a[8k+1]), the campaign sweeps that element: its whole range if it has
+at most --inputs values (default 4096), else a stratified sample - the boundary
+values (both ends and their neighbours, 0, +-1, the middle, powers of two and those
+minus one) and one random value from each equal-width stratum of the rest. Input t
+faults execution k = t mod K with sample value number t, the other elements random.
+Otherwise the inputs are random (uniform, boundary values one time in eight).
 """
 from __future__ import annotations
 
@@ -76,7 +89,7 @@ import z3.z3util
 
 from ..stage1.step2_lift import Lifted
 from ..stage2.step6_monitor import it_block
-from .step1_load import CALLER_AREA, Domain, Stage3Error
+from .step1_load import CALLER_AREA, COVER_MAX, Domain, Stage3Error
 from .step2_symexec import SymResult
 from .step3_benign import Benign
 from .step4_concrete import Fault, Machine
@@ -219,7 +232,9 @@ class Campaign:
     runs: list[FaultRun] = field(default_factory=list)
     golden_runs: int = 0
     site_not_run: int = 0          # inputs whose run never executes the site
-    golden_outside: list = field(default_factory=list)   # benign values outside B (must be empty)
+    golden_outside: list = field(default_factory=list)   # (input, monitor, value) of golden
+                                                         # runs outside B (capped; must be empty)
+    golden_violated: dict = field(default_factory=dict)  # monitor -> those values (all)
     seconds: float = 0.0
 
     @property
@@ -230,11 +245,16 @@ class Campaign:
         att = [r for r in self.runs if r.reached]
         pos = [r for r in att if r.faulty]
         neg = [r for r in att if not r.faulty]
-        tp = sum(1 for r in pos if r.detected_by)
-        fp = sum(1 for r in neg if r.detected_by)
+        P, N = len(pos), len(neg)
 
         def rate(a, b):
             return a / b if b else None
+
+        def matrix(tp, fp) -> dict:
+            fn, tn = P - tp, N - fp
+            return {"tp": tp, "fn": fn, "fp": fp, "tn": tn,
+                    "tpr": rate(tp, P), "fpr": rate(fp, N),
+                    "precision": rate(tp, tp + fp), "accuracy": rate(tp + tn, P + N)}
 
         per_fault = {}
         for i, f in enumerate(self.faults):
@@ -244,15 +264,20 @@ class Campaign:
                 "faulty": sum(r.faulty for r in rs),
                 "tp": sum(bool(r.detected_by) and r.faulty for r in rs),
                 "fp": sum(bool(r.detected_by) and not r.faulty for r in rs)}
-        per_mon: dict[int, dict] = {}
+        mon_tp: dict[int, int] = {}
+        mon_fp: dict[int, int] = {}
+        mon_unique: dict[int, int] = {}
         for r in att:
             for a in r.detected_by:
-                d = per_mon.setdefault(a, {"tp": 0, "fp": 0, "only_tp": 0})
                 if r.faulty:
-                    d["tp"] += 1
-                    d["only_tp"] += len(r.detected_by) == 1
+                    mon_tp[a] = mon_tp.get(a, 0) + 1
+                    if len(r.detected_by) == 1:
+                        mon_unique[a] = mon_unique.get(a, 0) + 1
                 else:
-                    d["fp"] += 1
+                    mon_fp[a] = mon_fp.get(a, 0) + 1
+        per_mon = {a: {**matrix(mon_tp.get(a, 0), mon_fp.get(a, 0)),
+                       "unique_tp": mon_unique.get(a, 0)}
+                   for a in sorted(set(mon_tp) | set(mon_fp))}
         effects = {e: {"runs": 0, "detected": 0, "faulty": e in FAULTY} for e in EFFECTS}
         for r in att:
             effects[r.effect]["runs"] += 1
@@ -261,9 +286,9 @@ class Campaign:
                 "inputs_without_site": self.site_not_run,
                 "attempted": len(att), "injected": sum(r.injected for r in att),
                 "activated": sum(r.activated for r in att),
-                "faulty": len(pos), "correct_output": len(neg),
-                "tp": tp, "fn": len(pos) - tp, "fp": fp, "tn": len(neg) - fp,
-                "tpr": rate(tp, len(pos)), "fpr": rate(fp, len(neg)),
+                "faulty": P, "correct_output": N,
+                **matrix(sum(1 for r in pos if r.detected_by),
+                         sum(1 for r in neg if r.detected_by)),
                 "detected_not_activated": sum(1 for r in att
                                               if r.detected_by and not r.activated),
                 "effects": effects, "per_fault": per_fault, "per_monitor": per_mon}
@@ -342,14 +367,26 @@ def campaign(m: Machine, dom: Domain, ben: Benign, sym: SymResult, lifted: list[
         raise Stage3Error(f"fault site {site:#x} is predicated but its IT instruction was not "
                           "found within 4 instructions")
     anchor = itb["it_address"] if itb else site
+    manual = anchor != site                  # inside an IT block: run it slot by slot
+    if manual:
+        for a in m.it_blocks.get(anchor, []):
+            if m.pc_relative(a):
+                raise Stage3Error(f"fault site {site:#x} is in the IT block at {anchor:#x}, "
+                                  f"whose slot {a:#x} ({m.addrs[a].text}) depends on its "
+                                  "address: the slot-by-slot run that injects a fault inside "
+                                  "a block cannot execute it elsewhere")
     sweep = swept_elements(dom, sym, site)
     K = len(sym.watched.get(site, [])) if sym.paths == 1 else None
     if sweep:
         obj = sweep[0][0]
-        vals = dom.objects[obj].values()
-        n = len(vals) if inputs is None else min(inputs, len(vals))
-        how = (f"each execution of the site reads one element of {obj}; that element sweeps "
-               f"its {len(vals)} values" + ("" if n == len(vals) else f" (first {n})")
+        spec = dom.objects[obj]
+        total = spec.n_values
+        n = min(total, COVER_MAX if inputs is None else inputs)
+        vals = spec.sample_values(n, random.Random(seed + 1))
+        how = (f"each execution of the site reads one element of {obj}; that element takes "
+               + (f"all its {total} values" if n == total else
+                  f"{n} of its {total} values (stratified: the boundaries, then one per "
+                  "stratum)")
                + f", execution k = t mod {K}, other elements random")
     else:
         vals = None
@@ -358,7 +395,6 @@ def campaign(m: Machine, dom: Domain, ben: Benign, sym: SymResult, lifted: list[
     camps = [Campaign(site, L_site.insn.text, model, fault["label"], targets, faults, K or 0,
                       how, None if anchor == site else anchor) for model, targets, faults in plans]
     rng = random.Random(seed)
-    regions = None
     for t in range(n):
         inp = dom.sample(rng)
         operand = None
@@ -368,7 +404,6 @@ def campaign(m: Machine, dom: Domain, ben: Benign, sym: SymResult, lifted: list[
             inp["elems"][o][i_el] = vals[t]
             operand = vals[t]
         img = m.image(inp, rng)
-        regions = [(b, dom.objects[o].size) for o, b in sorted(inp["bases"].items())]
         uc = m.new(inp, img)
         if not sweep or anchor != site:               # where the k-th execution starts
             probe = m.run(uc, entry, count=(site, anchor))
@@ -385,16 +420,31 @@ def campaign(m: Machine, dom: Domain, ben: Benign, sym: SymResult, lifted: list[
         pre = m.run(uc, entry, stop_site=anchor, stop_k=stop_k)
         if pre.status != "stopped":
             raise Stage3Error(f"fault site {site:#x}: execution {k} not reached ({pre.status})")
+        remaining = m.max_steps - pre.steps           # one budget for the whole run
         ctx = uc.context_save()
-        saved = {b: bytes(uc.mem_read(b, size)) for b, size in regions}
+        snap = {p: bytes(uc.mem_read(p, 0x1000))
+                for b, e, _ in uc.mem_regions() for p in range(b, e + 1, 0x1000)}
+        dirty: set[int] = set()
         sp0 = inp["bases"]["stack"] + dom.stack_bytes
 
         def restore():
             uc.context_restore(ctx)
-            for b, data in saved.items():
-                uc.mem_write(b, data)
+            for p in dirty:
+                if p in snap:                         # (a store to an unmapped page is
+                    uc.mem_write(p, snap[p])          # recorded before it crashes)
+                    uc.ctl_remove_cache(p, p + 0x1000)    # code written by a stray store
+            dirty.clear()
 
-        gold = m.run(uc, anchor, fault=Fault("none"), fault_site=site, post_regions=regions)
+        def same_post(a, b) -> bool:
+            if a is None or b is None:
+                return a is b
+            if a[:4] != b[:4]:
+                return False
+            return all(a[4].get(p, snap.get(p)) == b[4].get(p, snap.get(p))
+                       for p in a[4].keys() | b[4].keys())
+
+        gold = m.run(uc, anchor, fault=Fault("none"), fault_site=site, post=True,
+                     budget=remaining, dirty=dirty)
         if gold.status != "returned":
             raise Stage3Error(f"input {t}: the fault-free run did not return to the caller "
                               f"({gold.status} at {gold.final['pc']:#x})")
@@ -413,18 +463,31 @@ def campaign(m: Machine, dom: Domain, ben: Benign, sym: SymResult, lifted: list[
                                   f"(input {t})")
         if bytes(uc.mem_read(sp0, CALLER_AREA)) != img[inp["bases"]["stack"]][-CALLER_AREA:]:
             raise Stage3Error(f"the fault-free run writes the caller's frame (input {t})")
+        gold_post = gold.post
+        if manual:                                    # the slot-by-slot run without a
+            restore()                                 # fault must be the native run
+            ref = m.run(uc, anchor, fault=Fault("none"), fault_site=site, post=True,
+                        budget=remaining, dirty=dirty, manual=True)
+            if (ref.records, ref.status, ref.final, _outcome(m, uc, ref, inp)) != \
+                    (gold.records, gold.status, gold.final, g_out):
+                raise Stage3Error(f"input {t}: running the IT block at {anchor:#x} slot by "
+                                  "slot does not reproduce the native fault-free run")
+            gold_post = ref.post
         for c in camps:
             c.golden_runs += 1
         for a, v in pre.records + gold.records:
-            if v not in ben.sets.get(a, ()) and len(camps[0].golden_outside) < 20:
+            if v not in ben.sets.get(a, ()):
                 for c in camps:
-                    c.golden_outside.append((t, a, v))
+                    c.golden_violated.setdefault(a, set()).add(v)
+                    if len(c.golden_outside) < 20:
+                        c.golden_outside.append((t, a, v))
         for c in camps:
             for i, f in enumerate(c.faults):
                 restore()
-                run = m.run(uc, anchor, fault=f, fault_site=site, post_regions=regions)
+                run = m.run(uc, anchor, fault=f, fault_site=site, post=True,
+                            budget=remaining, dirty=dirty, manual=manual)
                 det = sorted({a for a, v in run.records if v not in ben.sets.get(a, ())})
-                activated = run.fault_injected and run.post != gold.post
+                activated = run.fault_injected and not same_post(gold_post, run.post)
                 c.runs.append(FaultRun(t, k, operand, i, run.fault_reached, run.fault_injected,
                                        activated, effect_of(run, _outcome(m, uc, run, inp),
                                                             g_out), det))
