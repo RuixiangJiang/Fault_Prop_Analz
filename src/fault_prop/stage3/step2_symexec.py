@@ -1,0 +1,524 @@
+"""Step 2 - symbolic execution of the converted program over the input domain (Z3).
+
+The P-code of every instruction (Stage 1's lifting, SLEIGH fixes included) is
+executed on Z3 bit-vector terms. The initial state is the input domain of step 1:
+object base addresses, element values, registers and flags are Z3 variables with the
+domain's constraints. A branch whose condition the solver can decide is followed; one
+it cannot decide splits the path. Every time a monitor point executes, the path
+records its NZCV value (a 4-bit term N:Z:C:V) together with the path condition.
+
+Memory is a set of objects (the domain's buffers and the stack frame). An address
+must simplify to an object's base plus a constant; such loads and stores are exact.
+A load that resolves to no object returns a fresh variable (any value: the result
+stays complete, it may be less exact; the report lists it). A store that resolves to
+no object, or that leaves its object, stops the analysis: a write to an unknown
+location could change any later value, and the benign sets would no longer be
+guaranteed complete.
+
+External calls (AAPCS): r0-r3, r12, lr and the flags get fresh values and every
+object's contents become unknown. A return to the caller (a jump to lr's value at
+entry) ends a path, as does leaving the listing.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import z3
+
+from ..stage1.step2_lift import FLAG_REGS, Lifted, register_map
+from .step1_load import Domain, Stage3Error
+
+MASK32 = 0xFFFFFFFF
+
+
+@dataclass
+class Occurrence:
+    """One execution of a monitor point on one path."""
+    addr: int
+    index: int                 # n-th execution of this monitor on its path
+    nzcv: z3.BitVecRef         # 4 bits: N Z C V
+    path: list                 # path condition (list of Z3 booleans)
+
+
+@dataclass
+class _State:
+    regs: dict                 # register-space offset -> (size, term)
+    mem: dict                  # object name -> {offset: 8-bit term}
+    pc: int
+    path: list
+    steps: int = 0
+    seen: dict = field(default_factory=dict)      # monitor address -> executions so far
+
+    def copy(self) -> "_State":
+        return _State(dict(self.regs), {k: dict(v) for k, v in self.mem.items()}, self.pc,
+                      list(self.path), self.steps, dict(self.seen))
+
+
+@dataclass
+class SymResult:
+    occurrences: list[Occurrence]
+    paths: int
+    steps: int
+    notes: list[str]           # inexact spots (fresh values for unresolved loads, ...)
+    ends: list[str]            # how each path ended
+    watched: dict = field(default_factory=dict)   # site -> [{register: term}] per execution
+    loaded: set = field(default_factory=set)      # objects that some load reads
+
+
+def _bv(v: int, bits: int):
+    return z3.BitVecVal(v & ((1 << bits) - 1), bits)
+
+
+def _b2bv(cond, bits: int = 8):
+    return z3.If(cond, _bv(1, bits), _bv(0, bits))
+
+
+def _fit(x, bits: int):
+    """Zero-extend or truncate x to bits."""
+    n = x.size()
+    if n == bits:
+        return x
+    if n < bits:
+        return z3.ZeroExt(bits - n, x)
+    return z3.Extract(bits - 1, 0, x)
+
+
+def _shift(kind: str, x, y):
+    n = x.size()
+    if y.size() < n:
+        y = z3.ZeroExt(n - y.size(), y)
+    elif y.size() > n:
+        big = z3.UGE(y, _bv(n, y.size()))
+        y2 = z3.Extract(n - 1, 0, y)
+        if kind == "INT_SRIGHT":
+            return z3.If(big, x >> (n - 1), x >> y2)
+        return z3.If(big, _bv(0, n), z3.LShR(x, y2) if kind == "INT_RIGHT" else x << y2)
+    if kind == "INT_LEFT":
+        return x << y                      # SMT-LIB: shift >= width gives 0, as P-code
+    if kind == "INT_RIGHT":
+        return z3.LShR(x, y)
+    return x >> y                          # arithmetic: sign fill, as P-code
+
+
+def _sign(x):
+    return z3.Extract(x.size() - 1, x.size() - 1, x) == 1
+
+
+def pcode_op(oc: str, a: list, out_bits: int):
+    """Z3 term of one P-code operation (output width out_bits)."""
+    x = a[0] if a else None
+    y = a[1] if len(a) > 1 else None
+    if oc == "COPY":
+        return x
+    if oc == "INT_ADD":
+        return x + y
+    if oc == "INT_SUB":
+        return x - y
+    if oc == "INT_MULT":
+        return x * y
+    if oc == "INT_AND":
+        return x & y
+    if oc == "INT_OR":
+        return x | y
+    if oc == "INT_XOR":
+        return x ^ y
+    if oc in ("INT_LEFT", "INT_RIGHT", "INT_SRIGHT"):
+        return _shift(oc, x, y)
+    if oc == "INT_NEGATE":
+        return ~x
+    if oc == "INT_2COMP":
+        return -x
+    if oc == "INT_ZEXT":
+        return z3.ZeroExt(out_bits - x.size(), x)
+    if oc == "INT_SEXT":
+        return z3.SignExt(out_bits - x.size(), x)
+    if oc == "INT_EQUAL":
+        return _b2bv(x == y)
+    if oc == "INT_NOTEQUAL":
+        return _b2bv(x != y)
+    if oc == "INT_LESS":
+        return _b2bv(z3.ULT(x, y))
+    if oc == "INT_LESSEQUAL":
+        return _b2bv(z3.ULE(x, y))
+    if oc == "INT_SLESS":
+        return _b2bv(x < y)
+    if oc == "INT_SLESSEQUAL":
+        return _b2bv(x <= y)
+    if oc == "INT_CARRY":
+        n = x.size()
+        return _b2bv(z3.Extract(n, n, z3.ZeroExt(1, x) + z3.ZeroExt(1, y)) == 1)
+    if oc == "INT_SCARRY":
+        r = x + y
+        return _b2bv(z3.And(_sign(x) == _sign(y), _sign(r) != _sign(x)))
+    if oc == "INT_SBORROW":
+        r = x - y
+        return _b2bv(z3.And(_sign(x) != _sign(y), _sign(r) != _sign(x)))
+    if oc == "BOOL_NEGATE":
+        return _b2bv(x == 0, x.size())
+    if oc == "BOOL_AND":
+        return _b2bv(z3.And(x != 0, y != 0), x.size())
+    if oc == "BOOL_OR":
+        return _b2bv(z3.Or(x != 0, y != 0), x.size())
+    if oc == "BOOL_XOR":
+        return _b2bv(z3.Xor(x != 0, y != 0), x.size())
+    if oc == "PIECE":
+        return z3.Concat(x, y)
+    if oc == "INT_DIV":                   # Cortex-M UDIV by zero gives 0 (DIV_0_TRP off)
+        return z3.If(y == 0, _bv(0, x.size()), z3.UDiv(x, y))
+    if oc == "INT_REM":
+        return z3.If(y == 0, x, z3.URem(x, y))
+    if oc == "INT_SDIV":
+        return z3.If(y == 0, _bv(0, x.size()), x / y)
+    if oc == "INT_SREM":
+        return z3.If(y == 0, x, z3.SRem(x, y))
+    if oc == "POPCOUNT":
+        n = x.size()
+        s = sum(z3.ZeroExt(out_bits - 1, z3.Extract(i, i, x)) for i in range(n))
+        return s
+    if oc == "LZCOUNT":
+        n = x.size()
+        r = _bv(n, out_bits)
+        for i in range(n):                # highest set bit wins (last assignment)
+            r = z3.If(z3.Extract(i, i, x) == 1, _bv(n - 1 - i, out_bits), r)
+        return r
+    return None
+
+
+class SymExec:
+    """Symbolic executor of one program (list of Lifted) over one Domain."""
+
+    def __init__(self, lifted: list[Lifted], domain: Domain, monitors: set[int],
+                 max_steps: int = 400000, max_paths: int = 64, watch: set[int] = frozenset()):
+        self.L = {x.insn.addr: x for x in lifted}
+        self.code = (min(self.L), max(x.insn.end for x in lifted))
+        self.dom = domain
+        self.monitors = set(monitors)
+        self.max_steps = max_steps
+        self.max_paths = max_paths
+        self.rmap = register_map()
+        self.rname_exact = {}
+        for name, (off, size) in self.rmap.items():
+            self.rname_exact.setdefault((off, size), name)
+        self.solver = z3.Solver()
+        self.solver.add(*domain.constraints)
+        self.notes: list[str] = []
+        self._fresh = 0
+        self.watch = set(watch)
+        self.watched: dict[int, list[dict]] = {a: [] for a in self.watch}   # inputs per execution
+        self.loaded: set[str] = set()            # objects some load reads
+
+    # ---------------------------------------------------------------- helpers
+    def fresh(self, bits: int, what: str):
+        self._fresh += 1
+        return z3.BitVec(f"unknown{self._fresh}_{what}", bits)
+
+    def _note(self, text: str) -> None:
+        if text not in self.notes:
+            self.notes.append(text)
+
+    def _init_byte(self, off: int):
+        """Initial content of register-space byte off (from the domain's registers)."""
+        best = None
+        for name, (o, s) in self.rmap.items():
+            if o <= off < o + s and (best is None or s > best[2]):
+                best = (name, o, s)
+        if best is None:
+            return z3.BitVec(f"init_reg_{off:#x}", 8)
+        name, o, s = best
+        v = self.dom.reg_init(name, 8 * s)
+        b = off - o
+        return z3.Extract(8 * b + 7, 8 * b, v)
+
+    def rget(self, st: _State, off: int, size: int):
+        e = st.regs.get(off)
+        if e is not None and e[0] == size:
+            return e[1]
+        name = self.rname_exact.get((off, size))
+        if name is not None and not any(o < off + size and off < o + s
+                                        for o, (s, _) in st.regs.items()):
+            return self.dom.reg_init(name, 8 * size)      # untouched register: its input
+        parts = []
+        for b in range(off, off + size):
+            parts.append(self._byte(st.regs, b))
+        return parts[0] if size == 1 else z3.simplify(z3.Concat(*reversed(parts)))
+
+    def _byte(self, regs: dict, b: int):
+        for o, (s, t) in regs.items():
+            if o <= b < o + s:
+                return z3.Extract(8 * (b - o) + 7, 8 * (b - o), t) if s > 1 else t
+        return self._init_byte(b)
+
+    def rput(self, st: _State, off: int, size: int, val) -> None:
+        for o in [o for o, (s, _) in st.regs.items() if o < off + size and off < o + s]:
+            s, t = st.regs.pop(o)
+            for b in range(o, o + s):           # keep the bytes outside the new value
+                if not off <= b < off + size:
+                    st.regs[b] = (1, z3.Extract(8 * (b - o) + 7, 8 * (b - o), t) if s > 1 else t)
+        st.regs[off] = (size, val)
+
+    def resolve(self, addr) -> tuple[str | None, int | None, object]:
+        a = z3.simplify(addr)
+        if z3.is_bv_value(a):
+            return None, a.as_long(), a
+        terms = a.children() if z3.is_app_of(a, z3.Z3_OP_BADD) else [a]
+        const, syms = 0, []
+        for t in terms:
+            if z3.is_bv_value(t):
+                const += t.as_long()
+            else:
+                syms.append(t)
+        if len(syms) == 1:
+            obj = self.dom.object_of_base(syms[0])
+            if obj is not None:
+                off = const & MASK32
+                return obj, off - (1 << 32) if off >= 1 << 31 else off, a
+        return None, None, a
+
+    def load(self, st: _State, addr, size: int):
+        obj, off, a = self.resolve(addr)
+        if obj is not None and 0 <= off and off + size <= self.dom.size(obj):
+            self.loaded.add(obj)
+            parts = [st.mem[obj].get(off + i) for i in range(size)]
+            parts = [p if p is not None else self.dom.init_byte(obj, off + i)
+                     for i, p in enumerate(parts)]
+            return parts[0] if size == 1 else z3.simplify(z3.Concat(*reversed(parts)))
+        where = f"{obj}+{off}" if obj is not None else str(a)
+        self._note(f"load of {size} byte(s) from {where} (no domain object): any value assumed")
+        return self.fresh(8 * size, "load")
+
+    def store(self, st: _State, addr, size: int, val, insn) -> None:
+        obj, off, a = self.resolve(addr)
+        if obj is None or off < 0 or off + size > self.dom.size(obj):
+            where = f"{obj}+{off}" if obj is not None else str(a)
+            raise Stage3Error(f"{insn.addr:#x} ({insn.text}): store to {where}, outside every "
+                              "object of the input domain; the benign flag sets could not be "
+                              "guaranteed complete (describe the buffer in the domain)")
+        for i in range(size):
+            st.mem[obj][off + i] = z3.Extract(8 * i + 7, 8 * i, val) if size > 1 else val
+
+    def is_return(self, st: _State, target) -> bool:
+        t = z3.simplify(z3.Extract(31, 1, target) == z3.Extract(31, 1, self.dom.ret))
+        if z3.is_true(t):
+            return True
+        if z3.is_false(t):
+            return False
+        return self.decide(st, z3.Extract(31, 1, target) == z3.Extract(31, 1, self.dom.ret)) is True
+
+    def decide(self, st: _State, cond) -> bool | None:
+        """True / False if the solver can decide cond on this path, None if both hold."""
+        c = z3.simplify(cond)
+        if z3.is_true(c):
+            return True
+        if z3.is_false(c):
+            return False
+        s = self.solver
+        s.push()
+        s.add(*st.path)
+        can_t = s.check(c) == z3.sat
+        can_f = s.check(z3.Not(c)) == z3.sat
+        s.pop()
+        if can_t and not can_f:
+            return True
+        if can_f and not can_t:
+            return False
+        if not can_t and not can_f:
+            raise Stage3Error("infeasible path reached (inconsistent domain?)")
+        return None
+
+    # ---------------------------------------------------------------- one instruction
+    def get(self, st: _State, uniq: dict, v):
+        if v.space == "const":
+            return _bv(v.offset, 8 * v.size)
+        if v.space == "register":
+            return self.rget(st, v.offset, v.size)
+        if v.space == "unique":
+            e = uniq.get(v.offset)
+            if e is None or e[0] < v.size:
+                raise Stage3Error(f"read of unique[{v.offset:#x}:{v.size}] before it is written")
+            return e[1] if e[0] == v.size else z3.Extract(8 * v.size - 1, 0, e[1])
+        raise Stage3Error(f"varnode in space {v.space} not supported")
+
+    def put(self, st: _State, uniq: dict, v, val) -> None:
+        val = _fit(val, 8 * v.size)
+        if v.space == "register":
+            self.rput(st, v.offset, v.size, val)
+        elif v.space == "unique":
+            uniq[v.offset] = (v.size, val)
+        else:
+            raise Stage3Error(f"write to space {v.space} not supported")
+
+    def run_insn(self, st: _State, L: Lifted, i: int = 0, uniq: dict | None = None) -> list:
+        """Execute L's P-code from op i. Returns [(state, outcome)] with outcome
+        ('next', addr, executed) | ('return',) | ('exit', addr)."""
+        uniq = {} if uniq is None else uniq
+        ops = L.ops
+        while i < len(ops):
+            op = ops[i]
+            oc = op.opcode
+            if oc in ("BRANCH", "CBRANCH"):
+                cond = True if oc == "BRANCH" else (self.get(st, uniq, op.ins[1]) != 0)
+                d = True if oc == "BRANCH" else self.decide(st, cond)
+                if d is None:                    # split the path
+                    out = []
+                    for take in (True, False):
+                        s2 = st.copy()
+                        s2.path.append(cond if take else z3.Not(cond))
+                        out += self._branch(s2, L, i, op, take, dict(uniq))
+                    return out
+                return self._branch(st, L, i, op, d, uniq)
+            if oc in ("BRANCHIND", "RETURN", "CALLIND"):
+                t = self.get(st, uniq, op.ins[0])
+                if self.is_return(st, t):
+                    return [(st, ("return",))]
+                ts = z3.simplify(t)
+                if not z3.is_bv_value(ts):
+                    raise Stage3Error(f"{L.insn.addr:#x} ({L.insn.text}): indirect target "
+                                      f"{ts} is neither constant nor the return address")
+                a = ts.as_long() & ~1
+                if oc == "CALLIND" and a not in self.L:
+                    self._external_call(st, L)
+                    return [(st, ("next", L.insn.end, True))]
+                return [(st, ("next", a, False) if a in self.L else ("exit", a))]
+            if oc == "CALL":
+                a = op.ins[0].offset
+                if a in self.L:
+                    return [(st, ("next", a, False))]
+                self._external_call(st, L)
+                return [(st, ("next", L.insn.end, True))]
+            if oc == "LOAD":
+                val = self.load(st, self.get(st, uniq, op.ins[1]), op.out.size)
+                self.put(st, uniq, op.out, val)
+            elif oc == "STORE":
+                v = self.get(st, uniq, op.ins[2])
+                self.store(st, self.get(st, uniq, op.ins[1]), op.ins[2].size, v, L.insn)
+            elif oc == "CALLOTHER":
+                if op.out is not None:
+                    self._note(f"{L.insn.text}: {op.userop} gives any value")
+                    self.put(st, uniq, op.out, self.fresh(8 * op.out.size, "callother"))
+            elif oc == "SUBPIECE":
+                x = self.get(st, uniq, op.ins[0])
+                c = op.ins[1].offset
+                lo, n = 8 * c, 8 * op.out.size
+                x = z3.ZeroExt(max(0, lo + n - x.size()), x)
+                self.put(st, uniq, op.out, z3.Extract(lo + n - 1, lo, x))
+            else:
+                args = [self.get(st, uniq, v) for v in op.ins]
+                r = pcode_op(oc, args, 8 * op.out.size if op.out else 0)
+                if r is None:
+                    raise Stage3Error(f"{L.insn.addr:#x} ({L.insn.text}): P-code op {oc} "
+                                      "not supported")
+                if op.out is not None:
+                    self.put(st, uniq, op.out, r)
+            i += 1
+        return [(st, ("next", L.insn.end, True))]
+
+    def _branch(self, st, L, i, op, take: bool, uniq) -> list:
+        tgt = op.ins[0]
+        if not take:
+            return self.run_insn(st, L, i + 1, uniq)
+        if tgt.space == "const":                 # jump inside the instruction's P-code
+            j = i + (tgt.offset - (1 << 64) if tgt.offset >= 1 << 63 else tgt.offset)
+            return self.run_insn(st, L, j, uniq)
+        a = tgt.offset
+        if a == L.insn.end:                      # IT condition false: not executed
+            return [(st, ("next", a, False))]
+        return [(st, ("next", a, False) if a in self.L else ("exit", a))]
+
+    def _external_call(self, st: _State, L: Lifted) -> None:
+        """AAPCS call to code outside the listing: r0-r3, r12 and the flags become
+        unknown, lr the return address; the callee may write every object and the
+        stack below sp, but not the caller's frame (sp and above). A pointer into the
+        frame in r0-r3 would let it write there too: refused."""
+        self._note(f"{L.insn.text} at {L.insn.addr:#x}: external call, r0-r3, r12, the "
+                   "flags, every object and the stack below sp become unknown")
+        sp_obj, sp_off, _ = self.resolve(self.rget(st, *self.rmap["sp"]))
+        if sp_obj != "stack":
+            raise Stage3Error(f"{L.insn.addr:#x} ({L.insn.text}): sp is not inside the stack "
+                              "at an external call")
+        for r in ("r0", "r1", "r2", "r3"):
+            obj, off, _ = self.resolve(self.rget(st, *self.rmap[r]))
+            if obj == "stack" and off >= sp_off:
+                raise Stage3Error(f"{L.insn.addr:#x} ({L.insn.text}): {r} points into the "
+                                  "caller's stack frame at an external call; what the callee "
+                                  "writes there is unknown")
+        for r in ("r0", "r1", "r2", "r3", "r12"):
+            o, s = self.rmap[r]
+            self.rput(st, o, s, self.fresh(32, r))
+        o, s = self.rmap["lr"]
+        self.rput(st, o, s, _bv(L.insn.end | 1, 32))
+        for f in FLAG_REGS:
+            o, s = self.rmap[f]
+            self.rput(st, o, s, z3.ZeroExt(7, self.fresh(1, f)))
+        for obj in st.mem:
+            top = sp_off if obj == "stack" else self.dom.size(obj)
+            for k in range(top):
+                st.mem[obj][k] = self.fresh(8, obj)
+
+    def nzcv(self, st: _State):
+        f = [self.rget(st, self.rmap[n][0], 1) for n in FLAG_REGS]
+        return z3.simplify(z3.Concat(*[z3.Extract(0, 0, x) for x in f]))
+
+    # ---------------------------------------------------------------- whole program
+    def run(self, entry: int) -> SymResult:
+        st0 = _State({}, {o: {} for o in self.dom.objects}, entry, [])
+        work = [st0]
+        occ: list[Occurrence] = []
+        ends: list[str] = []
+        paths = 1
+        steps = 0
+        while work:
+            st = work.pop()
+            while True:
+                if st.steps > self.max_steps:
+                    raise Stage3Error(f"path longer than {self.max_steps} instructions (loop "
+                                      "bound depends on the input?); the benign sets could not "
+                                      "be guaranteed complete")
+                L = self.L[st.pc]
+                pre = None
+                if st.pc in self.watch:              # the site's inputs, if it executes
+                    pre = {r: self.rget(st, *self.rmap[r]) for r in sorted(L.reg_reads)
+                           if r in self.rmap and r not in FLAG_REGS and r != "pc"}
+                outs = self.run_insn(st, L)
+                if pre is not None and len(outs) == 1 and self._executed(L, outs[0][1]):
+                    self.watched[L.insn.addr].append(pre)
+                if len(outs) > 1:
+                    paths += len(outs) - 1
+                    if paths > self.max_paths:
+                        raise Stage3Error(f"more than {self.max_paths} paths; the benign sets "
+                                          "could not be guaranteed complete")
+                for s2, out in outs[1:]:
+                    s2.steps += 1
+                    self._after(s2, L, out, occ)
+                    if out[0] == "next":
+                        s2.pc = out[1]
+                        work.append(s2)
+                    else:
+                        ends.append(self._end(out))
+                st, out = outs[0]
+                st.steps += 1
+                self._after(st, L, out, occ)
+                if out[0] != "next":
+                    ends.append(self._end(out))
+                    break
+                st.pc = out[1]
+                if st.pc not in self.L:
+                    ends.append(self._end(("exit", st.pc)))
+                    break
+            steps += st.steps
+        return SymResult(occ, paths, steps, self.notes, ends, self.watched, self.loaded)
+
+    @staticmethod
+    def _end(out) -> str:
+        return "return to the caller" if out[0] == "return" else f"left the listing to {out[1]:#x}"
+
+    @staticmethod
+    def _executed(L: Lifted, out) -> bool:
+        """False only for an instruction skipped by its IT condition."""
+        return out[0] == "next" and out[2] or (out[0] != "next" and not L.conditional)
+
+    def _after(self, st: _State, L: Lifted, out, occ: list) -> None:
+        a = L.insn.addr
+        if a in self.monitors and self._executed(L, out):
+            n = st.seen.get(a, 0)
+            st.seen[a] = n + 1
+            occ.append(Occurrence(a, n, self.nzcv(st), list(st.path)))

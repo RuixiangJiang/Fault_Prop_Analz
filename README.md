@@ -11,9 +11,10 @@ Pipeline:
    and which arithmetic instructions could observe it through their flags.
 2. **Stage 2** (implemented): which of them can be converted to the flag-setting
    form without changing any branch, the converted program, and its monitor points.
-3. Stage 3: detection capability of the converted instructions.
-4. Stage 4: the smallest set of instructions that best separates faulty runs from
-   benign ones.
+3. **Stage 3** (implemented): the complete set of flag values every monitor point
+   shows in fault-free runs with valid inputs, and which monitor points detect which
+   faulty runs (the best TPR, with every monitor point checked).
+4. Stage 4: the cheapest set of monitor points that keeps that TPR.
 
 ## Layout
 
@@ -39,6 +40,15 @@ src/fault_prop/            the package
         cli.py             python -m fault_prop.stage2
         validate.py        python -m fault_prop.stage2.validate (original vs patched, Unicorn)
         README.md          what Stage 2 does, input, output, limitations
+    stage3/
+        step1_load.py      Stage-2 JSON and the input domain (objects, ranges, registers)
+        step2_symexec.py   symbolic execution of the P-code over the domain (Z3)
+        step3_benign.py    benign flag set per monitor point: enumeration until unsat
+        step4_concrete.py  Unicorn runs: witness replay, benign sweep
+        step5_campaign.py  fault campaign: effective runs, detecting monitor points, TPR
+        step6_report.py    report, JSON (detection matrix for Stage 4)
+        cli.py             python -m fault_prop.stage3
+        README.md          what Stage 3 does, completeness, input, output, limitations
 tests/
     runner.py              runs a test file without pytest
     stage1/
@@ -51,8 +61,12 @@ tests/
         cases.py           snippet loader
         test_static.py     snippets, reaching definitions vs Stage 1, encodings, poly_tomsg
         test_concrete.py   Unicorn differential checks, including wrong patches
+    stage3/
+        snippets/          small annotated programs: Stage-1 runs, domain, benign sets
+        cases.py           snippet loader
+        test_stage3.py     benign sets, checks and campaigns, P-code vs Unicorn, poly_tomsg
 examples/
-    poly_tomsg/            ML-KEM-512 poly_tomsg at -O0 and -O3, with results
+    poly_tomsg/            ML-KEM-512 poly_tomsg at -O0 and -O3, input domain, results
 ```
 
 ## Setup
@@ -123,6 +137,27 @@ checker runs the original and the converted program in Unicorn from every entry 
 and NZCV value and compares them instruction by instruction. Details and
 limitations: `src/fault_prop/stage2/README.md`.
 
+## Stage 3
+
+```
+python -m fault_prop.stage1 examples/poly_tomsg/poly_tomsg_O3.dis --fault 0x32 --noalias --json s1.json
+python -m fault_prop.stage2 s1.json --json s2.json
+python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json --json s3.json
+python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json --no-campaign
+```
+
+Input: a Stage-2 result and the input domain of the function (JSON: buffers, element
+ranges, registers, memory regions; `examples/poly_tomsg/domain.json`). The converted
+program is executed symbolically (Z3) over the domain, every path and every execution
+of every monitor point, and the solver enumerates the NZCV values each monitor point
+can show until no other value is satisfiable: the benign sets are complete for the
+domain, and each value has a witness input. Unicorn replays every witness and sweeps
+valid inputs (no value may fall outside a set). The fault campaign runs, per input,
+the golden run and every fault value (skip, bit flips, 0, all ones) and records which
+monitor points see a value outside their set; `--json` writes the sets and this
+detection matrix for Stage 4. Details and limitations:
+`src/fault_prop/stage3/README.md`.
+
 ## Tests
 
 ```
@@ -131,10 +166,12 @@ limitations: `src/fault_prop/stage2/README.md`.
 .venv/bin/python tests/stage1/test_concrete.py   # needs unicorn
 .venv/bin/python tests/stage2/test_static.py     # needs binutils
 .venv/bin/python tests/stage2/test_concrete.py   # needs binutils and unicorn
+.venv/bin/python tests/stage3/test_stage3.py     # needs binutils and z3 (unicorn for the checks)
 ```
 
 A test case for stage 1 is a file in `tests/stage1/snippets/` whose header gives
 the CLI arguments and the expected result (format in `tests/stage1/cases.py`); a
 Stage-2 case gives the Stage-1 runs and the expected decisions
-(`tests/stage2/cases.py`).
+(`tests/stage2/cases.py`); a Stage-3 case gives the Stage-1 runs, the input domain
+and the expected benign set of every monitor point (`tests/stage3/cases.py`).
 A later stage goes into `src/fault_prop/stageN/` and `tests/stageN/`.

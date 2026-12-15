@@ -30,3 +30,145 @@ Results (data fault on the load; Dec 2026):
 separate buffers. Without it, the stores through r0 may overwrite the saved return
 address on the stack, so at -O3 the final `pop {r4, pc}` may jump anywhere and
 almost every instruction counts as affected.
+
+
+## Stage 3: benign flag sets and detection (-O3, fault `0x32`)
+
+Fault site `0x32: f20e 6e81  addw lr, lr, #1665`: the `+ 1665` of coefficient 8k+1
+in `t = ((a << 1) + 1665) * 80635 >> 28`. `addw` has no flag-setting form, so the
+fault can only be seen at the monitor points after it.
+
+```
+python -m fault_prop.stage1 examples/poly_tomsg/poly_tomsg_O3.dis --fault 0x32 --noalias --json s1.json
+python -m fault_prop.stage2 s1.json --json s2.json
+python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json --json s3.json
+```
+
+**Domain** (`domain.json`). In the Kyber reference decryption (`indcpa_dec`),
+`poly_tomsg` gets the output of `poly_reduce`, so every coefficient is a
+Barrett-reduced centered representative. `barrett_reduce` maps every int16 to
+exactly the 3329 values [-1664, 1664] (checked over all 65536 inputs). `msg` (32
+bytes) and `a` (512 bytes) are disjoint buffers anywhere in SRAM, the stack has 64
+bytes below sp, the flags at entry are any value.
+
+**Stage 2**: 52 instructions converted, 5 already flag-setting, 9 without a
+flag-setting form (`addw`, `ubfx`, ...): 57 monitor points; the patched program
+passes the static verification.
+
+**Benign sets** (complete for the domain; upper case = flag set). One path, 2597
+instructions, 1731 monitor executions, 1885 solver queries; 154 values in all.
+
+| address | instruction | origin | executions | benign NZCV |
+|---|---|---|---|---|
+| `0x0002` | `subs r2, r0, #1` | already | 1 | `nzCv` |
+| `0x0004` | `adds.w ip, r1, #512` | converted | 1 | `nzcv` |
+| `0x0008` | `movs r0, #0` | already | 1 | `nZcv` |
+| `0x0012` | `lsls r3, r3, #1` | already | 32 | `nzcv` `nZcv` `NzCv` |
+| `0x0018` | `rsbs r4, r3, r3, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
+| `0x001c` | `rsbs r3, r3, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
+| `0x0020` | `adds.w r3, r3, r3, lsl #2` | converted | 32 | `nzcv` `NzCv` |
+| `0x002e` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
+| `0x0036` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
+| `0x003a` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
+| `0x003e` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
+| `0x0042` | `movs.w lr, lr, lsr #27` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x0046` | `ands.w lr, lr, #2` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x004a` | `orrs.w r3, r3, lr` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x0054` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
+| `0x005c` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
+| `0x0060` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
+| `0x0064` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
+| `0x0068` | `movs.w lr, lr, lsr #26` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x006c` | `ands.w lr, lr, #4` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x0070` | `orrs.w r3, r3, lr` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x007a` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
+| `0x0082` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
+| `0x0086` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
+| `0x008a` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
+| `0x008e` | `movs.w lr, lr, lsr #25` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x0092` | `ands.w lr, lr, #8` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x0096` | `orrs.w r3, r3, lr` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x00a0` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
+| `0x00a8` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
+| `0x00ac` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
+| `0x00b0` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
+| `0x00b4` | `movs.w lr, lr, lsr #24` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x00b8` | `ands.w lr, lr, #16` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x00bc` | `orrs.w r3, r3, lr` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x00c6` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
+| `0x00ce` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
+| `0x00d2` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
+| `0x00d6` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
+| `0x00da` | `movs.w lr, lr, lsr #23` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x00de` | `ands.w lr, lr, #32` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x00e2` | `adds r1, #16` | already | 32 | `nzcv` |
+| `0x00e4` | `orrs.w r3, r3, lr` | converted | 32 | `nzcv` `nZcv` |
+| `0x00ee` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
+| `0x00f6` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
+| `0x00fa` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
+| `0x00fe` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
+| `0x0102` | `movs.w lr, lr, lsr #22` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x0106` | `ands.w lr, lr, #64` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x010a` | `orrs.w r3, r3, lr` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x0114` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
+| `0x011c` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
+| `0x0120` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
+| `0x0124` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
+| `0x0128` | `movs.w lr, lr, lsr #28` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
+| `0x012c` | `orrs.w r3, r3, lr, lsl #7` | converted | 32 | `nzcv` `nZcv` |
+| `0x0130` | `cmp ip, r1` | already | 32 | `nzCv` `nZCv` |
+
+The values follow from the ranges: `lr = 2a` lies in [-3328, 3328], so `movs.w lr,
+lr, lsl #1` is negative with C set (a < 0), zero (a = 0) or positive; `63 lr`,
+`16127 lr` and `80635 lr` keep the sign and never overflow (V clear everywhere);
+the shifts right and the masks give small non-negative values, zero or not, with C
+the last bit shifted out.
+
+**Checks**: 154 of 154 witnesses replayed in Unicorn; 3529 benign runs (3329 cover
+runs, which put every coefficient value at every position, and 200 random inputs)
+with 6,108,699 monitor executions: no value outside the sets, and every value of
+every set seen.
+
+**Campaign**: each input faults one execution k = t mod 32 of `0x32`, the faulted
+coefficient `a[8k+1]` takes each of its 3329 values once, the other coefficients
+are random; 35 fault values per input.
+
+| | runs | effective | detected | detected and effective |
+|---|---|---|---|---|
+| all fault values | 116,515 | 40,476 | 43,907 | 17,661 |
+
+TPR: **43.6 %** of the effective runs (37.7 % of all faulty runs). No golden run
+was flagged; every run ended normally.
+
+| fault value | effective | detected (effective) |
+|---|---|---|
+| skip | 1664 | 0 |
+| flip bit 0-7 | 0-2 each | 0 |
+| flip bit 8-14 | 254-2945 each | 0 |
+| flip bit 15 | 783 | 783 |
+| flip bit 16 | 1566 | 1044 |
+| flip bit 17-23 | 195-3231 each | all but 408 (bit 18) |
+| flip bit 24, 26-28 | 1560-3329 each | 0 |
+| flip bit 25 | 2704 | 2704 |
+| flip bit 29-31 | 0 | 0 (all 3329 runs detected each) |
+| set 0 | 1664 | 1664 |
+| set 0xffffffff | 1665 | 0 |
+
+| monitor point | detects | effective | only it |
+|---|---|---|---|
+| `0x36 rsbs r4, lr, lr, lsl #6` | 9989 | 4368 | 3329 |
+| `0x3a rsbs lr, lr, r4, lsl #8` | 27,675 | 11,258 | 9831 |
+| `0x3e adds.w lr, lr, lr, lsl #2` | 30,747 | 7304 | 9052 |
+| `0x42 movs.w lr, lr, lsr #27` | 7050 | 587 | 0 |
+| `0x46 ands.w lr, lr, #2` | 7050 | 587 | 0 |
+| `0x4a orrs.w r3, r3, lr` | 7050 | 587 | 0 |
+| `0x54 movs.w lr, lr, lsl #1` | 7050 | 587 | 0 |
+
+Only the instructions of the same coefficient detect anything, plus `0x54` (the
+next coefficient's first shift), which shows the V flag `0x3e` left behind (`movs`
+with a shift keeps V). `0x42`, `0x46`, `0x4a` and `0x54` detect the same runs,
+all of them also detected by `0x3e`, so `0x36`, `0x3a` and `0x3e` alone reach the
+same TPR; each of the three detects runs that the other two miss.
+The effective faults that no monitor point sees give a value that a valid
+coefficient could also give: skipping the `addw` leaves `lr = 2a`, inside the range
+of `2a + 1665`, and the flags after it depend only on the sign and the range.
