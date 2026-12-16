@@ -1,9 +1,9 @@
-@ a branch on loaded data splits the path: each side has its own monitor, and cmp shows all three orders of r1 and 5
+@ a branch on loaded data splits the path: each side's adds/subs has its own range and the relation to r1 its instruction computes
 @ stage1: --fault 0x08000000 --noalias
 @ domain: {"objects": {"buf": {"size": 8, "align": 4, "elements": {"type": "uint32", "range": [0, 10]}}}, "registers": {"r0": "buf"}, "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0, "outputs": {"objects": ["buf"]}}
-@ benign: 0x08000002 Nzcv,nZCv,nzCv
-@ benign: 0x08000006 nzcv
-@ benign: 0x0800000a nZCv,nzCv
+@ invariant: 0x08000000 r1 0 10 0x0 0xa 0x0=0x0
+@ invariant: 0x08000006 r2 1 6 0x1 0x6 0x0=0x0 | r2 = r1 + 1
+@ invariant: 0x0800000a r2 0 4 0x0 0x4 0x0=0x0 | r2 = r1 - 6
 @ json: d['symbolic']['paths'] == 2
 
 ldr    r1, [r0]

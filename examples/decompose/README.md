@@ -1,0 +1,78 @@
+# decompose (ML-DSA / Dilithium)
+
+`decompose` splits a coefficient `a` in [0, Q-1] (Q = 8380417) into
+`a = a1 * 2 GAMMA2 + a0` with `-GAMMA2 < a0 <= GAMMA2` (GAMMA2 = (Q-1)/32 =
+261888), except that `a1 = 16` becomes `a1 = 0, a0 = a0 - 1` (the reference
+rounding.c). It is the second routine of the Stage 3 tests, next to Kyber's
+`poly_tomsg`: another scheme, a register input instead of an array, a conditional
+correction done with a mask, and no loop.
+
+```
+arm-none-eabi-gcc -O3 -mcpu=cortex-m4 -mthumb -mslow-flash-data -c decompose.c -o decompose_O3.o
+arm-none-eabi-objdump -d decompose_O3.o > decompose_O3.dis
+```
+
+`-mslow-flash-data` makes GCC build the 32-bit constant Q with `movw`/`movt`.
+Without it, Q comes from a literal pool after `bx lr`, and Stage 1 keeps no data
+words of a listing, so Stage 3 could not know its value (it stops with "a literal
+pool"). The instructions are otherwise those of `-O3`.
+
+**Domain** (`domain.json`): `a` in r1 takes any value of [0, Q-1] (poly_decompose
+calls it on coefficients in standard representation); r0 points to `a0`, a 4-byte
+word anywhere in SRAM. The caller gets `a1` in r0 and `a0`.
+
+## Stage 3, fault `0x6` (`a1 * 1025`)
+
+```
+python -m fault_prop.stage1 examples/decompose/decompose_O3.dis --fault 0x6 --noalias --json s1.json
+python -m fault_prop.stage2 s1.json --json s2.json
+python -m fault_prop.stage3 s2.json --domain examples/decompose/domain.json \
+    --fault-models reg-writeback,skip,computation --json s3.json
+```
+
+One path of 16 instructions; 10 candidate points (the site and the 9
+register-writing instructions of its slice), 198 solver queries for the
+invariants, 270 for the benign sets of 52 probes (2.6 s). Every invariant is
+tight (no solver timeout), and each follows from the code by hand
+(`tests/stage3/test_stage3.py`, `DECOMPOSE_O3`):
+
+| point | instruction | reg | signed | unsigned | known bits | relations |
+|---|---|---|---|---|---|---|
+| `0x0006` | `adds.w r3, r3, r3, lsl #10` | r3 | [0, 67108800] | [0x0, 0x3ffffc0] | - | - |
+| `0x000a` | `adds.w r3, r3, #2097152` | r3 | [2097152, 69205952] | [0x200000, 0x41fffc0] | - | - |
+| `0x000e` | `ubfx r3, r3, #22, #4` | r3 | [0, 15] | [0x0, 0xf] | - | - |
+| `0x0012` | `subs.w r2, r3, r3, lsl #10` | r2 | [-15345, 0] | any | bits 0x3f0 = 0x0 | bit 10 = bit 0 |
+| `0x0016` | `adds.w r1, r1, r2, lsl #9` | r1 | [-261887, 8380416] | any | - | bit 20 = bit 19; bit 21 = bit 20; bit 22 = bit 21 |
+| `0x001a` | `rsbs ip, r1, #4177920` | r12 | [-4202496, 4439807] | any | - | bit 20 = bit 19; bit 21 = bit 20; bit 22 != bit 21; r12 = 4177920 - r1 |
+| `0x0022` | `adds.w ip, ip, #12288` | r12 | [-4190208, 4452095] | any | - | bit 20 = bit 19; bit 21 = bit 20; bit 22 != bit 21; r12 = 4190208 - r1 |
+| `0x002a` | `ands.w r2, r2, ip, asr #31` | r2 | [0, 8380417] | [0x0, 0x7fe001] | bits 0x1ffe = 0x0 | bit 14 = bit 13; bit 15 = bit 14; bit 16 = bit 15; bit 17 = bit 16; bit 18 = bit 17; bit 19 = bit 18; bit 20 = bit 19; bit 21 = bit 20; bit 22 = bit 21; bit 13 = bit 0 |
+| `0x002e` | `subs r1, r1, r2` | r1 | [-261888, 261888] | any | - | - |
+| `0x0032` | `movs r0, r3` | r0 | [0, 15] | [0x0, 0xf] | - | r0 = r3 |
+
+The solver finds the routine's own contract: `a1` in [0, 15] (`0x0e`, `0x32`), the
+mask `0` or `Q` (`0x2a`: bits 1-12 zero, bits 13-22 equal to bit 0), and `a0` in
+[-GAMMA2, GAMMA2] (`0x2e`). Before the correction (`0x16`), `a0` is either small
+or, for `a1 = 16`, `a` itself (up to Q - 1): bits 19-22 are then all equal (all 0
+or all 1), which the interval alone does not say.
+
+**Campaign**: 1000 random inputs (a uniform in [0, Q-1]), one fault per run at
+the site; every run reached and injected, no fault-free run flagged, every faulty
+run returned with a wrong output (no crash, hang or exit error).
+
+| model | runs | faulty | right output | TP | FN | FP | TN | TPR | FPR | precision | accuracy |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| register write-back corruption | 34,000 | 6856 | 27,144 | 6856 | 0 | 6072 | 21,072 | **100.00 %** | 22.37 % | 53.03 % | 82.14 % |
+| instruction skip | 1000 | 928 | 72 | 928 | 0 | 0 | 72 | **100.00 %** | 0.00 % | 100.00 % | 100.00 % |
+| computation corruption | 34,000 | 6856 | 27,144 | 6856 | 0 | 6072 | 21,072 | **100.00 %** | 22.37 % | 53.03 % | 82.14 % |
+
+`adds.w` at the site writes N, Z, C and V, but computation corruption sets only N
+and Z from the wrong result and nothing reads them before the next flag-setting
+instruction, so it gives exactly the write-back runs.
+
+One probe alone reaches the whole TPR with no false alarm: the range of the output
+`a0` at `0x2e` (`r1 in [-261888, 261888]`, probe 44: `sub`, then an unsigned
+compare, `bhi` to the handler) detects 6856 of 6856 faulty write-back runs and 928
+of 928 faulty skips, and flags none of the runs with the right output. All 6072
+false alarms of the full set come from probes on intermediate values (a corrupted
+`a1 * 1025` out of its range whose error the `ubfx` then masks). Stage 4's
+cheapest choice here is that one probe (22 bytes as built; two scratch registers).

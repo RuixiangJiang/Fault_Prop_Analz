@@ -1,0 +1,569 @@
+"""Step 4 - probes: flag-setting checks built from the invariants, and the benign
+flag set of each (Z3).
+
+A probe is a short instruction sequence placed at a point (step 3) that ends in a
+flag-setting instruction; the flags it observes are compared with its benign set,
+the flag values it shows in every fault-free run with a valid input. Template library
+(x: the candidate register; t, u: scratch registers):
+
+    invariant             probe                                          observes
+    x = v (constant)      cmp x, #v                                      Z
+    range [lo, hi]        sub t, x, #lo ; cmp t, #(hi - lo)              C Z
+      (signed or unsigned: the interval is an arc of the 32-bit circle, and x - lo
+      moves it to [0, hi - lo], an unsigned compare)
+    signed lower bound    cmp x, #lo                                     N V
+    signed upper bound    cmp x, #hi                                     N Z V
+    unsigned lower bound  cmp x, #lo                                     C
+    unsigned upper bound  cmp x, #hi                                     C Z
+    known bits, all 0     tst x, #M                                      Z
+    known bits, mixed     eor t, x, #P ; tst t, #M                       Z
+    one known bit         tst x, #(1 << b)                               Z
+    bit relations         eor t, x, x, lsr #d ; [eor t, t, #D] ;         Z
+      (bit j+d = bit j     tst t, #M   (bit j of t is bit j xor bit j+d; D flips the
+       or != bit j)                     bits that must differ)
+    register relation     cmp x, y, lsl #k        (x = y << k)           Z
+                          cmn x, y, lsl #k        (x = -(y << k))        Z
+                          sub t, x, y, lsl #k ; cmp t, #c                Z
+                          add t, x, y, lsl #k ; cmp t, #c                Z
+
+A probe is built only for what the invariant does not already give through another
+probe of the same register: bounds only for a side that is not the end of the
+32-bit range, the unsigned interval only if it excludes values the signed one
+allows (and the reverse), known bits only if the intervals do not imply them, bit
+relations only if the intervals and known bits do not imply them. Each range also
+gets its one-sided probes (one instruction, no scratch), so step 6 can score both
+forms for Stage 4. A single known bit uses tst (Z), which needs no scratch
+register (lsrs would).
+
+Constants. #K must be a Thumb-2 modified immediate; otherwise cmn #-K if that one
+is, for subtraction subw/addw (0-4095), else movw/movt into a scratch register.
+
+Every probe is assembled with GNU as and lifted to P-code (Stage 1). Its benign set
+is enumerated by the solver over the union of the point's passes (step 3): the
+observed flags of the probe's P-code applied to the registers' terms, until no
+other value is satisfiable. The set is complete by construction, whatever the
+template intended. The campaign evaluates probes in Python; each Python function is
+checked against the probe's P-code on edge-case and random register values before
+use (a mismatch stops Stage 3). A probe whose benign set holds every flag value its
+last instruction can produce detects nothing and is dropped.
+
+Check: when the benign set is exactly where some condition code holds (among the
+flag values the last instruction can produce), a run-time check is one branch to a
+fault handler on the inverse condition (bhi, bne, ...); otherwise it needs mrs and a
+lookup of the 16-bit benign mask. The exact set can be stricter than the template's
+condition (cmp x, #hi never overflows when x also has a lower bound), so such a
+probe gets a second entry, its branch form: the same instructions with the template's
+condition (le for an upper bound: bgt to the handler) as benign set, if that holds on
+every benign value, else the sound condition that holds on the fewest values. Both
+are scored; Stage 4 chooses.
+
+Cost data for Stage 4 (Stage 3 itself ignores cost): instructions and bytes,
+scratch registers needed and whether that many are free after the point, the flags
+the probe overwrites that are live after the point (they need saving), and the
+point's executions.
+"""
+from __future__ import annotations
+
+import random
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+import z3
+
+from ..stage1.step1_listing import ListingError
+from ..stage1.step2_lift import FLAG_REGS
+from ..stage2.step3_encode import assemble
+from .step1_load import Domain, Stage3Error
+from .step2_symexec import Observation, SymExec, SymResult, _State
+from .step3_invariants import MASK, Canon, Invariant, Invariants, Point, count_values
+
+INT_MIN, INT_MAX = -(1 << 31), (1 << 31) - 1
+FLAG_ORDER = "NZCV"
+BIT = {"N": 8, "Z": 4, "C": 2, "V": 1}
+FALLBACK_SCRATCH = ["r12", "r11", "r10", "r9", "r8", "r7", "r6", "r5", "r4", "r3", "r2",
+                    "r1", "r0", "lr"]
+CONDS = {    # condition -> (flags it reads, holds(n, z, c, v))
+    "eq": ("Z", lambda n, z, c, v: z), "ne": ("Z", lambda n, z, c, v: not z),
+    "cs": ("C", lambda n, z, c, v: c), "cc": ("C", lambda n, z, c, v: not c),
+    "mi": ("N", lambda n, z, c, v: n), "pl": ("N", lambda n, z, c, v: not n),
+    "vs": ("V", lambda n, z, c, v: v), "vc": ("V", lambda n, z, c, v: not v),
+    "hi": ("CZ", lambda n, z, c, v: c and not z), "ls": ("CZ", lambda n, z, c, v: not c or z),
+    "ge": ("NV", lambda n, z, c, v: n == v), "lt": ("NV", lambda n, z, c, v: n != v),
+    "gt": ("NZV", lambda n, z, c, v: not z and n == v),
+    "le": ("NZV", lambda n, z, c, v: z or n != v)}
+INVERSE = {"eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs", "mi": "pl", "pl": "mi",
+           "vs": "vc", "vc": "vs", "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge",
+           "gt": "le", "le": "gt"}
+
+
+def flags_text(v: int, observe: str) -> str:
+    """Observed flags of a 4-bit N:Z:C:V value: upper case = set ('Cz')."""
+    return "".join(f if v & BIT[f] else f.lower() for f in observe)
+
+
+def thumb_imm(v: int) -> bool:
+    """v is a Thumb-2 modified immediate (ThumbExpandImm)."""
+    v &= MASK
+    if v <= 0xFF:
+        return True
+    b0, b1 = v & 0xFF, (v >> 8) & 0xFF
+    if v == b0 * 0x00010001 or v == b1 * 0x01000100 or v == b0 * 0x01010101:
+        return True
+    hs, ls = v.bit_length() - 1, (v & -v).bit_length() - 1
+    return hs - ls <= 7                  # an 8-bit window [hs - 7, hs], hs >= 8
+
+
+def chunks(m: int) -> list[int]:
+    """Split mask m into Thumb-2 modified immediates (8-bit windows)."""
+    if thumb_imm(m):
+        return [m] if m else []
+    out = []
+    while m:
+        lo = (m & -m).bit_length() - 1
+        c = m & (0xFF << lo)
+        out.append(c)
+        m &= ~c
+    return out
+
+
+def _h(v: int) -> str:
+    v &= MASK
+    return f"#{v}" if v < 10 else f"#{v:#x}"
+
+
+# ---------------------------------------------------------------------- Python flags
+def _cmp(a: int, b: int) -> int:
+    r = (a - b) & MASK
+    return (r >> 31) << 3 | (r == 0) << 2 | (a >= b) << 1 | (((a ^ b) & (a ^ r)) >> 31)
+
+
+def _cmn(a: int, b: int) -> int:
+    s = a + b
+    r = s & MASK
+    return (r >> 31) << 3 | (r == 0) << 2 | (s >> 32) << 1 | ((~(a ^ b) & (a ^ r)) >> 31 & 1)
+
+
+def _tst(a: int, m: int) -> int:
+    r = a & m
+    return (r >> 31) << 3 | (r == 0) << 2
+
+
+# ---------------------------------------------------------------------- templates
+@dataclass
+class Spec:
+    """A probe before assembly: lines use {t} and {u} for scratch registers."""
+    kind: str
+    reg: str
+    what: str
+    lines: list[str]
+    observe: str
+    reads: tuple[str, ...]
+    fn: Callable                   # register values (reads order) -> N:Z:C:V
+    other: str | None = None
+    intent: str | None = None      # the condition the template means (benign side)
+
+    @property
+    def scratch(self) -> int:
+        return sum(1 for s in ("{t}", "{u}") if any(s in x for x in self.lines))
+
+
+def _vs_const(src: str, K: int, tmp: str) -> tuple[list[str], Callable]:
+    """Lines comparing src with K (flags of src - K, or of src + -K for cmn); fn(s)."""
+    K &= MASK
+    if thumb_imm(K):
+        return [f"cmp {src}, {_h(K)}"], lambda s: _cmp(s, K)
+    n = -K & MASK
+    if thumb_imm(n):
+        return [f"cmn {src}, {_h(n)}"], lambda s: _cmn(s, n)
+    lines = [f"movw {tmp}, {_h(K & 0xFFFF)}"] + ([f"movt {tmp}, {_h(K >> 16)}"] if K >> 16 else [])
+    return lines + [f"cmp {src}, {tmp}"], lambda s: _cmp(s, K)
+
+
+def _minus_const(x: str, lo: int) -> tuple[list[str], Callable, str]:
+    """Lines putting x - lo into {t} (none if lo = 0); fn(x) -> the difference; the
+    register holding it."""
+    L = lo & MASK
+    if L == 0:
+        return [], lambda v: v, x
+    n = -L & MASK
+    if thumb_imm(L):
+        lines = [f"sub.w {{t}}, {x}, {_h(L)}"]
+    elif thumb_imm(n):
+        lines = [f"add.w {{t}}, {x}, {_h(n)}"]
+    elif L <= 4095:
+        lines = [f"subw {{t}}, {x}, {_h(L)}"]
+    elif n <= 4095:
+        lines = [f"addw {{t}}, {x}, {_h(n)}"]
+    else:
+        lines = [f"movw {{t}}, {_h(L & 0xFFFF)}", f"movt {{t}}, {_h(L >> 16)}",
+                 f"sub.w {{t}}, {x}, {{t}}"]
+    return lines, lambda v: (v - L) & MASK, "{t}"
+
+
+def _range(x: str, lo: int, hi: int, what: str, kind: str) -> Spec:
+    pre, f1, src = _minus_const(x, lo)
+    K = (hi - lo) & MASK
+    cmp_, f2 = _vs_const(src, K, "{u}" if src == "{t}" else "{t}")
+    return Spec(kind, x, what, pre + cmp_, "CZ", (x,), lambda v: f2(f1(v)), intent="ls")
+
+
+def _bound(x: str, K: int, observe: str, what: str, kind: str, intent: str) -> Spec:
+    lines, f = _vs_const(x, K, "{t}")
+    return Spec(kind, x, what, lines, observe, (x,), f, intent=intent)
+
+
+def _shifted(y: str, k: int) -> str:
+    return y if k == 0 else f"{y}, lsl #{k}"
+
+
+def specs_for(inv: Invariant) -> list[Spec]:
+    """Probe specs for one register's invariant (see the module docstring)."""
+    x = inv.reg
+    (slo, shi), (ulo, uhi) = inv.signed, inv.unsigned
+    out: list[Spec] = []
+    if slo == shi:                                          # one value
+        lines, f = _vs_const(x, slo, "{t}")
+        return [Spec("equal", x, f"{x} = {slo}", lines, "Z", (x,), f)]
+    full_s = (slo, shi) == (INT_MIN, INT_MAX)
+    full_u = (ulo, uhi) == (0, MASK)
+    n_s = count_values((slo, shi), (0, MASK), 0, 0)
+    n_u = count_values((INT_MIN, INT_MAX), (ulo, uhi), 0, 0)
+    n_su = count_values((slo, shi), (ulo, uhi), 0, 0)
+    use_s = not full_s and (n_su < n_u or full_u or n_s == n_u)
+    use_u = not full_u and n_su < n_s and not (n_s == n_u and use_s)
+    if use_s:
+        if slo > INT_MIN and shi < INT_MAX:
+            out.append(_range(x, slo, shi, f"{x} in [{slo}, {shi}]", "signed range"))
+        if slo > INT_MIN:
+            out.append(_bound(x, slo, "NV", f"{x} >= {slo}", "signed lower", "ge"))
+        if shi < INT_MAX:
+            out.append(_bound(x, shi, "NZV", f"{x} <= {shi}", "signed upper", "le"))
+    if use_u:
+        if ulo > 0 and uhi < MASK:
+            out.append(_range(x, ulo, uhi, f"{x} in [{ulo:#x}, {uhi:#x}] unsigned",
+                              "unsigned range"))
+        if ulo > 0:
+            out.append(_bound(x, ulo, "C", f"{x} >= {ulo:#x} unsigned", "unsigned lower",
+                              "cs"))
+        if uhi < MASK:
+            out.append(_bound(x, uhi, "CZ", f"{x} <= {uhi:#x} unsigned", "unsigned upper",
+                              "ls"))
+    # known bits the intervals do not imply
+    nm = inv.known_mask & ~inv.implied_mask
+    for c in chunks(nm):
+        p = inv.known_value & c
+        bits = [b for b in range(32) if c >> b & 1]
+        if len(bits) == 1:
+            b = bits[0]
+            out.append(Spec("known bit", x, f"{x} bit {b} = {p >> b & 1}",
+                            [f"tst {x}, {_h(c)}"], "Z", (x,), lambda v, c=c: _tst(v, c)))
+            continue
+        if p == 0:
+            out.append(Spec("known bits", x, f"{x} & {c:#x} = 0", [f"tst {x}, {_h(c)}"], "Z",
+                            (x,), lambda v, c=c: _tst(v, c)))
+            continue
+        out.append(Spec("known bits", x, f"{x} & {c:#x} = {p:#x}",
+                        [f"eor.w {{t}}, {x}, {_h(p)}", f"tst {{t}}, {_h(c)}"], "Z", (x,),
+                        lambda v, c=c, p=p: _tst(v ^ p, c)))
+        z = c & ~p
+        if len([b for b in range(32) if z >> b & 1]) > 0:
+            out.append(Spec("known bits", x, f"{x} & {z:#x} = 0", [f"tst {x}, {_h(z)}"], "Z",
+                            (x,), lambda v, z=z: _tst(v, z)))
+        for b in bits:
+            if p >> b & 1:
+                out.append(Spec("known bit", x, f"{x} bit {b} = 1", [f"tst {x}, {_h(1 << b)}"],
+                                "Z", (x,), lambda v, m=1 << b: _tst(v, m)))
+    # bit relations, by distance
+    by_d: dict[int, tuple[int, int]] = {}
+    for i, j, eq in inv.bit_relations:
+        me, md = by_d.get(i - j, (0, 0))
+        by_d[i - j] = (me | (1 << j), md) if eq else (me, md | (1 << j))
+    for d, (me, md) in sorted(by_d.items()):
+        for c in chunks(me | md):
+            e, df = me & c, md & c
+            desc = ", ".join([f"bit {j + d} = bit {j}" for j in range(32) if e >> j & 1] +
+                             [f"bit {j + d} != bit {j}" for j in range(32) if df >> j & 1])
+            lines = [f"eor.w {{t}}, {x}, {x}, lsr #{d}"]
+            if df:
+                lines.append(f"eor.w {{t}}, {{t}}, {_h(df)}")
+            lines.append(f"tst {{t}}, {_h(c)}")
+            out.append(Spec("bit relation", x, f"{x} {desc}", lines, "Z", (x,),
+                            lambda v, d=d, df=df, c=c: _tst((v ^ (v >> d)) ^ df, c)))
+    # register relations
+    for r in inv.relations:
+        y, k, c = r.other, r.shift, r.const
+        if r.sign > 0:
+            if c == 0:
+                lines = [f"cmp{'.w' if k else ''} {x}, {_shifted(y, k)}"]
+                f = (lambda a, b, k=k: _cmp(a, (b << k) & MASK))
+            else:
+                cmp_, g = _vs_const("{t}", c, "{u}")
+                lines = [f"sub.w {{t}}, {x}, {_shifted(y, k)}"] + cmp_
+                f = (lambda a, b, k=k, g=g: g((a - (b << k)) & MASK))
+        else:
+            if c == 0:
+                lines = [f"cmn{'.w' if k else ''} {x}, {_shifted(y, k)}"]
+                f = (lambda a, b, k=k: _cmn(a, (b << k) & MASK))
+            else:
+                cmp_, g = _vs_const("{t}", c, "{u}")
+                lines = [f"add.w {{t}}, {x}, {_shifted(y, k)}"] + cmp_
+                f = (lambda a, b, k=k, g=g: g((a + (b << k)) & MASK))
+        out.append(Spec("relation", x, r.text(x), lines, "Z", (x, y), f, other=y))
+    return out
+
+
+# ---------------------------------------------------------------------- probes
+@dataclass
+class Probe:
+    pid: int
+    key: int                       # point: the probe follows this instruction
+    kind: str
+    reg: str
+    other: str | None
+    what: str                      # the invariant it checks
+    lines: list[str]               # instructions (scratch registers filled in)
+    observe: str                   # observed flags, e.g. 'CZ'
+    reads: tuple[str, ...]
+    fn: Callable = field(repr=False)
+    benign: set[int] = field(default_factory=set)      # observed N:Z:C:V values (others 0)
+    possible: set[int] = field(default_factory=set)    # what the last instruction can show
+    branch: str | None = None      # b<branch> to the fault handler, if one condition fits
+    size: int = 0                  # bytes
+    scratch: list[str] = field(default_factory=list)   # scratch registers used
+    scratch_free: bool = True      # they are dead after the point
+    writes_flags: list[str] = field(default_factory=list)
+    live_flags: list[str] = field(default_factory=list)  # overwritten and live after the point
+    executions: int = 0            # passes of the point over all paths
+
+    @property
+    def mask(self) -> int:
+        return sum(BIT[f] for f in self.observe)
+
+    @property
+    def benign_mask(self) -> int:
+        """16-bit lookup: bit v set for each benign N:Z:C:V value v (observed bits;
+        the others may be anything)."""
+        out = 0
+        for v in range(16):
+            if v & self.mask in self.benign:
+                out |= 1 << v
+        return out
+
+    def detects(self, *vals) -> bool:
+        return (self.fn(*vals) & self.mask) not in self.benign
+
+
+@dataclass
+class Probes:
+    probes: list[Probe]
+    dropped: list[tuple[int, str, str]]        # (point, what, why)
+    seconds: float = 0.0
+    queries: int = 0
+    notes: list[str] = field(default_factory=list)
+
+    def at(self, key: int) -> list[Probe]:
+        return [p for p in self.probes if p.key == key]
+
+    def reads(self) -> dict[int, list[str]]:
+        out: dict[int, list[str]] = {}
+        for p in self.probes:
+            regs = out.setdefault(p.key, [])
+            regs += [r for r in p.reads if r not in regs]
+        return out
+
+
+class Evaluator:
+    """Fast detection of recorded register values: (point, values in reads(point)
+    order) -> ids of the probes outside their benign set."""
+
+    def __init__(self, probes: Probes):
+        self.reads = probes.reads()
+        self.compiled: dict[int, list] = {}
+        for p in probes.probes:
+            order = self.reads[p.key]
+            self.compiled.setdefault(p.key, []).append(
+                (p.pid, p.fn, tuple(order.index(r) for r in p.reads), p.mask,
+                 frozenset(p.benign)))
+        self.cache: dict = {}
+
+    def detect(self, key: int, vals: tuple) -> tuple[int, ...]:
+        k = (key, vals)
+        hit = self.cache.get(k)
+        if hit is None:
+            hit = tuple(pid for pid, fn, idx, m, B in self.compiled.get(key, ())
+                        if fn(*[vals[i] for i in idx]) & m not in B)
+            if len(self.cache) > 500000:
+                self.cache.clear()
+            self.cache[k] = hit
+        return hit
+
+
+_EDGE = [0, 1, 2, 0x7F, 0x80, 0xFF, 0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFFFF,
+         0xFFFFFFFE, 0xFFFF, 0x10000]
+
+
+def _sym_flags(sx: SymExec, lifted, reads: tuple[str, ...]):
+    """(input variables, N:Z:C:V term) of the probe's P-code on free inputs."""
+    st = _State({}, {}, lifted[0].insn.addr, [])
+    vars_ = {}
+    for r in reads:
+        v = z3.BitVec(f"probe_{r}", 32)
+        vars_[r] = v
+        sx.rput(st, *sx.rmap[r], v)
+    for f in FLAG_REGS:
+        sx.rput(st, *sx.rmap[f], z3.ZeroExt(7, z3.BitVec(f"probe_flag_{f}", 1)))
+    for L in lifted:
+        (st, out), = sx.run_insn(st, L)
+    return vars_, z3.simplify(sx.nzcv(st))
+
+
+def _enumerate(s: z3.Solver, F, mask: int) -> tuple[set[int], bool]:
+    """Values of F & mask (4 bits) satisfiable in s; (values, complete)."""
+    vals: set[int] = set()
+    while True:
+        r = s.check(*[F & mask != v for v in sorted(vals)])
+        if r == z3.sat:
+            vals.add(s.model().eval(F & mask, model_completion=True).as_long())
+        elif r == z3.unsat:
+            return vals, True
+        else:
+            return vals, False
+
+
+def _holds(cc: str, v: int) -> bool:
+    return bool(CONDS[cc][1](*(bool(v & BIT[f]) for f in FLAG_ORDER)))
+
+
+def _branch(benign: set[int], possible: set[int], observe: str) -> str | None:
+    """Condition to branch to the fault handler: its inverse holds exactly on the
+    benign values among the possible ones."""
+    for cc, (uses, _) in CONDS.items():
+        if set(uses) <= set(observe) and all((v in benign) == _holds(cc, v) for v in possible):
+            return INVERSE[cc]
+    return None
+
+
+def _sound_branch(benign: set[int], possible: set[int], observe: str,
+                  intent: str | None = None) -> str | None:
+    """The branch-only form of a probe whose benign set no condition matches: the
+    template's own condition if it holds on every benign value (and not on every
+    possible one), else the condition with that property that holds on the fewest
+    possible values. Its inverse is the branch to the handler."""
+    if intent is not None:
+        H = {v for v in possible if _holds(intent, v)}
+        if benign <= H and H != possible:
+            return intent
+    best = None
+    for cc, (uses, _) in CONDS.items():
+        if not set(uses) <= set(observe):
+            continue
+        H = {v for v in possible if _holds(cc, v)}
+        if benign <= H and H != possible and (best is None or len(H) < len(best[1])):
+            best = (cc, H)
+    return best[0] if best else None
+
+
+def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Invariants,
+                 tool_dir: str | None = None, timeout_ms: int = 30000, seed: int = 31
+                 ) -> Probes:
+    t0 = time.time()
+    by_key: dict[int, list[Observation]] = {}
+    for o in sym.observations:
+        by_key.setdefault(o.key, []).append(o)
+    raw: list[tuple[Point, Spec]] = []
+    for (key, reg), iv in inv.by_reg.items():
+        for sp in specs_for(iv):
+            raw.append((points[key], sp))
+    dropped: list[tuple[int, str, str]] = []
+    if not raw:
+        return Probes([], dropped, time.time() - t0)
+    # scratch registers: dead ones after the point first
+    lines_all: list[list[str]] = []
+    scratch_of: list[tuple[list[str], bool]] = []
+    for pt, sp in raw:
+        n = sp.scratch
+        free = [r for r in pt.free_regs if r not in sp.reads]
+        pick = free[:n]
+        ok = len(pick) == n
+        pick += [r for r in FALLBACK_SCRATCH if r not in sp.reads and r not in pick][:n - len(pick)]
+        names = dict(zip(("t", "u"), pick))
+        lines_all.append([x.format(**names) if names else x for x in sp.lines])
+        scratch_of.append((pick, ok))
+    flat = [("", x) for ls in lines_all for x in ls]
+    try:
+        lifted_all = assemble(flat, tool_dir)
+    except ListingError as e:
+        raise Stage3Error(f"the probes do not assemble (GNU as): {e}")
+    sx = SymExec(lifted_all, dom)
+    canon = Canon(dom)
+    rng = random.Random(seed)
+    probes: list[Probe] = []
+    q = 0
+    pos = 0
+    for (pt, sp), lines, (pick, ok) in zip(raw, lines_all, scratch_of):
+        lifted = lifted_all[pos:pos + len(lines)]
+        pos += len(lines)
+        mask = sum(BIT[f] for f in sp.observe)
+        vars_, F = _sym_flags(sx, lifted, sp.reads)
+        G = z3.simplify(F & mask)
+        flagvars = {str(v) for v in z3.z3util.get_vars(G)} - {str(v) for v in vars_.values()}
+        if flagvars:
+            raise Stage3Error(f"probe {lines}: the observed flags {sp.observe} depend on the "
+                              "flags before it (template error)")
+        # the Python function against the P-code
+        for trial in range(48):
+            vals = tuple(rng.choice(_EDGE) if trial % 2 else rng.getrandbits(32)
+                         for _ in sp.reads)
+            subs = [(vars_[r], z3.BitVecVal(v, 32)) for r, v in zip(sp.reads, vals)]
+            want = z3.simplify(z3.substitute(G, *subs)).as_long()
+            if sp.fn(*vals) & mask != want:
+                raise Stage3Error(f"probe {'; '.join(lines)}: Python flags "
+                                  f"{sp.fn(*vals) & mask:#x} != P-code {want:#x} for "
+                                  f"{dict(zip(sp.reads, map(hex, vals)))} (template error)")
+        # what the last instruction can show at all
+        s0 = z3.Solver()
+        possible, _ = _enumerate(s0, F, mask)
+        q += len(possible) + 1
+        # benign set over the union of the point's passes
+        passes = canon.passes(by_key.get(pt.key, []), list(sp.reads))
+        s = z3.Solver()
+        s.set("timeout", timeout_ms)
+        s.add(*dom.constraints)
+        Fv = z3.BitVec("probe_flags", 4)
+        w = max(1, (len(passes) - 1).bit_length())
+        sel = z3.BitVec("sel", w)
+        if len(passes) < 1 << w:
+            s.add(z3.ULT(sel, len(passes)))
+        for i, (path, terms) in enumerate(passes):
+            s.add(z3.Implies(sel == i, z3.And(*path, Fv == z3.substitute(
+                F, *[(vars_[r], terms[r]) for r in sp.reads]))))
+        s.add(*canon.constraints)
+        benign, complete = _enumerate(s, Fv, mask)
+        q += len(benign) + 1
+        what = f"{sp.what} ({'; '.join(lines)})"
+        if not complete:
+            dropped.append((pt.key, what, "the solver could not finish its benign set"))
+            continue
+        if possible <= benign:
+            dropped.append((pt.key, what, "its benign set holds every value it can show"))
+            continue
+        writes = [f for f in FLAG_ORDER if any(
+            {"N": "NG", "Z": "ZR", "C": "CY", "V": "OV"}[f] in L.reg_writes for L in lifted)]
+        size = sum(L.insn.size for L in lifted)
+        live = [f for f in writes if f in pt.live_flags]
+        br = _branch(benign, possible, sp.observe)
+        probes.append(Probe(0, pt.key, sp.kind, sp.reg, sp.other, sp.what, lines, sp.observe,
+                            sp.reads, sp.fn, benign, possible, br, size, pick, ok, writes,
+                            live, pt.executions))
+        if br is None:                         # also the branch-only form, if one is sound
+            cc = _sound_branch(benign, possible, sp.observe, sp.intent)
+            if cc is not None:
+                H = {v for v in possible if _holds(cc, v)}
+                probes.append(Probe(0, pt.key, sp.kind, sp.reg, sp.other,
+                                    f"{sp.what} (b{INVERSE[cc]} form)", lines, sp.observe,
+                                    sp.reads, sp.fn, H, possible, INVERSE[cc], size, pick, ok,
+                                    writes, live, pt.executions))
+    for i, p in enumerate(probes):
+        p.pid = i + 1
+    return Probes(probes, dropped, time.time() - t0, q)

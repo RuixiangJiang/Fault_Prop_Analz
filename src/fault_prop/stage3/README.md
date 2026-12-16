@@ -1,101 +1,194 @@
-# Stage 3: benign flag sets and detection
+# Stage 3: invariant probes and detection
 
-Stage 2 gives the converted program and its monitor points: instructions that set
-the flags and that a run-time check could read them after. Stage 3 answers, for
-every monitor point m, which NZCV values m can show in a fault-free run with a valid
-input: its **benign set** B_m. A run is flagged when some execution of m shows a
-value outside B_m. Stage 3 then runs a fault campaign, one named fault model at a
-time, and records per faulty run which monitor points detect it. That detection
-matrix, with the best TPR (every monitor point checked), is the input of Stage 4,
-which looks for the cheapest set of monitor points that keeps it.
+Stage 2 gives the program that runs and, per fault, its forward slice: the
+instructions the fault can reach. A fault can only show there. Stage 3 finds, at
+every such place, properties of the registers that every valid input keeps
+(**invariants**: ranges, known bits, bit relations, relations between registers),
+proves them with an SMT solver, and turns each into **probes**: short flag-setting
+instruction sequences (`cmp`, `tst`, `eor`, `sub`) whose flags have a **benign
+set**, the values they show in every fault-free run with a valid input. A run is
+detected when a probe shows flags outside its set. Stage 3 then runs a fault
+campaign, one named fault model at a time, and records per faulty run which probes
+detect it.
+
+Stage 3 maximises detection without counting cost: all probes together give its
+TPR. It does not cheat: no probe can fire on a fault-free run (the solver proves it
+for every valid input, and every golden run of the campaign checks it), and no
+probe recomputes the region (each checks one register, or one register against one
+other, at one point). Stage 4 keeps that TPR at the least cost, from the detection
+matrix and the cost data of every probe.
 
 ## 1. What Stage 3 does
 
 | Step | Module | Does |
 | --- | --- | --- |
 | 1 | `step1_load` | reads the Stage-2 JSON (refused if its verification failed) and the input domain, checking every field |
-| 2 | `step2_symexec` | executes the P-code of the converted program symbolically (Z3 bit-vectors) from the entry, over the domain, and records the NZCV term of every monitor execution with its path condition |
-| 3 | `step3_benign` | per execution: asks the solver for an NZCV value not yet in B_m, adds it, repeats until unsat; then marks each value confirmed or not |
-| 4 | `step4_concrete` | Unicorn: replays every confirmed value's witness, and sweeps valid inputs (every element value at every position, then random inputs) checking that nothing outside B_m appears |
-| 5 | `step5_campaign` | fault campaign per fault model: golden run, faulty runs; reached, injected, activated; effect class; detecting monitor points; TPRs |
-| 6 | `step6_report` | report and JSON |
+| 2 | `step2_symexec` | executes the P-code of the program symbolically (Z3 bit-vectors) from the entry, over the domain, and records the terms of r0-r12 and lr at every pass through a probe point, with the path condition |
+| 3 | `step3_invariants` | candidate points (fault site and slice); per candidate register: intervals, known bits, bit relations and register relations, proved over every pass |
+| 4 | `step4_probes` | the template library: probes per invariant, assembled (GNU as) and lifted; benign set of each by solver enumeration; run-time check; cost data |
+| 5 | `step5_concrete` | Unicorn runs; fault injection (also inside IT blocks); registers recorded at the probe points |
+| 6 | `step6_campaign` | fault campaign per fault model: golden run, faulty runs; reached, injected, activated; effect class; detecting probes; rates |
+| 7 | `step7_report` | report and JSON |
 
-### Benign sets: complete, and exact where it can be shown
+### Candidate points
 
-Each monitor point gets two attributes:
+The fault site and every instruction of its slice (Stage 2's `patched.affected`)
+that writes general-purpose registers (r0-r12, lr) and does not branch is a
+candidate; its candidate registers are the ones it writes (for the `regs` fault
+model also the faulted registers, at the site). The probe point is right after the
+instruction. A probe cannot go inside an IT block (it would become part of the
+block), so for an instruction in an IT block the point is right after the block:
+the registers there, whether or not each slot ran. Points of every fault of the
+Stage-2 result are merged. Instructions outside the slice see the same values with
+and without the fault, so a probe there could never detect anything.
 
-- **complete**: every NZCV value m can show in a fault-free run with a valid input
-  is in B_m. Detection uses this set: with it, no fault-free run is ever flagged.
-- **exact**: complete, and every value in B_m has a valid input that produces it
-  (no unreachable value in the set).
+### Invariants
 
-Completeness rests on three things.
+**Every path, every pass.** The symbolic execution starts from a state that stands
+for every valid input at once (symbolic elements, symbolic object placement,
+symbolic registers and flags). At a branch whose condition depends on the input
+both sides are explored, and loops are unrolled as the program runs them, so every
+pass through every point on every feasible path is recorded with its own terms. The
+feasibility of each side of a branch must be sat or unsat: a solver `unknown` stops
+Stage 3. So does a path longer than `max_steps`, more than `max_paths` paths, and
+control going anywhere but an instruction of the listing or the caller (a branch
+outside the listing, a fall through its end, a jump into the middle of an
+instruction).
 
-1. **Every path, every execution.** The symbolic execution starts from a state
-   that stands for every valid input at once (symbolic elements, symbolic object
-   placement, symbolic registers and flags). At a branch whose condition depends on
-   the input both sides are explored, and loops are unrolled as the program runs
-   them, so every execution of every monitor point on every feasible path is
-   recorded with its own NZCV term. The feasibility of each side of a branch must be
-   sat or unsat: a solver `unknown` stops Stage 3 (dropping the side could lose
-   values, keeping it could add impossible ones). So does a path longer than
-   `max_steps`, more than `max_paths` paths, and control going anywhere but an
-   instruction of the listing or the caller (a branch outside the listing, a fall
-   through its end, a jump into the middle of an instruction).
-2. **Exact terms.** Registers, flags and the bytes of the domain's objects are exact
-   Z3 terms over the inputs; addresses are resolved to (object, offset), so a load
-   reads exactly what was stored. Where the program does something the domain does
-   not describe, Stage 3 either stops (a store outside every object, an indirect
-   jump to an unknown target, an external call that can reach the caller's frame)
-   or uses an **unknown value**: what a call to code outside the listing may change
-   (r0-r3, r12, every flag it may write - N, Z, C, V, Q and GE - every object, the
-   stack below sp, and its stack arguments), a load outside every object. An unknown
-   value can take any value, so the set stays complete.
+**Exact terms, unknown values.** Registers, flags and the bytes of the domain's
+objects are exact Z3 terms over the inputs; addresses are resolved to (object,
+offset), so a load reads exactly what was stored. Where the program does something
+the domain does not describe, Stage 3 either stops (a store outside every object, an
+indirect jump to an unknown target, an external call that can reach the caller's
+frame, a load from a literal pool) or uses an **unknown value**: what a call to code
+outside the listing may change (r0-r3, r12, every flag it may write - N, Z, C, V, Q
+and GE - every object, the stack below sp, and its stack arguments), a load outside
+every object. An unknown value is a free variable: every invariant holds whatever
+it is.
 
-   **External calls and the caller's frame.** The frame from sp up to the top of
-   the stack is kept across a call, so the callee must not be able to reach it.
-   Every value the callee receives is checked: r0-r3, every word of every object,
-   and its stack arguments. If one can point into `[sp, top of the stack)` under
-   the path condition, the solver gives an example (`r0 ... (e.g. sp + 0x0)`) and
-   Stage 3 stops. This works for any form of address (`sp + r1` with r1 from the
-   domain, an address stored in an object), not only base + constant. Only values
-   derived from sp are checked: inputs, constants and earlier calls' results
-   predate the frame and are taken not to point into it. The callee's stack
-   arguments are `call_stack_args` words at sp (domain, default 0); the callee owns
-   them and may write them, so they become unknown.
-3. **Enumeration until unsat.** For each execution e of m, the solver gets
-   `domain ∧ path(e) ∧ nzcv(e) ∉ B_m` until it answers unsat (`unknown` stops
-   Stage 3). At that point no valid input on that path gives a new value. B_m is
-   per monitor point, the union over its executions.
+**External calls and the caller's frame.** The frame from sp up to the top of the
+stack is kept across a call, so the callee must not be able to reach it. Every
+value the callee receives is checked: r0-r3, every word of every object, and its
+stack arguments. If one can point into `[sp, top of the stack)` under the path
+condition, the solver gives an example (`r0 ... (e.g. sp + 0x0)`) and Stage 3 stops.
+This works for any form of address (`sp + r1` with r1 from the domain, an address
+stored in an object). Only values derived from sp are checked: inputs, constants
+and earlier calls' results predate the frame and are taken not to point into it.
+The callee's stack arguments are `call_stack_args` words at sp (domain, default 0);
+the callee owns them and may write them, so they become unknown.
 
-Exactness is decided per value. A value is **confirmed** when some valid input
-makes m show it *whatever the unknown values are*: either neither the NZCV term nor
-the path condition of that execution contains an unknown value, or the solver finds
-an input with `domain ∧ ∀u: (path(e) ∧ nzcv(e) = v)` over the unknowns u. A value
-that is not confirmed may be unreachable: after `bl ext; cmp r1, #0; bne b`, both
-`movs` and the `cmp` depend on what `ext` returns in r1; if it always returns 0, the
-`cmp` never shows z. Such values stay in B_m (the set must be complete) and are
-listed as `unconfirmed`; B_m is exact when there are none. Executions without
-unknowns are enumerated first, so that a value they can show is confirmed without
-the quantifier. Every confirmed value keeps its model as a witness input.
+**The union.** For a candidate register x with passes (P_i, t_i), the solver works
+on `domain ∧ (sel = i → P_i ∧ X = t_i)` for every i: a model is a valid input and
+one pass. Passes that are the same computation on different elements of one object
+(a loop over an array: `a[8k+1]` for k = 0..31) are renamed (each object's elements
+in the order they first occur) and collapse into one group; elements of one object
+share one range and are independent, so one representative takes the same values.
+poly_tomsg's 32 passes per point become one.
 
-Step 4 checks both attributes concretely, independently of the symbolic semantics:
-each confirmed value's witness is replayed in Unicorn and must show it (else the
-monitor point is not exact), and a sweep of valid inputs must show no value outside
-B_m. Every golden run of the campaign is checked the same way. A monitor point that
-any concrete fault-free run shows outside its set is **not complete** (all such
-points are kept in `violated_monitors`, whatever the length of the example lists),
-and the run fails. The sweep can only find a
-counterexample, not prove completeness. The P-code semantics themselves (pypcode's
-SLEIGH specification plus Stage 3's Z3 translation) are tested against Unicorn
-instruction by instruction (`tests/stage3`).
+For each candidate register:
+
+- **Intervals.** Interval arithmetic over the terms (abstract interpretation) gives
+  sound bounds. A term linear in the inputs (add, sub, negation, multiplication and
+  left shift by constants, extensions that cannot wrap) keeps its affine form
+  `c0 + Σ c_i v_i`, whose interval over the input ranges is exact: `(2a + 1665) * 63`
+  is not the product of two independent intervals. A bound that some pass reaches
+  (one sat query) is the exact bound. Otherwise a bitwise search finds it: from the
+  best value so far (from the samples), for each bit from the top that it lacks, the
+  solver is asked for a value with the same higher bits and that bit set (sat: the
+  model is the new best; unsat: the bit stays 0); prefixes above the interval-
+  arithmetic bound need no query. The signed interval is the same search on
+  `X xor 2^31`. The unsigned interval follows from the signed one when that excludes
+  0; when it holds 0 the unsigned order wraps inside the values, and the unsigned
+  interval could only exclude values next to 0 that the signed one allows, so it is
+  the interval-arithmetic one if a pass reaches both ends, else the full range.
+- **Known bits.** Bits that take one value in every pass: bits the intervals
+  already fix need no query (they are marked implied); for each other bit that no
+  sample has shown both ways, one query.
+- **Bit relations.** `bit i = bit j` or `bit i != bit j` in every pass. The samples
+  give classes of bits that are always equal or opposite (union-find with parity);
+  each class is proved as a chain of consecutive members (by transitivity the chain
+  holds iff every pair holds). Relations the intervals and known bits imply are
+  dropped.
+- **Register relations.** `x = c + (y << k)` or `x = c - (y << k)` for another
+  register y at the same pass (k = 0: equality or a constant difference), at most
+  one per y, proposed by the samples and proved by the solver.
+
+Samples are valid inputs drawn from the domain (`--samples`, default 32), evaluated
+on the terms; a sample counts for a pass only if it satisfies the pass's path
+condition. They only propose: every relation kept is proved (its negation is unsat
+over the union). A solver `unknown` (the per-query `--timeout`) gives up only what
+it concerns, soundly: a bound becomes the widest value with the bits decided so far,
+a bit is not known, a relation is not kept; the invariant is then marked not tight.
+`values` counts the 32-bit values inside both intervals with the known bits; its
+log2 is the register's free bits, and 32 minus that is the slack a probe can use.
+
+### Probes
+
+Template library (x: the candidate register; t, u: scratch registers):
+
+| Invariant | Probe | Observes |
+| --- | --- | --- |
+| x = v (one value) | `cmp x, #v` | Z |
+| range [lo, hi] | `sub t, x, #lo` ; `cmp t, #(hi - lo)` | C Z |
+| signed lower bound | `cmp x, #lo` | N V |
+| signed upper bound | `cmp x, #hi` | N Z V |
+| unsigned lower bound | `cmp x, #lo` | C |
+| unsigned upper bound | `cmp x, #hi` | C Z |
+| known bits, all 0 | `tst x, #M` | Z |
+| known bits, mixed | `eor t, x, #P` ; `tst t, #M` | Z |
+| one known bit | `tst x, #(1 << b)` | Z |
+| bit relations | `eor t, x, x, lsr #d` ; [`eor t, t, #D`] ; `tst t, #M` | Z |
+| x = y << k | `cmp x, y, lsl #k` | Z |
+| x = -(y << k) | `cmn x, y, lsl #k` | Z |
+| x = c ± (y << k) | `sub`/`add t, x, y, lsl #k` ; `cmp t, #c` | Z |
+
+A range, signed or unsigned, is an arc of the 32-bit circle: `x - lo` moves it to
+`[0, hi - lo]`, one unsigned compare. In a bit-relation probe, bit j of t is
+`bit j xor bit j+d`; D flips the bits that must differ. One known bit uses `tst`
+(no scratch register; `lsrs` would need one).
+
+A probe is built only for what another probe of the same register does not already
+check: a bound only for a side that is not the end of the 32-bit range, the
+unsigned interval only if it excludes values the signed one allows (and the
+reverse), known bits only if the intervals do not imply them, bit relations only if
+the intervals and known bits do not imply them. A range also gets its one-sided
+probes (one instruction, no scratch register), so the campaign scores both forms.
+
+**Constants.** `#K` must be a Thumb-2 modified immediate (`thumb_imm`); otherwise
+`cmn #-K` if that one is, for a subtraction `subw`/`addw` (0-4095), else
+`movw`/`movt` into a scratch register. Masks that are not modified immediates are
+split into 8-bit windows, one probe each.
+
+**Benign sets.** Every probe is assembled with GNU as and lifted to P-code (Stage
+1), and its benign set is enumerated by the solver over the union of the point's
+passes: the observed flags of the probe's P-code applied to the registers' terms,
+until no other value is satisfiable. The set is complete by construction, whatever
+the template intended, and often stricter than the template's condition (an upper
+bound `cmp x, #hi` never overflows when x also has a lower bound). A probe whose set
+holds every value its last instruction can produce detects nothing and is dropped.
+The campaign evaluates probes in Python; each Python function is checked against
+the probe's P-code on edge-case and random register values before use (a mismatch
+stops Stage 3), and the templates are checked against Unicorn in the tests.
+
+**Check.** When the benign set is exactly where some condition code holds (among
+the values the last instruction can produce), the run-time check is one branch to a
+fault handler on the inverse condition (`bhi`, `bne`, ...). Otherwise it needs
+`mrs` and a lookup of the 16-bit benign mask; such a probe gets a second entry, its
+branch form: the same instructions, with the template's condition as benign set
+(`le` for an upper bound: `bgt` to the handler) if that holds on every benign
+value, else the sound condition that holds on the fewest values. Both are scored.
+
+**Cost data** (for Stage 4; Stage 3 ignores cost): instructions and bytes, the
+scratch registers used and whether they are dead after the point, the flags the
+probe overwrites that are live after the point (they need saving), and the point's
+executions.
 
 ### Detection rule
 
-A monitor point reads the whole NZCV, including flags its instruction does not
-write (they carry the previous flag-setting instruction's values). A run is
-detected by m if some execution of m shows NZCV ∉ B_m, i.e. the bit of that value
-is clear in the 16-bit mask of m (`mask` in the JSON). With complete sets no
+A probe at point p detects a run if some pass through p gives register values for
+which the probe shows flags outside its benign set. The campaign does not insert
+the probes: it records the registers the probes read at every pass and evaluates
+them, so the probes change nothing in the run. With complete benign sets no
 fault-free run is ever flagged; the campaign checks this on every golden run.
 
 ### Fault models
@@ -176,13 +269,14 @@ matches Stage 1's: `data` → `reg-writeback`, `skip` → `skip`, `regs` → `re
 - **Rates**, per model, over the runs that reached the fault, from TP and FN
   (faulty runs detected or not) and FP and TN (runs with the right output flagged
   or not): **TPR** = TP / (TP + FN), **FPR** = FP / (FP + TN), **precision** =
-  TP / (TP + FP), **accuracy** = (TP + TN) / all. The same matrix and rates per
-  monitor point, as if it were the only check, with its **unique TP** (faulty runs
-  no other point detects); TP and FP per fault value. A run cannot be detected without an activated fault (its records equal
-  the golden run's); the campaign counts such runs and fails if there are any. The
-  benign sets stay those of fault-free runs: the flag values of a faulty run with
-  the right output are not added, since the same values can occur in runs whose
-  output is wrong.
+  TP / (TP + FP), **accuracy** = (TP + TN) / all. The rates of all probes together
+  are Stage 3's result (the most its probes reach); the same matrix and rates per
+  probe, as if it were the only check, with its **unique TP** (faulty runs no other
+  probe detects); TP and FP per fault value. A run cannot be detected without an
+  activated fault (its records equal the golden run's); the campaign counts such
+  runs and fails if there are any. The invariants stay those of fault-free runs: a
+  faulty run with the right output does not widen them, since the same values can
+  occur in runs whose output is wrong.
 
 ### IT blocks in the concrete runs
 
@@ -197,10 +291,12 @@ Unicorn (QEMU) translates an IT block as a whole:
 - XPSR read in a hook shows N Z C V Q and GE, but not the IT bits.
 
 Stage 3 therefore:
-- records an execution when the hook is called, and evaluates no condition itself:
-  a fault that skips the IT instruction (the slots then run unconditionally) is
-  recorded as the hardware runs it (the symbolic side also counts only executed
-  instructions);
+- records a point that follows an instruction when the next hook is called after
+  it, and a point that follows an IT block when control leaves the block through
+  its end (whether or not each slot ran; the symbolic side records the same
+  passes); it evaluates no condition itself, so a fault that skips the IT
+  instruction (the slots then run unconditionally) is recorded as the hardware runs
+  it;
 - stops a run only outside IT blocks: for a fault site inside a block, the saved
   state is just before that block's IT instruction;
 - runs that block **slot by slot** in every faulty run: each slot runs alone in a
@@ -215,8 +311,8 @@ Stage 3 therefore:
   refused;
 - tracks the IT state for the post state itself.
 
-`probe_unicorn()` checks the properties above that Stage 3 relies on when the checks
-or the campaign start, and stops with an error if one does not hold.
+`probe_unicorn()` checks the properties above that Stage 3 relies on when the
+campaign starts, and stops with an error if one does not hold.
 
 ## 2. Input
 
@@ -225,7 +321,7 @@ python -m fault_prop.stage1 examples/poly_tomsg/poly_tomsg_O3.dis --fault 0x32 -
 python -m fault_prop.stage2 s1.json --json s2.json
 python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json --json s3.json
 python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
-    --fault-models skip,reg-writeback,computation --json s3.json
+    --fault-models skip,reg-writeback --json s3.json
 ```
 
 | Option | Meaning |
@@ -233,13 +329,14 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
 | `--domain FILE` | the valid inputs, outputs and preserved state (required) |
 | `--entry ADDR` | the function entry (default: Stage 2's first entry point) |
 | `--json PATH` | result for Stage 4 |
-| `--no-check` | skip the Unicorn checks |
-| `--random-runs N` | random benign runs after the cover sweep (default 200) |
-| `--no-campaign` | skip the fault campaign |
+| `--no-campaign` | invariants and probes only (no Unicorn runs) |
 | `--fault-models M,...` | fault models of the campaign (default: the one matching Stage 1's) |
 | `--fault-regs R,...` | registers of `reg-file` (default: Stage 1's `--regs`) |
 | `--inputs N` | campaign inputs (default: the swept element's whole range up to 4096 values, stratified beyond; else 1000 random) |
 | `--max-steps N` | instructions a concrete run may take before it counts as a hang (default 200000) |
+| `--samples N` | valid inputs drawn to propose relations (default 32) |
+| `--timeout MS` | solver time per query (default 30000; a timeout widens the invariant it concerns, soundly) |
+| `--tool-dir DIR` | directory of arm-none-eabi-as/ld/objdump (the probes are assembled) |
 | `--seed N` | random seed |
 
 ### Domain file
@@ -264,7 +361,7 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
 
 - `objects`: the buffers the function reads or writes. They are disjoint, aligned,
   and lie inside one of the `memory` regions; where exactly is left open (the
-  placement is symbolic too, so pointer arithmetic flags cover every placement).
+  placement is symbolic too, so invariants of pointers cover every placement).
   `size` is positive, `align` a power of two (default 1). `elements` gives a type
   (`int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, little-endian) and an
   inclusive range inside the type; the size is a multiple of the element size.
@@ -290,25 +387,26 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
 Unknown keys, wrong types and values out of range are errors that name the field.
 A domain whose objects and stack cannot all be placed is refused.
 
-The domain decides the sets: the same code has smaller sets on a smaller domain.
-It should be the real precondition of the function, with its justification in
-`description`. A domain that is too wide gives sets that are too large (faults
-that land on a value some *invalid* input would give go undetected); one that is
-too narrow gives false alarms on valid inputs.
+The domain decides the invariants: the same code has tighter ones on a smaller
+domain. It should be the real precondition of the function, with its
+justification in `description`. A domain that is too wide gives invariants that
+are too loose (faults that land on a value some *invalid* input would give go
+undetected); one that is too narrow gives false alarms on valid inputs.
 
 ## 3. Output
 
 ### Report
 
-The symbolic run (paths, instructions, monitor executions, how each path ended),
-how many sets are complete and exact, the benign set of every monitor point with
-its origin (`already` or `converted`) and its number of executions (unconfirmed
-values in brackets), the checks (witnesses replayed, sweep runs and executions,
-values outside the sets, values the sweep did not show), and per fault site and
-model: targets, inputs, fault values, reached / injected / activated runs, faulty
-runs and runs with the right output, the effects with their detections, TP FN FP
-TN, TPR, FPR, precision and accuracy, a table per fault value (runs, activated,
-faulty, TP, FP) and a table per detecting monitor point (TP, FN, FP, TN, TPR, FPR,
+The symbolic run (paths, instructions, passes through the points, how each path
+ended); the invariants of every candidate register (signed and unsigned interval,
+known bits the intervals do not imply, free bits, relations; "not tight" after a
+solver timeout); every probe (the invariant it checks, its instructions, observed
+flags, benign set, check, bytes, scratch registers, flags it must save); and per
+fault site and model: targets, inputs, fault values, reached / injected / activated
+runs, fault-free runs a probe flagged (must be 0), faulty runs and runs with the
+right output, the effects with their detections, TP FN FP TN, TPR, FPR, precision
+and accuracy of all probes together, a table per fault value (runs, activated,
+faulty, TP, FP) and a table per detecting probe (TP, FN, FP, TN, TPR, FPR,
 precision, unique TP).
 
 ### JSON (`--json`)
@@ -317,100 +415,86 @@ precision, unique TP).
 | --- | --- |
 | `domain` | the parsed domain (with `outputs` and `preserve`) and its file |
 | `entry` | the entry address |
-| `monitors` | per monitor point: `addr`, `text`, `origin`, `executions`, `benign` (the complete set; NZCV values, 4 bits N:Z:C:V), `confirmed`, `unconfirmed`, `complete`, `exact`, `depends_on` (unknown values its flags or path depend on), `mask` (16-bit: bit v set iff v is benign), `benign_text` (`nZCv`, upper case = set), `flags` (per flag: the values it takes), `witnesses` (confirmed value -> input) |
-| `symbolic` | paths, instructions, monitor executions, branch and enumeration queries, time, notes, ends |
-| `checks` | witness replay and sweep results (`violated`: every value outside a set, per monitor), `ok` |
-| `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, golden runs and benign values outside the sets (`golden_outside` examples, `golden_violated` all; must be empty), `faulty_effects`, `summary` (attempted, injected, activated, faulty, correct_output, `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `effects`, per fault value, per monitor point: `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `unique_tp`), `runs`: one row per faulty run `[t, k, operand, fault, reached, injected, activated, effect, faulty, detected_by]` |
-| `violated_monitors` | monitor points some concrete fault-free run showed outside their set (sweep and golden runs; must be empty) |
-| `ok` | checks passed, no golden run flagged, no detection without an activated fault |
+| `points` | per probe point: `key` (the instruction it follows), `text`, `insns` (candidate instructions it covers), `regs`, `it` (IT instruction, for a point after a block), `faults`, `site`, `executions`, `free_regs`, `live_flags` |
+| `invariants` | per point and register: `signed`, `unsigned`, `known_mask`, `known_value`, `implied_mask` (known bits the intervals imply), `bit_relations` (`[i, j, equal]`), `relations` (`other`, `sign`, `shift`, `const`, `text`: x = const + sign (other << shift)), `values`, `free_bits`, `slack`, `tight`, `unknown_inputs` (depends on an external call's result or an unknown load), `samples` |
+| `probes` | per probe: `id`, `point`, `kind`, `reg`, `other`, `what` (the invariant), `lines` (instructions), `observe`, `reads`, `benign` (N:Z:C:V values, unobserved bits 0), `benign_text`, `benign_mask` (16-bit: bit v set iff v is benign whatever the unobserved bits), `possible`, `check` (`b<cond>` or `lookup`), `bytes`, `instructions`, `scratch`, `scratch_free`, `writes_flags`, `live_flags`, `executions` |
+| `dropped_probes` | probes not kept, with the reason |
+| `symbolic` | paths, instructions, passes, branch, invariant and probe queries, time, notes, ends |
+| `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, golden runs a probe flagged (`golden_outside` examples, `golden_violated` all; must be empty), `faulty_effects`, `summary` (attempted, injected, activated, faulty, correct_output, `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `effects`, per fault value, per probe: `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `unique_tp`), `runs`: one row per faulty run `[t, k, operand, fault, reached, injected, activated, effect, faulty, detected_by]` |
+| `golden_flagged` | probes some fault-free run flagged (must be empty) |
+| `ok` | no fault-free run flagged, no detection without an activated fault |
 
-`runs` is the detection matrix for Stage 4: row r is detected by monitor m iff m is
+`runs` is the detection matrix for Stage 4: row r is detected by probe p iff p is
 in its `detected_by`; rows with `faulty` = 1 are the positives to detect, rows with
 `faulty` = 0 the negatives on which a detection is a false alarm.
 
-Exit code 0: done and `ok`; 1: a check failed; 2: error (input, domain, a fault
-model that does not apply, or a program Stage 3 cannot handle completely).
+Exit code 0: done and `ok`; 1: a fault-free run was flagged (an invariant does not
+hold concretely); 2: error (input, domain, a fault model that does not apply, or a
+program Stage 3 cannot handle completely).
 
-## 4. Results on poly_tomsg
+## 4. Results
 
-`poly_tomsg -O3`, fault `0x32` (`addw lr, lr, #1665`, the +1665 of coefficient
+**poly_tomsg -O3**, fault `0x32` (`addw lr, lr, #1665`, the +1665 of coefficient
 8k+1), Barrett-reduced input, output `msg`, `a` preserved
-(`examples/poly_tomsg/domain.json`). Stage 2: 52 converted and 5 already
-flag-setting instructions, 57 monitor points.
+(`examples/poly_tomsg/`): 13 candidate points, 32 passes each; 48 solver queries for
+the invariants, 299 for the benign sets of 59 probes, 14 s. Campaign over every
+value of the faulted coefficient (3329 inputs), no fault-free run flagged:
 
-- One path (the loop over 32 bytes has a fixed count), 2597 instructions, 1731
-  monitor executions; 154 benign values over the 57 points, from 1885 solver queries
-  (about 25 s). No external call, so no unknown values: all 57 sets are complete and
-  exact. Every set has 1 to 4 of the 16 values (the full table is in
-  `examples/poly_tomsg/README.md`).
-- Checks: 154 of 154 witnesses replayed; 3529 sweep runs (3329 cover runs and 200
-  random) with 6.1 million monitor executions: no value outside the sets, and every
-  value of every set also seen without its witness.
-- Campaign (`--fault-models skip,reg-writeback,computation`; `flag` and
-  `memory-data` do not apply to `addw`): every value of the faulted coefficient,
-  3329 inputs; every run reached and injected; no golden run flagged, no detection
-  without an activated fault; every faulty run returned (effects: only
-  output-corrupt and ineffective, so faulty = output-corrupt).
+| Model | Runs | Faulty | TP | FN | FP | TN | TPR | FPR |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| instruction skip | 3329 | 1664 | 1664 | 0 | 1665 | 0 | **100.00 %** | 100.00 % |
+| register write-back corruption | 113,186 | 38,812 | 34,191 | 4621 | 40,586 | 33,788 | **88.09 %** | 54.57 % |
 
-  | Model | Runs | Faulty | Right output | TP | FN | FP | TN | TPR | FPR | Precision | Accuracy |
-  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-  | instruction skip | 3329 | 1664 | 1665 | 0 | 1664 | 1 | 1664 | **0.00 %** | 0.06 % | 0.00 % | 49.98 % |
-  | register write-back corruption | 113,186 | 38,812 | 74,374 | 17,661 | 21,151 | 26,245 | 48,129 | **45.50 %** | **35.29 %** | 40.22 % | 58.13 % |
-  | computation corruption | 113,186 | 38,812 | 74,374 | 17,661 | 21,151 | 26,245 | 48,129 | **45.50 %** | **35.29 %** | 40.22 % | 58.13 % |
+Two probes at the site make all of it: the range `lr in [-1663, 4993]` and the
+parity `lr bit 0 = 1` (a skip leaves `lr = 2a`, even). The undetected faulty runs
+keep `lr` odd and in range, as a valid coefficient could; the probes downstream see
+nothing more, because the code after the site only multiplies `lr` by constants.
 
-  `addw` sets no flags, so computation corruption gives the same runs as write-back
-  corruption here. A third of the write-back runs that leave `msg` right are
-  flagged anyway: flips of bits 29-31 always are (9987 runs), and so are many flips
-  of bits 15 and 17-25.
-
-The undetected faulty runs are the faults whose wrong value is still a value a
-valid coefficient could produce: skipping the `addw` leaves `lr = 2a`, inside the
-range of `2a + 1665`, and the flags of the following instructions depend only on
-sign and range, so they look benign (none of the 1664 faulty skips and none of
-the 1665 faulty "all ones" is detected). Flips of bits 8-14, 24 and 26-28 move
-the value within such ranges as well. That is the limit of a flag check on this code
-with these sets, and the baseline Stage 4 has to keep (TPR 45.50 % at FPR
-35.29 % for write-back corruption, every monitor point checked). For write-back
-corruption, `0x42`, `0x46`, `0x4a` and `0x54` detect the same runs, all of which
-`0x3e` detects too; `0x36`, `0x3a` and `0x3e` together detect every detected run,
-and each of them detects faulty runs the other two miss. Alone, they differ widely:
-`0x3a` has TPR 29.01 % at FPR 22.07 % (precision 40.68 %), `0x3e` 18.82 % at
-31.52 % (precision 23.76 %), `0x36` 11.25 % at 7.56 % (precision 43.73 %).
+**decompose -O3** (ML-DSA, `examples/decompose/`), fault `0x6` (`a1 * 1025`), a in
+[0, Q-1]: 10 candidate points, 52 probes, 2.6 s. The solver finds the routine's
+contract (a1 in [0, 15], a0 in [-GAMMA2, GAMMA2], the correction mask 0 or Q).
+Campaign over 1000 random inputs: TPR 100.00 % for write-back corruption (FPR
+22.37 %), skip (FPR 0.00 %) and computation corruption (FPR 22.37 %), and the range
+of the output a0 alone detects every faulty run with no false alarm.
 
 ## 5. Limitations
 
-- **Relative to the domain.** The sets are complete for the inputs the domain
+- **Relative to the domain.** The invariants hold for the inputs the domain
   describes and the assumptions above (AAPCS calls, the stack frame, lr). Inputs
-  outside the domain may show other values (false alarms); a domain wider than the
-  real one hides faults.
+  outside the domain may break them (false alarms); a domain wider than the real one
+  hides faults.
+- **Literal pools.** Stage 1 keeps no data words of the listing, so the value of a
+  pc-relative load from a literal pool is not known and Stage 3 stops. Code
+  compiled with `-mslow-flash-data` or `-mpure-code` takes its constants from
+  `movw`/`movt` instead (the decompose example is built so).
 - **One function, its listing.** The entry is one function; calls to code outside
   the listing are summarised (r0-r3, r12, the flags, every object, the stack below
-  sp and the stack arguments become unknown values). Values that need an unknown to
-  take a particular value are unconfirmed, and their monitor point is not exact. A
-  branch or tail call outside the listing stops Stage 3, as does a call that can
-  reach the caller's frame. Only values derived from sp are taken to point into
-  the frame; the callee is taken to follow the AAPCS (it writes the frame only
-  through pointers it receives, and its own stack arguments).
-- **IT blocks with address-dependent slots.** A fault site in an IT block whose
-  slots include a literal load, `adr` or an immediate branch is refused (the
-  slot-by-slot run cannot execute those elsewhere).
+  sp and the stack arguments become unknown values). A branch or tail call outside
+  the listing stops Stage 3, as does a call that can reach the caller's frame.
+- **IT blocks.** A probe for an instruction inside an IT block goes after the block
+  and checks the value there. A fault site in an IT block whose slots include a
+  literal load, `adr` or an immediate branch is refused (the slot-by-slot run cannot
+  execute those elsewhere).
 - **Input-dependent loops** are explored path by path, up to `max_paths` (64) and
-  `max_steps` per path; beyond that Stage 3 stops. Code with long data-dependent
-  loops (rejection sampling, variable-time code) needs a smaller domain or a
-  different method.
-- **Per monitor point, not per execution.** B_m is the union over all executions
-  of m. Sets per execution (B_m at the k-th execution) can be smaller and detect
-  more, at the cost of a counter in the check; they are not computed here.
-- **Flags only.** A monitor point reads NZCV; values (as opposed to flags) and the
-  Q/GE flags are not checked.
+  `max_steps` per path; beyond that Stage 3 stops.
+- **One invariant per point and register, over every pass.** A probe executes at
+  every pass through its point and checks the union of the passes. Invariants per
+  pass (the k-th iteration) can be tighter, at the cost of a counter; they are not
+  computed. Relations involve two registers at the same pass; a value a fault
+  overwrites before the next point (poly_tomsg's `addw lr, lr, #1665` replaces
+  `2a`) cannot be related to anything.
+- **Invariant families.** Intervals, known bits, bit pairs, and `x = c ± (y << k)`;
+  other relations (products, sums of three registers, memory contents) are not
+  searched.
 - **The campaign is a sample.** One fault per run, at one execution of the site,
   with the values listed per model; the models are ISA-level descriptions of a
   glitch, not measured fault behaviour. Computation corruption sets N and Z from
-  the wrong result and keeps C and V as computed (a corrupted adder could change
-  them too). Effects are judged on this function's outputs and preserved state.
+  the wrong result and keeps C and V as computed. Effects are judged on this
+  function's outputs and preserved state.
 - **Not implemented:** pc / control-flow corruption, instruction replacement,
   memory address corruption, several faults in one run, faults at an execution
   skipped by its IT condition (only executed instructions are faulted).
-- **Inserted checks are not modelled.** The cost and timing of reading the flags
-  (`mrs`, a compare, a free register, IT blocks) and the effect of the extra code on
-  the glitch are left to Stage 4 and the hardware.
+- **Inserted probes are not run.** The campaign evaluates probes on recorded
+  registers; the cost of inserting them (scratch registers, saving live flags, the
+  branch or lookup) and their effect on the glitch are left to Stage 4 and the
+  hardware.

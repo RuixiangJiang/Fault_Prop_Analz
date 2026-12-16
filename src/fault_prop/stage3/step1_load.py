@@ -1,9 +1,9 @@
 """Step 1 - read the Stage-2 result and the input domain.
 
-Stage 2 gives the converted program (patched_instructions), its monitor points and
-the faults. Stage 3 also needs to know which inputs are valid: the benign flag set
-of a monitor point is the set of NZCV values it shows over every valid input, and
-without a domain almost every data-dependent flag can take every value.
+Stage 2 gives the program that runs (patched_instructions) and the faults. Stage 3
+also needs to know which inputs are valid: an invariant of a register (a range, a
+known bit, a relation) is a property every valid input keeps, and without a domain
+almost every data-dependent register can take every value.
 
 Domain file (JSON)
     {
@@ -504,9 +504,10 @@ class Stage2Input:
     data: dict
     original: list[Insn]
     patched: list[Insn]
-    monitors: list[dict]
     faults: list[dict]
     entry_points: list[int]
+    scope: str = "function"
+    region: tuple[int, int] | None = None
 
 
 def load_stage2(path: str) -> Stage2Input:
@@ -519,6 +520,8 @@ def load_stage2(path: str) -> Stage2Input:
         raise Stage3Error(f"{path}: not a Stage-2 JSON (python -m fault_prop.stage2 ... --json)")
     if not (d.get("verification") or {}).get("ok"):
         raise Stage3Error(f"{path}: the Stage-2 result failed its static verification")
+    region = d.get("region")
     return Stage2Input(path, d, rebuild_insns(d["instructions"]),
-                       rebuild_insns(d["patched_instructions"]), d["monitors"], d["faults"],
-                       d.get("entry_points") or [d["instructions"][0]["addr"]])
+                       rebuild_insns(d["patched_instructions"]), d["faults"],
+                       d.get("entry_points") or [d["instructions"][0]["addr"]],
+                       d.get("scope") or "function", tuple(region) if region else None)

@@ -3,7 +3,8 @@
 Static analysis of how a single injected fault propagates through Thumb-2
 (Cortex-M) code, for detecting faults with the condition flags: arithmetic
 instructions near the fault are converted to their flag-setting form (`add` ->
-`adds`) and the flags are monitored.
+`adds`), and short flag-setting probes check invariants of the registers the fault
+can reach.
 
 Pipeline:
 
@@ -11,10 +12,12 @@ Pipeline:
    and which arithmetic instructions could observe it through their flags.
 2. **Stage 2** (implemented): which of them can be converted to the flag-setting
    form without changing any branch, the converted program, and its monitor points.
-3. **Stage 3** (implemented): the complete set of flag values every monitor point
-   shows in fault-free runs with valid inputs, and which monitor points detect which
-   faulty runs (the best TPR, with every monitor point checked).
-4. Stage 4: the cheapest set of monitor points that keeps that TPR.
+3. **Stage 3** (implemented): invariants of the registers at the fault site and in
+   its slice, proved for every valid input (ranges, known bits, bit and register
+   relations), the probes they give (short flag-setting checks: `cmp`, `tst`, ...)
+   with the complete set of flag values each shows in fault-free runs, and which
+   probes detect which faulty runs (the best TPR, every probe checked).
+4. Stage 4: the cheapest set of probes that keeps that TPR.
 
 ## Layout
 
@@ -43,12 +46,13 @@ src/fault_prop/            the package
     stage3/
         step1_load.py      Stage-2 JSON and the input domain (objects, ranges, registers)
         step2_symexec.py   symbolic execution of the P-code over the domain (Z3)
-        step3_benign.py    benign flag set per monitor point: enumeration until unsat
-        step4_concrete.py  Unicorn runs: witness replay, benign sweep
-        step5_campaign.py  fault campaign per model: effects, detecting monitor points, TPR, FPR
-        step6_report.py    report, JSON (detection matrix for Stage 4)
+        step3_invariants.py  candidate points; intervals, known bits, relations (Z3)
+        step4_probes.py    template library, probes, benign flag sets, checks, cost data
+        step5_concrete.py  Unicorn runs, fault injection, registers at the probe points
+        step6_campaign.py  fault campaign per model: effects, detecting probes, TPR, FPR
+        step7_report.py    report, JSON (detection matrix for Stage 4)
         cli.py             python -m fault_prop.stage3
-        README.md          what Stage 3 does, completeness, input, output, limitations
+        README.md          what Stage 3 does, soundness, input, output, limitations
 tests/
     runner.py              runs a test file without pytest
     stage1/
@@ -62,11 +66,12 @@ tests/
         test_static.py     snippets, reaching definitions vs Stage 1, encodings, poly_tomsg
         test_concrete.py   Unicorn differential checks, including wrong patches
     stage3/
-        snippets/          small annotated programs: Stage-1 runs, domain, benign sets
+        snippets/          small annotated programs: Stage-1 runs, domain, invariants
         cases.py           snippet loader
-        test_stage3.py     benign sets, checks and campaigns, P-code vs Unicorn, poly_tomsg
+        test_stage3.py     invariants vs brute force, probes vs Unicorn, campaigns, examples
 examples/
     poly_tomsg/            ML-KEM-512 poly_tomsg at -O0 and -O3, input domain, results
+    decompose/             ML-DSA decompose at -O3, input domain, Stage 3 results
 ```
 
 ## Setup
@@ -144,30 +149,33 @@ python -m fault_prop.stage1 examples/poly_tomsg/poly_tomsg_O3.dis --fault 0x32 -
 python -m fault_prop.stage2 s1.json --json s2.json
 python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json --json s3.json
 python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
-    --fault-models skip,reg-writeback,computation --json s3.json
+    --fault-models skip,reg-writeback --json s3.json
 python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json --no-campaign
 ```
 
 Input: a Stage-2 result and the domain of the function (JSON: buffers, element
 ranges, registers, memory regions, outputs, preserved state;
-`examples/poly_tomsg/domain.json`). The converted program is executed symbolically
-(Z3) over the domain, every path and every execution of every monitor point, and the
-solver enumerates the NZCV values each monitor point can show until no other value
-is satisfiable: each benign set is **complete** for the domain. It is also **exact**
-when every value has an input that shows it whatever an external call returns
-(values that need a particular unknown are listed as unconfirmed). Unicorn replays
-every confirmed value's witness and sweeps valid inputs (no value may fall outside a
-set). The fault campaign injects one named fault model at a time (instruction skip,
-register write-back, register, computation, memory data or flag corruption; a model
-that does not apply to the instruction is refused), records per run whether the
-fault was reached, injected and activated, its effect on the function's outputs
-(output-corrupt, side-effect-corrupt, crash, hang, exit-error, ineffective) and
-which monitor points see a value outside their set. Only the output decides: a run
-whose output is right counts as fault-free, so detecting it is a false alarm. Per
-model it reports the confusion matrix with TPR, FPR, precision and accuracy, overall
-and per monitor point; `--json` writes the sets and this detection matrix for
-Stage 4. Details
-and limitations: `src/fault_prop/stage3/README.md`.
+`examples/poly_tomsg/domain.json`). The fault can only show at its site and in its
+forward slice; there, the program is executed symbolically (Z3) over the domain,
+every path and every pass, and the solver proves invariants of every register the
+candidate instructions write: signed and unsigned intervals (interval arithmetic,
+exact for linear code, confirmed or searched by the solver), known bits, bit
+relations and relations to other registers (proposed by sampled valid inputs,
+proved by the solver). Each invariant gives probes from a template library (`cmp`,
+`tst`, `eor`, `sub`); each probe is assembled, and its benign flag set is
+enumerated by the solver until no other value is satisfiable, so no fault-free run
+with a valid input can trip it. The fault campaign injects one named fault model at
+a time (instruction skip, register write-back, register, computation, memory data
+or flag corruption; a model that does not apply to the instruction is refused),
+records per run whether the fault was reached, injected and activated, its effect
+on the function's outputs (output-corrupt, side-effect-corrupt, crash, hang,
+exit-error, ineffective) and which probes show flags outside their set. Only the
+output decides: a run whose output is right counts as fault-free, so detecting it
+is a false alarm. Per model it reports the confusion matrix with TPR, FPR,
+precision and accuracy, for all probes together and per probe; `--json` writes the
+invariants, the probes with their cost data and this detection matrix for Stage 4.
+Details and limitations: `src/fault_prop/stage3/README.md`; results on poly_tomsg
+and decompose: `examples/`.
 
 ## Tests
 
@@ -177,12 +185,12 @@ and limitations: `src/fault_prop/stage3/README.md`.
 .venv/bin/python tests/stage1/test_concrete.py   # needs unicorn
 .venv/bin/python tests/stage2/test_static.py     # needs binutils
 .venv/bin/python tests/stage2/test_concrete.py   # needs binutils and unicorn
-.venv/bin/python tests/stage3/test_stage3.py     # needs binutils and z3 (unicorn for the checks)
+.venv/bin/python tests/stage3/test_stage3.py     # needs binutils and z3 (unicorn for the campaigns)
 ```
 
 A test case for stage 1 is a file in `tests/stage1/snippets/` whose header gives
 the CLI arguments and the expected result (format in `tests/stage1/cases.py`); a
 Stage-2 case gives the Stage-1 runs and the expected decisions
 (`tests/stage2/cases.py`); a Stage-3 case gives the Stage-1 runs, the input domain
-and the expected benign set of every monitor point (`tests/stage3/cases.py`).
+and the expected invariant of every candidate register (`tests/stage3/cases.py`).
 A later stage goes into `src/fault_prop/stageN/` and `tests/stageN/`.

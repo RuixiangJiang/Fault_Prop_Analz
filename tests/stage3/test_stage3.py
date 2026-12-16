@@ -3,23 +3,27 @@
     python -m pytest tests/stage3            (or: python tests/stage3/test_stage3.py)
 
 Snippets (tests/stage3/snippets): each runs through Stage 1, Stage 2 and Stage 3, and
-every monitor point's benign set (and its unconfirmed values) must equal the one in
-its header, derived by hand from the input domain. With unicorn, the run is repeated
-with the checks (witness replay, benign sweep) and a small fault campaign, which must
-pass. Among them: external calls that can reach the caller's frame through sp + r1
-or a pointer stored in an object (refused), one that provably cannot, stack
-arguments, GE flags changed by a callee, a stray store outside an object that the
-next faulty run must not see, and flag-setting instructions in every slot of an IT
-block. The other tests: the symbolic P-code semantics against Unicorn on random
-states, every domain check, sampled inputs against the symbolic constraints,
-stratified samples, a solver 'unknown' at a branch, the Unicorn properties the
-concrete runs rely on, fault injection in every IT slot and into memory accesses
-against hand-computed results (natively and slot by slot), one step budget per
-whole run, the refusal of fault models that do not apply, the campaign rates (only
-the output decides), the refusal of unverified Stage-2 results, and poly_tomsg O3 at
-0x32 (the benign sets of the README, checks, and reduced campaigns). Needs z3-solver
-and arm-none-eabi binutils (Stage 2 assembles the s-forms); the concrete parts need
-unicorn.
+every candidate register's invariant (intervals, known bits the intervals do not
+imply, bit and register relations) must equal the one in its header, derived by hand
+from the input domain. With unicorn, the run is repeated with a small fault
+campaign: no fault-free run may be flagged by any probe. Among them: external calls
+(unknown results; frames reachable through sp + r1 or a stored pointer are refused,
+one that provably is not is accepted), GE flags changed by a callee, a stray store
+that the next faulty run must not see, candidates inside IT blocks (observed after
+the block), and a literal-pool load (refused). The other tests: the invariants on
+hand-made terms against brute force over the whole domain, the interval arithmetic
+and the value count against brute force, every probe template assembled and run in
+Unicorn against its Python function, the Thumb-2 immediate rule against GNU as, the
+symbolic P-code semantics against Unicorn, every domain check, sampled inputs
+against the symbolic constraints, stratified samples, a solver 'unknown' at a branch,
+the Unicorn properties the concrete runs rely on, fault injection in every IT slot
+and into memory accesses against hand-computed results (natively and slot by slot,
+with the registers recorded after the block), one step budget per whole run, the
+refusal of fault models that do not apply, the campaign rates (only the output
+decides), the refusal of unverified Stage-2 results, poly_tomsg O3 at 0x32 (the
+invariants of the README, reduced campaigns) and decompose (Dilithium) at 0x6.
+Needs z3-solver and arm-none-eabi binutils (Stage 2 assembles the s-forms, Stage 3
+the probes); the concrete parts need unicorn.
 """
 from __future__ import annotations
 
@@ -42,12 +46,14 @@ HAVE_UNICORN = importlib.util.find_spec("unicorn") is not None
 
 from tests.runner import run_all                                  # noqa: E402
 from tests.stage2.test_static import EXAMPLES, HAVE_BINUTILS, pipeline  # noqa: E402
-from tests.stage3.cases import SNIPPETS, parse_nzcv               # noqa: E402
+from tests.stage3.cases import SNIPPETS, invariant_of, parse_invariant  # noqa: E402
+
+DECOMPOSE = ROOT / "examples" / "decompose"
+MASK = 0xFFFFFFFF
 
 if HAVE_Z3:
     from fault_prop.stage3 import cli as cli3                     # noqa: E402
     from fault_prop.stage3.step1_load import Stage3Error, load_domain  # noqa: E402
-    from fault_prop.stage3.step3_benign import nzcv_text           # noqa: E402
 
 
 def need(concrete: bool = False):
@@ -76,13 +82,26 @@ def stage3(s2: dict, domain: dict | str, args: list[str]) -> tuple[int, str, dic
     return rc, out.getvalue(), d, err.getvalue()
 
 
-def _sets(d: dict) -> dict[int, set[int]]:
-    return {m["addr"]: set(m["benign"]) for m in d["monitors"]}
+def _invariants(d: dict) -> dict:
+    return {(iv["point"], iv["reg"]): invariant_of(iv) for iv in d["invariants"]}
 
 
-def _show(sets: dict[int, set[int]]) -> str:
-    return "; ".join(f"{a:#x} " + ",".join(nzcv_text(v) for v in sorted(s))
-                     for a, s in sorted(sets.items()))
+def _show(inv: dict) -> str:
+    return "\n".join(f"  {a:#010x} {r} {v}" for (a, r), v in sorted(inv.items()))
+
+
+def _check_campaigns(name: str, d: dict) -> None:
+    assert d["ok"] and not d["golden_flagged"], f"{name}: a fault-free run was flagged"
+    for c in d["campaigns"]:
+        sm = c["summary"]
+        assert not c["golden_outside"] and not c["golden_violated"], name
+        assert sm["detected_not_activated"] == 0, f"{name}: detection without fault"
+        assert sm["attempted"] == sm["injected"] == len(c["runs"]), name
+        assert sm["tp"] + sm["fn"] == sm["faulty"], name
+        assert sm["fp"] + sm["tn"] == sm["correct_output"], name
+        for v in sm["per_probe"].values():
+            assert v["tp"] + v["fn"] == sm["faulty"] and v["fp"] + v["tn"] == sm["correct_output"]
+            assert v["tp"] <= sm["tp"] and v["fp"] <= sm["fp"], name
 
 
 def _snippet_test(name, concrete):
@@ -91,34 +110,27 @@ def _snippet_test(name, concrete):
         s = SNIPPETS[name]
         rc2, rep2, s2, _ = pipeline(s.path, s.stage1)
         assert rc2 == 0, f"{name}: stage 2 failed\n{rep2}"
-        args = list(s.stage3) + (["--random-runs", "100", "--inputs", "40"] if concrete
-                                 else ["--no-check", "--no-campaign"])
+        args = list(s.stage3) + (["--inputs", "40"] if concrete and "--inputs" not in s.stage3
+                                 else []) + ([] if concrete else ["--no-campaign"])
         rc, report, d, err = stage3(s2, s.domain, args)
         if s.error:
             assert rc == 2 and s.error in err, f"{name}: expected error {s.error!r}, got {rc} {err}"
             return
         assert rc == 0, f"{name}: exit code {rc}\n{report}\n{err}"
-        got = _sets(d)
-        assert got == s.benign, f"{name}: benign sets {_show(got)}; expected {_show(s.benign)}"
-        un = {m["addr"]: set(m["unconfirmed"]) for m in d["monitors"] if m["unconfirmed"]}
-        assert un == s.unconfirmed, f"{name}: unconfirmed {_show(un)}; expected " \
-            f"{_show(s.unconfirmed)}"
-        assert all(m["complete"] for m in d["monitors"]), name
-        assert all(m["exact"] == (m["addr"] not in un) for m in d["monitors"]), name
+        got = _invariants(d)
+        assert got == s.invariants, f"{name}: invariants\n{_show(got)}\nexpected\n" \
+            f"{_show(s.invariants)}"
         for text in s.expect:
             assert text in report, f"{name}: report lacks {text!r}"
         for expr in s.json:
             assert eval(expr, {}, {"d": d}), f"{name}: JSON check failed: {expr}"
+        for p in d["probes"]:                  # benign values are values the probe can show
+            assert set(p["benign"]) < set(p["possible"]), f"{name}: probe {p['id']}"
         if concrete:
-            assert d["ok"] and d["checks"]["ok"], f"{name}: checks failed\n{report}"
-            for c in d["campaigns"]:
-                sm = c["summary"]
-                assert not c["golden_outside"] and not c["golden_violated"], name
-                assert sm["detected_not_activated"] == 0, f"{name}: detection without fault"
-                assert sm["attempted"] == sm["injected"] == len(c["runs"]), name
+            _check_campaigns(name, d)
             for expr in s.campaign:
                 assert eval(expr, {}, {"d": d}), f"{name}: campaign check failed: {expr}"
-    kind = "checks and campaign" if concrete else "benign sets"
+    kind = "campaign" if concrete else "invariants"
     t.__name__ = f"test_{'concrete' if concrete else 'snippet'}_{name}"
     t.__doc__ = f"snippet {name} ({kind}): {SNIPPETS[name].desc}"
     return t
@@ -130,13 +142,265 @@ for _n in SNIPPETS:
         globals()[f"test_concrete_{_n}"] = _snippet_test(_n, True)
 
 
-def test_nzcv_text():
-    """NZCV letters: bit 3 = N ... bit 0 = V, upper case = set, and back."""
+# ---------------------------------------------------------------------- invariants
+def _toy_domain():
+    return load_domain({"objects": {"a": {"size": 2, "align": 1, "elements": {
+        "type": "int8", "range": [-20, 30]}}}, "memory": [["0x20000000", "0x2000ffff"]],
+        "stack_bytes": 0}, (0x08000000, 0x08000100))
+
+
+def test_invariants_against_brute_force():
+    """Invariants of hand-made terms over two int8 elements in [-20, 30] (every input
+    enumerated): the signed interval and the known bits equal the brute-force ones,
+    and so does the unsigned interval when the signed one excludes 0 (else it holds
+    every value); every bit relation and register relation holds for every value,
+    the expected relations are found, and the interval arithmetic holds every value.
+    Two passes of different terms are one union."""
     need()
-    assert nzcv_text(0b1010) == "NzCv" and nzcv_text(0) == "nzcv" and nzcv_text(15) == "NZCV"
-    assert all(parse_nzcv(nzcv_text(v)) == v for v in range(16))
+    import z3
+    from fault_prop.stage3.step2_symexec import OBSERVED, Observation, SymResult
+    from fault_prop.stage3.step3_invariants import Intervals, Point, invariants, signed
+    dom = _toy_domain()
+    a0, a1 = dom.elems["a"]
+    x, y = z3.SignExt(24, a0), z3.SignExt(24, a1)
+    vals = [(p, q) for p in range(-20, 31) for q in range(-20, 31)]
+    cases = [   # (name, [(r0 term, python r0) per pass], r1 term, python r1, relations)
+        ("x * 5 + 3", [(x * 5 + 3, lambda p, q: p * 5 + 3)], y, lambda p, q: q, []),
+        ("x * x - 3 * y", [(x * x - 3 * y, lambda p, q: p * p - 3 * q)], y, lambda p, q: q, []),
+        ("(x << 4) | 7", [((x << 4) | 7, lambda p, q: (p << 4) | 7)], y, lambda p, q: q, []),
+        ("(x & 12) + 16", [((x & 12) + 16, lambda p, q: (p & 12) + 16)], y, lambda p, q: q, []),
+        ("LShR(x * 1000, 3)", [(z3.LShR(x * 1000, 3), lambda p, q: ((p * 1000) & MASK) >> 3)],
+         y, lambda p, q: q, []),
+        ("(y << 2) + 7", [((y << 2) + 7, lambda p, q: (q << 2) + 7)], y, lambda p, q: q,
+         ["r0 = (r1 << 2) + 7"]),
+        ("7 - y", [(7 - y, lambda p, q: 7 - q)], y, lambda p, q: q, ["r0 = 7 - r1"]),
+        ("union of 3x and y + 100", [(3 * x, lambda p, q: 3 * p), (y + 100, lambda p, q: q + 100)],
+         z3.BitVecVal(5, 32), lambda p, q: 5, []),
+        ("x & -x (lowest bit)", [(x & -x, lambda p, q: p & -p)], y, lambda p, q: q, []),
+    ]
+    ivs = Intervals(dom)
+    for name, passes, other, other_py, want_rel in cases:
+        obs = []
+        for i, (t, _) in enumerate(passes):
+            regs = {r: z3.BitVecVal(0, 32) for r in OBSERVED}
+            regs["r0"], regs["r1"] = t, other
+            obs.append(Observation(0x100, i, regs, []))
+        sym = SymResult(obs, 1, 0, [], [])
+        res = invariants(dom, sym, {0x100: Point(0x100, name, regs=["r0"])}, samples=12)
+        iv = res.by_reg[(0x100, "r0")]
+        got = sorted({f(p, q) & MASK for _, f in passes for p, q in vals})
+        sv = [signed(v) for v in got]
+        assert iv.signed == (min(sv), max(sv)), (name, iv.signed, (min(sv), max(sv)))
+        if min(sv) >= 0 or max(sv) < 0:
+            assert iv.unsigned == (min(got), max(got)), (name, iv.unsigned)
+        else:
+            assert iv.unsigned[0] <= min(got) and iv.unsigned[1] >= max(got), name
+        const = [b for b in range(32) if len({v >> b & 1 for v in got}) == 1]
+        assert iv.known_mask == sum(1 << b for b in const), (name, hex(iv.known_mask))
+        assert iv.known_value == sum((got[0] >> b & 1) << b for b in const), name
+        for i, j, eq in iv.bit_relations:
+            assert all(((v >> i & 1) == (v >> j & 1)) == eq for v in got), (name, i, j, eq)
+        for r in iv.relations:
+            assert all(r.holds(f(p, q) & MASK, other_py(p, q) & MASK)
+                       for _, f in passes for p, q in vals), (name, r)
+        assert [r.text("r0") for r in iv.relations] == want_rel, (name, iv.relations)
+        assert iv.tight, name
+        for t, f in passes:
+            lo, hi = ivs.of(t) or (0, MASK)
+            assert all((f(p, q) - lo) % (1 << 32) <= hi - lo for p, q in vals), (name, lo, hi)
 
 
+def test_bit_relations_found():
+    """A register that is 0 or 0x7fe001 (Dilithium's q, or 0): bits 13-22 equal bit 0,
+    found as a chain of consecutive members (bit 13 = bit 0, bit 14 = bit 13, ...),
+    the zero bits 1-12 known, and every relation true on both values."""
+    need()
+    import z3
+    from fault_prop.stage3.step2_symexec import OBSERVED, Observation, SymResult
+    from fault_prop.stage3.step3_invariants import Point, invariants
+    dom = _toy_domain()
+    a0 = dom.elems["a"][0]
+    t = z3.If(a0 < 5, z3.BitVecVal(0, 32), z3.BitVecVal(0x7FE001, 32))
+    regs = {r: z3.BitVecVal(0, 32) for r in OBSERVED}
+    regs["r0"] = t
+    sym = SymResult([Observation(0x10, 0, regs, [])], 1, 0, [], [])
+    iv = invariants(dom, sym, {0x10: Point(0x10, "t", regs=["r0"])}, samples=16).by_reg[(0x10, "r0")]
+    assert iv.signed == (0, 0x7FE001) and iv.known_mask & 0x1FFE == 0x1FFE
+    assert iv.known_value & 0x1FFE == 0
+    assert sorted(iv.bit_relations) == sorted([(13, 0, True)] + [(b, b - 1, True)
+                                                                for b in range(14, 23)])
+
+
+def test_count_values():
+    """count_values (digit DP over the 32 bits) against brute force: signed and
+    unsigned windows, both, and masks with ones and zeros."""
+    need()
+    from fault_prop.stage3.step3_invariants import count_values, signed
+    rng = random.Random(5)
+    full_s, full_u = (-(1 << 31), (1 << 31) - 1), (0, MASK)
+    for _ in range(60):
+        mask = rng.getrandbits(12) | (rng.getrandbits(1) << 31)
+        value = rng.getrandbits(32) & mask
+        lo = rng.randint(-3000, 3000)
+        s = (lo, lo + rng.randint(0, 3000))
+        want = sum(1 for v in range(s[0], s[1] + 1) if (v & MASK) & mask == value)
+        assert count_values(s, full_u, mask, value) == want, (s, hex(mask), hex(value))
+        ulo = rng.choice([0, 0x7FFFF000, 0xFFFFF000, rng.getrandbits(32) & ~0xFFF])
+        u = (ulo, min(MASK, ulo + rng.randint(0, 3000)))
+        want = sum(1 for v in range(u[0], u[1] + 1) if v & mask == value)
+        assert count_values(full_s, u, mask, value) == want, (u, hex(mask))
+        want = sum(1 for v in range(u[0], u[1] + 1)
+                   if v & mask == value and s[0] <= signed(v) <= s[1])
+        assert count_values(s, u, mask, value) == want, (s, u)
+    assert count_values(full_s, full_u, 0, 0) == 1 << 32
+
+
+def test_canon_groups_passes():
+    """poly_tomsg O3: the 32 passes through each point differ only in which coefficient
+    they read; renamed, they are one group (one representative for the solver)."""
+    need()
+    from fault_prop.stage1.step2_lift import lift
+    from fault_prop.stage3.step1_load import load_stage2
+    from fault_prop.stage3.step2_symexec import SymExec
+    from fault_prop.stage3.step3_invariants import Canon, candidate_points
+    rc, rep, s2, _ = pipeline(EXAMPLES / "poly_tomsg_O3.dis", [["--fault", "0x32", "--noalias"]])
+    tmp = tempfile.mkdtemp()
+    json.dump(s2, open(os.path.join(tmp, "s2.json"), "w"))
+    S2 = load_stage2(os.path.join(tmp, "s2.json"))
+    L = lift(S2.patched)
+    dom = load_domain(str(EXAMPLES / "domain.json"), (0, max(i.end for i in S2.patched)))
+    pts, _ = candidate_points(S2, L)
+    sym = SymExec(L, dom, set(pts)).run(0)
+    canon = Canon(dom)
+    for key, p in pts.items():
+        obs = [o for o in sym.observations if o.key == key]
+        assert len(obs) == 32 and len(canon.passes(obs, p.regs)) == 1, hex(key)
+
+
+# ---------------------------------------------------------------------- probes
+def test_thumb_imm_matches_gnu_as():
+    """thumb_imm (ThumbExpandImm) against GNU as: every value it accepts assembles as
+    tst.w r0, #v; a sample of the values it refuses does not; chunks() splits a mask
+    into accepted values that add up to it."""
+    need()
+    from fault_prop.stage1.step1_listing import ListingError
+    from fault_prop.stage2.step3_encode import assemble
+    from fault_prop.stage3.step4_probes import chunks, thumb_imm
+    rng = random.Random(3)
+    cand = [0, 1, 0xFF, 0x100, 0x1FE, 0x3FC000, 0x7F800000, 0x00AB00AB, 0xAB00AB00,
+            0xABABABAB, 0x80000000, 0xFF000000, 0x1381, 0x101, 0x7FE001, 0xFFFFFF00]
+    cand += [rng.getrandbits(8) << rng.randint(0, 24) for _ in range(30)]
+    cand += [rng.getrandbits(32) for _ in range(10)]
+    yes = [v for v in cand if thumb_imm(v)]
+    no = [v for v in cand if not thumb_imm(v)]
+    got = assemble([("", f"tst.w r0, #{v:#x}") for v in yes])
+    assert [L.insn.mnem for L in got] == ["tst.w"] * len(yes), [L.insn.text for L in got]
+    for v in no[:8]:
+        try:
+            assemble([("", f"tst.w r0, #{v:#x}")])
+        except ListingError:
+            continue
+        raise AssertionError(f"{v:#x} assembled but thumb_imm refuses it")
+    for m in [0x1FFE, 0x3FE000, 0xFFFFFFFF, 0x80000001, 0x7FE001, 0]:
+        cs = chunks(m)
+        assert all(thumb_imm(c) for c in cs) and sum(cs) == m, (hex(m), cs)
+
+
+def test_probe_templates_match_unicorn():
+    """Every template (bounds with plain, cmn and movw/movt constants, ranges with
+    sub/add, subw/addw and movw/movt offsets, equality, known bits all-zero, mixed and
+    single, bit relations equal and opposite, register relations by cmp, cmn and
+    sub/add + compare): assembled with GNU as and run in Unicorn on edge and random
+    values, the observed flags equal the Python function's."""
+    need(concrete=True)
+    from unicorn import UC_ARCH_ARM, UC_MODE_MCLASS, UC_MODE_THUMB, Uc
+    from unicorn import arm_const as A
+
+    from fault_prop.stage1.validate import REGS
+    from fault_prop.stage2.step3_encode import assemble
+    from fault_prop.stage3.step3_invariants import Invariant, Relation
+    from fault_prop.stage3.step4_probes import specs_for
+    full_s, full_u = (-(1 << 31), (1 << 31) - 1), (0, MASK)
+    invs = [
+        Invariant(0, "r1", 1, (-1663, 4993), full_u, 1, 1),
+        Invariant(0, "r1", 1, (-261887, 8380416), full_u),
+        Invariant(0, "r1", 1, (0, 2047), (0, 2047)),
+        Invariant(0, "r1", 1, full_s, (0x7FFFFF10, 0x80000108)),
+        Invariant(0, "r1", 1, (-200, -100), (0xFFFFFF38, 0xFFFFFF9C)),
+        Invariant(0, "r1", 1, (1001, 3000), (1001, 3000)),
+        Invariant(0, "r1", 1, (-1001, 50), full_u),
+        Invariant(0, "r1", 1, (5, 5), (5, 5)),
+        Invariant(0, "r1", 1, (-5, -5), (MASK - 4, MASK - 4)),
+        Invariant(0, "r1", 1, (0x12345678, 0x12345678), (0x12345678, 0x12345678)),
+        Invariant(0, "r1", 1, full_s, full_u, 0xF0, 0x50),
+        Invariant(0, "r1", 1, full_s, full_u, 0x3F0, 0),
+        Invariant(0, "r1", 1, full_s, full_u, 0, 0,
+                  bit_relations=[(3, 2, True), (4, 3, True), (22, 19, False), (13, 0, True)]),
+        Invariant(0, "r1", 1, full_s, full_u, relations=[
+            Relation("r2", 1, 0, 0), Relation("r2", -1, 3, 0), Relation("r2", 1, 9, 4177920),
+            Relation("r2", -1, 0, 0x12345), Relation("r2", 1, 2, MASK - 6)]),
+    ]
+    specs = [sp for iv in invs for sp in specs_for(iv)]
+    kinds = {sp.kind for sp in specs}
+    assert kinds >= {"signed range", "signed lower", "signed upper", "unsigned range",
+                     "unsigned lower", "unsigned upper", "equal", "known bits", "known bit",
+                     "bit relation", "relation"}, kinds
+    lines = [[x.format(t="r11", u="r12") for x in sp.lines] for sp in specs]
+    texts = " ".join(" ".join(ls) for ls in lines)
+    for form in ("cmn", "movw", "movt", "subw", "addw", "sub.w", "add.w", "eor.w", "tst",
+                 "lsl #", "lsr #"):
+        assert form in texts, form
+    lifted = assemble([("", x) for ls in lines for x in ls])
+    rng = random.Random(7)
+    edge = [0, 1, 2, 5, 0x7F, 0x80, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0xFFFFFFFB,
+            0x12345678, 1001, 3000, 0x7FE001]
+    base = 0x08000000
+    pos = 0
+    for sp, ls in zip(specs, lines):
+        Ls = lifted[pos:pos + len(ls)]
+        pos += len(ls)
+        code = b"".join(L.insn.raw for L in Ls)
+        mask = sum({"N": 8, "Z": 4, "C": 2, "V": 1}[f] for f in sp.observe)
+        for trial in range(40):
+            vals = {r: (rng.choice(edge) if trial % 2 else rng.getrandbits(32)) for r in sp.reads}
+            if sp.other and trial % 5 == 0:      # make relations hold sometimes
+                pass
+            uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+            uc.ctl_set_cpu_model(A.UC_CPU_ARM_CORTEX_M4)
+            uc.mem_map(base, 0x1000)
+            uc.mem_write(base, code)
+            for r in ("r1", "r2", "r11", "r12"):
+                uc.reg_write(REGS[r], vals.get(r, rng.getrandbits(32)))
+            uc.reg_write(A.UC_ARM_REG_APSR_NZCV, rng.randrange(16) << 28)
+            uc.emu_start(base | 1, base + len(code))
+            got = (uc.reg_read(A.UC_ARM_REG_APSR_NZCV) >> 28) & mask
+            want = sp.fn(*[vals[r] for r in sp.reads]) & mask
+            assert got == want, (sp.what, ls, {r: hex(v) for r, v in vals.items()}, got, want)
+
+
+def test_probes_benign_sets_and_checks():
+    """poly_tomsg O3 at 0x32: lr in [-1663, 4993] gives the range probe addw r4, lr,
+    #0x67f; cmp r4, #0x1a00 with benign {cz, CZ} (C clear, or equal) and bhi to the
+    handler; lr odd gives tst lr, #1 with benign {z} and beq; the upper bound's exact
+    set is stricter than le (no overflow, by the lower bound), so it needs a lookup
+    and also has a bgt form with nzV added."""
+    need()
+    rc, report, d, err = _poly(["--no-campaign"])
+    assert rc == 0, err
+    P = {(p["point"], p["what"]): p for p in d["probes"]}
+    p = P[(0x32, "lr in [-1663, 4993]")]
+    assert p["lines"] == ["addw r4, lr, #0x67f", "cmp r4, #0x1a00"] and p["observe"] == "CZ"
+    assert p["benign_text"] == ["cz", "CZ"] and p["check"] == "bhi" and p["bytes"] == 8
+    assert p["scratch"] == ["r4"] and p["scratch_free"]
+    p = P[(0x32, "lr bit 0 = 1")]
+    assert p["lines"] == ["tst lr, #1"] and p["benign_text"] == ["z"] and p["check"] == "beq"
+    p = P[(0x32, "lr <= 4993")]
+    assert p["check"] == "lookup" and p["benign_text"] == ["nZv", "Nzv"]
+    p = P[(0x32, "lr <= 4993 (bgt form)")]
+    assert p["check"] == "bgt" and p["benign_text"] == ["nzV", "nZv", "Nzv"]
+
+
+# ---------------------------------------------------------------------- symbolic core
 def test_pcode_semantics_match_unicorn():
     """The Z3 semantics of the P-code ops: every register-only instruction of the
     Stage-1 snippets and of poly_tomsg (O0, O3), 20 random register/flag states each,
@@ -153,7 +417,8 @@ def test_pcode_semantics_match_unicorn():
     from tests.stage1.cases import SNIPPETS as S1
 
     srcs = [s.src for s in S1.values()] + [
-        (EXAMPLES / f).read_text() for f in ("poly_tomsg_O0.dis", "poly_tomsg_O3.dis")]
+        (EXAMPLES / f).read_text() for f in ("poly_tomsg_O0.dis", "poly_tomsg_O3.dis")] + [
+        (DECOMPOSE / "decompose_O3.dis").read_text()]
     skip_ops = {"LOAD", "STORE", "BRANCH", "CBRANCH", "BRANCHIND", "CALL", "CALLIND",
                 "RETURN", "CALLOTHER"}
     known = {f"r{i}" for i in range(13)} | {"lr", "NG", "ZR", "CY", "OV"}
@@ -177,7 +442,7 @@ def test_pcode_semantics_match_unicorn():
     flags = (("NG", 3), ("ZR", 2), ("CY", 1), ("OV", 0))
     bad = []
     for L in insns:
-        sx = SymExec([L], dom, set())
+        sx = SymExec([L], dom)
         for _ in range(20):
             vals = {r: rng.choice([0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, rng.getrandbits(32),
                                    rng.getrandbits(5), -rng.getrandbits(8) & 0xFFFFFFFF])
@@ -321,11 +586,12 @@ def test_branch_feasibility_unknown_stops():
         raise AssertionError("unknown accepted")
 
 
-def _program(name):
+# ---------------------------------------------------------------------- concrete runs
+def _program(name, points=None, it_last=()):
     """Stage-2 result of a snippet: (Stage2Input, lifted, domain, Machine)."""
     from fault_prop.stage1.step2_lift import lift
     from fault_prop.stage3.step1_load import load_stage2
-    from fault_prop.stage3.step4_concrete import Machine
+    from fault_prop.stage3.step5_concrete import Machine
     s = SNIPPETS[name]
     rc, rep, s2, _ = pipeline(s.path, s.stage1)
     assert rc == 0, rep
@@ -334,16 +600,16 @@ def _program(name):
     S2 = load_stage2(os.path.join(tmp, "s2.json"))
     code = (min(i.addr for i in S2.patched), max(i.end for i in S2.patched))
     dom = load_domain(s.domain, code)
-    return S2, lift(S2.patched), dom, Machine(S2.patched, dom, [m["addr"] for m in S2.monitors])
+    return S2, lift(S2.patched), dom, Machine(S2.patched, dom, points, it_last)
 
 
-def _run(m, dom, buf0, fault=None, site=None, nzcv=0):
+def _run(m, dom, buf0, fault=None, site=None, nzcv=0, post=False):
     rng = random.Random(4)
     inp = dom.sample(rng)
     inp["elems"]["buf"][0] = buf0
     inp["nzcv"] = nzcv
     uc = m.new(inp, m.image(inp, rng))
-    r = m.run(uc, 0x08000000, fault=fault, fault_site=site)
+    r = m.run(uc, 0x08000000, fault=fault, fault_site=site, post=post)
     base = inp["bases"]["buf"]
     words = [int.from_bytes(bytes(uc.mem_read(base + 4 * i, 4)), "little") for i in (0, 1)]
     return r, words, inp
@@ -353,7 +619,7 @@ def test_unicorn_probe():
     """The installed Unicorn behaves as the concrete runs assume: IT blocks (hooks,
     register writes, NOP patches) and Q / GE readable from XPSR in a hook."""
     need(concrete=True)
-    from fault_prop.stage3.step4_concrete import _asm_probe
+    from fault_prop.stage3.step5_concrete import _asm_probe
     assert all(_asm_probe().values()), _asm_probe()
 
 
@@ -363,21 +629,22 @@ def test_injection_inside_it_block():
     run; a write-back flip changes the stored value; with buf[0] >= 5 the slot does
     not execute and the fault is not reached. Stopping at the IT instruction and
     continuing from the saved state, natively or slot by slot, gives the same
-    results."""
+    results, and r2 is recorded once after the block (its point)."""
     need(concrete=True)
     from unicorn.arm_const import UC_ARM_REG_PC
-    from fault_prop.stage3.step4_concrete import Fault
-    _, _, dom, m = _program("it_fault")
+    from fault_prop.stage3.step5_concrete import Fault
+    _, _, dom, m = _program("it_fault", {0x0800000c: ["r2"]}, {0x0800000c})
     site, it = 0x08000008, 0x08000006
     r, w, inp = _run(m, dom, 3)
-    assert r.status == "returned" and w[1] == 4
+    assert r.status == "returned" and w[1] == 4 and r.records == [(0x0800000c, (4,))]
     r, w, inp = _run(m, dom, 3, Fault("skip"), site)
     assert (r.fault_reached, r.fault_injected) == (True, True)
     assert w[1] == inp["regs"]["r2"] and w[1] != 9, (w, inp["regs"]["r2"])
     r, w, _ = _run(m, dom, 3, Fault("reg-writeback", "r2", "flip", 16), site)
-    assert w[1] == 4 ^ 16 and r.fault_injected
+    assert w[1] == 4 ^ 16 and r.fault_injected and r.records == [(0x0800000c, (4 ^ 16,))]
     r, w, _ = _run(m, dom, 7, Fault("skip"), site)
     assert w[1] == 9 and not r.fault_reached and not r.fault_injected
+    assert r.records == [(0x0800000c, (9,))]            # the slot did not run: still recorded
     # from a state saved at the IT instruction
     rng = random.Random(4)
     inp = dom.sample(rng)
@@ -385,6 +652,7 @@ def test_injection_inside_it_block():
     uc = m.new(inp, m.image(inp, rng))
     pre = m.run(uc, 0x08000000, stop_site=it, stop_k=0)
     assert pre.status == "stopped" and uc.reg_read(UC_ARM_REG_PC) & ~1 == it
+    assert pre.records == []
     ctx = uc.context_save()
     for manual in (False, True):
         for f, want in ((Fault("skip"), inp["regs"]["r2"]),
@@ -394,39 +662,45 @@ def test_injection_inside_it_block():
             r = m.run(uc, it, fault=f, fault_site=site, manual=manual)
             b = inp["bases"]["buf"]
             got = int.from_bytes(bytes(uc.mem_read(b + 4, 4)), "little")
-            assert got == want, (manual, f.label())
+            assert got == want and r.records == [(0x0800000c, (want,))], (manual, f.label())
 
 
 def test_flag_and_computation_inside_it_block():
     """At the converted adds.w in the last IT slot (r1 = 3, so r1 + 1 = 4: nzcv): a
-    flipped Z is what the monitor reads (nZcv); a computation fault on bit 31 gives
-    r2 = 4 ^ 2^31 with N from the wrong result and C, V as computed (Nzcv)."""
+    flipped Z shows in the state right after the slot (nZcv) and leaves r2 = 4; a
+    computation fault on bit 31 gives r2 = 4 ^ 2^31 with N from the wrong result and
+    C, V as computed (Nzcv)."""
     need(concrete=True)
-    from fault_prop.stage3.step4_concrete import Fault
-    _, _, dom, m = _program("it_flag")
+    from fault_prop.stage3.step5_concrete import Fault
+    _, _, dom, m = _program("it_flag", {0x08000008: ["r2"]}, {0x08000008})
     site = 0x08000008
-    r, w, _ = _run(m, dom, 3)
-    assert (site, 0b0000) in r.records and w[1] == 4
-    r, w, _ = _run(m, dom, 3, Fault("flag", "Z", "flip", 1, 1), site)
-    assert (site, 0b0100) in r.records and w[1] == 4 and r.fault_injected
-    r, w, _ = _run(m, dom, 3, Fault("computation", "r2", "flip", 1 << 31, nz=("N", "Z")), site)
-    assert (site, 0b1000) in r.records and w[1] == 4 ^ (1 << 31)
+
+    def nzcv(r):
+        return r.post[2] >> 28
+    r, w, _ = _run(m, dom, 3, Fault("none"), site, post=True)
+    assert nzcv(r) == 0b0000 and w[1] == 4 and r.records == [(site, (4,))]
+    r, w, _ = _run(m, dom, 3, Fault("flag", "Z", "flip", 1, 1), site, post=True)
+    assert nzcv(r) == 0b0100 and w[1] == 4 and r.fault_injected
+    r, w, _ = _run(m, dom, 3, Fault("computation", "r2", "flip", 1 << 31, nz=("N", "Z")), site,
+                   post=True)
+    assert nzcv(r) == 0b1000 and w[1] == 4 ^ (1 << 31) and r.records == [(site, (w[1],))]
 
 
 def test_faults_in_every_it_slot():
     """ITTTT CC with adds.w in slots 1-3 (r1 = 3: no carry, every slot runs; golden
     buf[1..4] = 4, 5, 6, 7; r3-r5 start at 0). Runs stop at the IT instruction and
-    run the block slot by slot, as the campaign does. A flipped C makes the later
-    slots fail their condition: at slot 1 they all stay 0, at slot 2 r4 and r5, at
-    slot 3 r5. A flipped N changes no condition (only the monitor's value).
+    run the block slot by slot, as the campaign does; r2-r5 are recorded once, after
+    the block. A flipped C makes the later slots fail their condition: at slot 1 they
+    all stay 0, at slot 2 r4 and r5, at slot 3 r5. A flipped N changes no condition.
     Computation on slot 2 (bit 31) sets N from the wrong result and keeps C, so slots
     3-4 still run. A skip of slot 2 leaves r3 at 0 and slots 3-4 still run (the IT
     state advances). Without a fault the slot-by-slot run equals the native run.
     (Natively, Unicorn tests a slot's condition before the hook that could flip the
     flag: the flipped C at slot 1 would change nothing.)"""
     need(concrete=True)
-    from fault_prop.stage3.step4_concrete import Fault
-    _, _, dom, m = _program("it_slots")
+    from fault_prop.stage3.step5_concrete import Fault
+    end = 0x08000018
+    _, _, dom, m = _program("it_slots", {end: ["r2", "r3", "r4", "r5"]}, {end})
     it, s1, s2, s3 = 0x0800000a, 0x0800000c, 0x08000010, 0x08000014
 
     def outs(fault=None, site=s1, manual=True):
@@ -436,11 +710,13 @@ def test_faults_in_every_it_slot():
         uc = m.new(inp, m.image(inp, rng))
         pre = m.run(uc, 0x08000000, stop_site=it, stop_k=0)
         assert pre.status == "stopped"
-        r = m.run(uc, it, fault=fault or Fault("none"), fault_site=site, manual=manual)
+        r = m.run(uc, it, fault=fault or Fault("none"), fault_site=site, manual=manual,
+                  post=True)
         assert r.status == "returned", r.status
         b = inp["bases"]["buf"]
-        return r, [int.from_bytes(bytes(uc.mem_read(b + 4 * i, 4)), "little")
-                   for i in range(1, 5)]
+        w = [int.from_bytes(bytes(uc.mem_read(b + 4 * i, 4)), "little") for i in range(1, 5)]
+        assert r.records == [(end, tuple(w))], (r.records, w)
+        return r, w
 
     flip = lambda f: Fault("flag", f, "flip", 1, 1)               # noqa: E731
     r0, w = outs(manual=False)
@@ -451,11 +727,11 @@ def test_faults_in_every_it_slot():
     assert outs(flip("C"), s2)[1] == [4, 5, 0, 0]
     assert outs(flip("C"), s3)[1] == [4, 5, 6, 0]
     r, w = outs(flip("N"), s2)
-    assert w == [4, 5, 6, 7] and (s2, 0b1000) in r.records and r.fault_injected
+    assert w == [4, 5, 6, 7] and r.post[2] >> 31 == 1 and r.fault_injected
     r, w = outs(Fault("computation", "r3", "flip", 1 << 31, nz=("N", "Z")), s2)
-    assert w == [4, 5 ^ (1 << 31), 6, 7] and (s2, 0b1000) in r.records
+    assert w == [4, 5 ^ (1 << 31), 6, 7] and r.post[2] >> 31 == 1
     r, w = outs(Fault("skip"), s2)
-    assert w == [4, 0, 6, 7] and r.fault_injected and s2 not in [a for a, _ in r.records]
+    assert w == [4, 0, 6, 7] and r.fault_injected
     r, w = outs(Fault("reg-writeback", "r2", "flip", 1 << 4), s1)
     assert w == [4 ^ 16, 5, 6, 7]
 
@@ -489,7 +765,7 @@ def test_one_budget_per_run():
     with max_steps = the whole run's length the golden continuation returns, with one
     instruction less it hangs (separate budgets would let both halves finish)."""
     need(concrete=True)
-    from fault_prop.stage3.step4_concrete import Fault, Machine
+    from fault_prop.stage3.step5_concrete import Fault, Machine
     S2, _, dom, m = _program("effects")
     rng = random.Random(3)
     inp = dom.sample(rng)
@@ -497,7 +773,7 @@ def test_one_budget_per_run():
     whole = m.run(m.new(inp, img), 0x08000000)
     assert whole.status == "returned"
     for steps, want in ((whole.steps, "returned"), (whole.steps - 1, "hung")):
-        mm = Machine(S2.patched, dom, [x["addr"] for x in S2.monitors], max_steps=steps)
+        mm = Machine(S2.patched, dom, max_steps=steps)
         uc = mm.new(inp, img)
         pre = mm.run(uc, 0x08000000, stop_site=0x08000004, stop_k=3)
         assert pre.status == "stopped" and 0 < pre.steps < steps
@@ -510,7 +786,7 @@ def test_memory_data_injection():
     """Load corruption: the register gets the wrong data, memory keeps the right value.
     Store corruption: memory gets the wrong data. buf[0] = 3."""
     need(concrete=True)
-    from fault_prop.stage3.step4_concrete import Fault
+    from fault_prop.stage3.step5_concrete import Fault
     _, _, dom, m = _program("memory_fault")
     r, w, _ = _run(m, dom, 3, Fault("memory-data", "0", "flip", 16, 32, access="read"),
                    0x08000000)
@@ -524,7 +800,7 @@ def test_fault_models_refused():
     """A model that does not apply to the instruction is refused with the reason;
     models Stage 3 does not implement and unknown names are refused by name."""
     need(concrete=True)
-    from fault_prop.stage3.step5_campaign import check_model, fault_values
+    from fault_prop.stage3.step6_campaign import check_model, fault_values
     S2, lifted, _, _ = _program("memory_fault")
     L = {x.insn.addr: x for x in lifted}
     ldr, adds, st, bx = (L[a] for a in (0x08000000, 0x08000002, 0x08000004, 0x08000006))
@@ -554,7 +830,7 @@ def test_fault_models_refused():
             raise AssertionError(name)
     s = SNIPPETS["memory_fault"]
     rc, _, s2, _ = pipeline(s.path, s.stage1)
-    rc, _, _, err = stage3(s2, s.domain, ["--no-check", "--fault-models", "computation"])
+    rc, _, _, err = stage3(s2, s.domain, ["--fault-models", "computation"])
     assert rc == 2 and "memory access is not a computation" in err, err
 
 
@@ -562,18 +838,18 @@ def test_campaign_rates():
     """Only the output decides: output-corrupt and crash runs are faulty (positives);
     side-effect-corrupt and ineffective runs have the right output and count as
     fault-free (negatives), so detecting them is a false positive. Rates (TPR, FPR,
-    precision, accuracy) are per model over the runs that reached the fault, and per
-    monitor point as if it were the only check; a detection without an activated
-    fault is counted (it is an error)."""
+    precision, accuracy) are per model over the runs that reached the fault, for all
+    probes together and per probe as if it were the only check; a detection without
+    an activated fault is counted (it is an error)."""
     need()
-    from fault_prop.stage3.step4_concrete import Fault
-    from fault_prop.stage3.step5_campaign import Campaign, FaultRun
+    from fault_prop.stage3.step5_concrete import Fault
+    from fault_prop.stage3.step6_campaign import Campaign, FaultRun
     c = Campaign(0x10, "adds r0, #1", "reg-writeback", "x", ["r0"],
                  [Fault("reg-writeback", "r0", "flip", 1)], 1, "test")
-    rows = [(True, True, True, "output-corrupt", [0x20]),            # TP
+    rows = [(True, True, True, "output-corrupt", [1]),               # TP
             (True, True, True, "crash", []),                          # FN
-            (True, True, True, "side-effect-corrupt", [0x20]),        # FP
-            (True, True, True, "ineffective", [0x20, 0x24]),          # FP
+            (True, True, True, "side-effect-corrupt", [1]),           # FP
+            (True, True, True, "ineffective", [1, 2]),                # FP
             (True, True, False, "ineffective", []),                   # TN
             (False, False, False, "ineffective", [])]                 # not reached
     c.runs = [FaultRun(i, 0, None, 0, *r) for i, r in enumerate(rows)]
@@ -581,16 +857,16 @@ def test_campaign_rates():
     assert (sm["attempted"], sm["activated"], sm["faulty"], sm["correct_output"]) == (5, 4, 2, 3)
     assert (sm["tp"], sm["fn"], sm["fp"], sm["tn"]) == (1, 1, 2, 1)
     assert (sm["tpr"], sm["fpr"], sm["precision"], sm["accuracy"]) == (0.5, 2 / 3, 1 / 3, 0.4)
-    assert sm["per_monitor"] == {
-        0x20: {"tp": 1, "fn": 1, "fp": 2, "tn": 1, "tpr": 0.5, "fpr": 2 / 3,
-               "precision": 1 / 3, "accuracy": 0.4, "unique_tp": 1},
-        0x24: {"tp": 0, "fn": 2, "fp": 1, "tn": 2, "tpr": 0.0, "fpr": 1 / 3,
-               "precision": 0.0, "accuracy": 0.4, "unique_tp": 0}}
+    assert sm["per_probe"] == {
+        1: {"tp": 1, "fn": 1, "fp": 2, "tn": 1, "tpr": 0.5, "fpr": 2 / 3,
+            "precision": 1 / 3, "accuracy": 0.4, "unique_tp": 1},
+        2: {"tp": 0, "fn": 2, "fp": 1, "tn": 2, "tpr": 0.0, "fpr": 1 / 3,
+            "precision": 0.0, "accuracy": 0.4, "unique_tp": 0}}
     assert sm["per_fault"]["r0 flip bit 0"] == {"runs": 5, "activated": 4, "faulty": 2,
                                                 "tp": 1, "fp": 2}
     assert not sm["effects"]["side-effect-corrupt"]["faulty"] and sm["effects"]["crash"]["faulty"]
     assert sm["detected_not_activated"] == 0
-    c.runs.append(FaultRun(9, 0, None, 0, True, True, False, "ineffective", [0x20]))
+    c.runs.append(FaultRun(9, 0, None, 0, True, True, False, "ineffective", [1]))
     assert c.summary()["detected_not_activated"] == 1
 
 
@@ -601,77 +877,129 @@ def test_refuses_unverified_stage2():
     rc, _, s2, _ = pipeline(s.path, s.stage1)
     assert rc == 0
     s2["verification"]["ok"] = False
-    rc, _, _, err = stage3(s2, s.domain, ["--no-check", "--no-campaign"])
+    rc, _, _, err = stage3(s2, s.domain, ["--no-campaign"])
     assert rc == 2 and "verification" in err, err
 
 
-POLY_O3 = {   # some benign sets of poly_tomsg O3 (examples/poly_tomsg/README.md)
-    0x02: "nzCv",                     # subs r2, r0, #1: msg - 1, msg in SRAM
-    0x04: "nzcv",                     # adds.w ip, r1, #512
-    0x08: "nZcv",                     # movs r0, #0
-    0x2e: "nzcv,nZcv,NzCv",           # movs.w lr, lr, lsl #1: 2a, a in [-1664, 1664]
-    0x36: "nzCv,Nzcv",                # rsbs r4, lr, lr, lsl #6: 63 lr
-    0x3e: "nzcv,NzCv",                # adds.w lr, lr, lr, lsl #2: 5 lr
-    0x42: "nzcv,nzCv,nZcv,nZCv",      # movs.w lr, lr, lsr #27
-    0x130: "nzCv,nZCv",               # cmp ip, r1: loop end
-}
-
-
+# ---------------------------------------------------------------------- examples
 def _poly(args):
     rc, rep, s2, _ = pipeline(EXAMPLES / "poly_tomsg_O3.dis", [["--fault", "0x32", "--noalias"]])
     assert rc == 0, rep
     return stage3(s2, str(EXAMPLES / "domain.json"), args)
 
 
-def test_poly_tomsg_benign_sets():
-    """poly_tomsg O3, fault 0x32, Barrett-reduced input: one path, 1731 monitor
-    executions, 57 monitor points with 154 benign values, all exact; spot values
-    derived by hand, and every set as in the README's table."""
+POLY_O3 = [   # derived by hand: a in [-1664, 1664], lr0 = 2a + 1665 in [-1663, 4993], odd
+    "0x32 lr -1663 4993 0x0 0xffffffff 0x1=0x1",                  # 2a + 1665
+    "0x36 r4 -104769 314559 0x0 0xffffffff 0x1=0x1",              # 63 lr0
+    "0x3a lr -26819201 80522111 0x0 0xffffffff 0x1=0x1",          # 16127 lr0
+    "0x3e lr -134096005 402610555 0x0 0xffffffff 0x1=0x1",        # 80635 lr0
+    "0x42 lr 0 31 0x0 0x1f 0x0=0x0 | bit 3 = bit 2; bit 4 = bit 3",  # >> 27: 0..2 or 31
+    "0x46 lr 0 2 0x0 0x2 0x1=0x0",                                # & 2: 0 or 2
+    "0x4a r3 0 3 0x0 0x3 0x0=0x0",
+    "0x70 r3 0 7 0x0 0x7 0x0=0x0",
+    "0x96 r3 0 15 0x0 0xf 0x0=0x0",
+    "0xbc r3 0 31 0x0 0x1f 0x0=0x0",
+    "0xe4 r3 0 63 0x0 0x3f 0x0=0x0",
+    "0x10a r3 0 127 0x0 0x7f 0x0=0x0",
+    "0x12c r3 0 2047 0x0 0x7ff 0x0=0x0 | bit 10 = bit 9; bit 9 = bit 8",  # | {0, 1, 15} << 7
+]
+
+
+def test_poly_tomsg_invariants():
+    """poly_tomsg O3, fault 0x32: one path, 13 candidate points (the site and the 12
+    register-writing instructions of its slice) passed 32 times each; every invariant
+    as derived by hand (POLY_O3) and as in the README's table."""
     need()
-    rc, report, d, err = _poly(["--no-check", "--no-campaign"])
+    rc, report, d, err = _poly(["--no-campaign"])
     assert rc == 0, err
-    sets = _sets(d)
-    assert d["symbolic"]["paths"] == 1 and d["symbolic"]["monitor_executions"] == 1731
-    assert len(sets) == 57 and sum(map(len, sets.values())) == 154, _show(sets)
-    assert all(m["exact"] for m in d["monitors"])
-    for a, vals in POLY_O3.items():
-        assert sets[a] == {parse_nzcv(v) for v in vals.split(",")}, f"{a:#x}: {_show({a: sets[a]})}"
-    # the README's table lists the same sets
+    assert d["symbolic"]["paths"] == 1 and d["symbolic"]["passes"] == 13 * 32
+    want = dict(parse_invariant(x) for x in POLY_O3)
+    got = _invariants(d)
+    assert got == want, f"\n{_show(got)}\nexpected\n{_show(want)}"
+    assert all(iv["tight"] for iv in d["invariants"])
     table = (EXAMPLES / "README.md").read_text()
-    for m in d["monitors"]:
-        row = f"| `{m['addr']:#06x}` | `{m['text']}` | {m['origin']} | {m['executions']} | " + \
-            " ".join(f"`{v}`" for v in m["benign_text"]) + " |"
+    for iv in d["invariants"]:
+        row = _readme_row(iv, {p["key"]: p["text"] for p in d["points"]})
         assert row in table, f"README table lacks {row}"
 
 
-def test_poly_tomsg_checks_and_campaign():
-    """poly_tomsg O3: witness replay and benign sweep pass; campaigns over 128 inputs,
-    one per model (skip, reg-writeback): no golden run flagged, every run reached and
-    injected, no detection without an activated fault, TP + FN = faulty runs and
-    FP + TN = runs with the right output (overall and per monitor), some faulty runs
-    detected, the faulted register's next use (0x36) among the detectors, and the 128
-    coefficient values a stratified sample of the whole range with its boundaries."""
+def _readme_row(iv: dict, text: dict) -> str:
+    s, u = iv["signed"], iv["unsigned"]
+    own = iv["known_mask"] & ~iv["implied_mask"]
+    rel = [f"bit {i} {'=' if eq else '!='} bit {j}" for i, j, eq in iv["bit_relations"]]
+    rel += [r["text"] for r in iv["relations"]]
+    uns = "any" if u == [0, MASK] else f"[{u[0]:#x}, {u[1]:#x}]"
+    known = f"bits {own:#x} = {iv['known_value'] & own:#x}" if own else "-"
+    return (f"| `{iv['point']:#06x}` | `{text[iv['point']]}` | {iv['reg']} | "
+            f"[{s[0]}, {s[1]}] | {uns} | {known} | {'; '.join(rel) or '-'} |")
+
+
+def test_poly_tomsg_campaign():
+    """poly_tomsg O3 at 0x32, campaigns over 128 inputs (skip, reg-writeback): no
+    fault-free run flagged, every run reached and injected, no detection without an
+    activated fault, the matrices add up (overall and per probe); every skip leaves
+    lr even and is caught by tst lr, #1 (TPR 100%); write-back faults are caught by
+    the range at the site and more by all probes together; the 128 coefficient values
+    are a stratified sample of the whole range with its boundaries."""
     need(concrete=True)
-    rc, report, d, err = _poly(["--random-runs", "50", "--inputs", "128",
-                                "--fault-models", "skip,reg-writeback"])
+    rc, report, d, err = _poly(["--inputs", "128", "--fault-models", "skip,reg-writeback"])
     assert rc == 0, report + err
-    assert d["checks"]["ok"] and d["checks"]["replayed"] == 154
+    _check_campaigns("poly_tomsg", d)
     assert [c["model"] for c in d["campaigns"]] == ["skip", "reg-writeback"]
     for c, n in zip(d["campaigns"], (1, 34)):
-        sm = c["summary"]
-        assert not c["golden_outside"] and sm["runs"] == 128 * n
-        assert sm["attempted"] == sm["injected"] == sm["runs"]
-        assert sm["detected_not_activated"] == 0
-        assert sm["tp"] + sm["fn"] == sm["faulty"] and sm["fp"] + sm["tn"] == sm["correct_output"]
-        assert sm["faulty"] + sm["correct_output"] == sm["attempted"]
-    sm = d["campaigns"][1]["summary"]
-    assert 0 < sm["tp"] < sm["faulty"] and sm["fp"] > 0
-    assert sm["per_monitor"]["0x36"]["tp"] > 0
-    pm = sm["per_monitor"]["0x36"]
-    assert pm["tp"] + pm["fn"] == sm["faulty"] and pm["fp"] + pm["tn"] == sm["correct_output"]
+        assert c["summary"]["runs"] == 128 * n
+    ids = {(p["point"], p["what"]): p["id"] for p in d["probes"]}
+    skip = d["campaigns"][0]["summary"]
+    assert skip["tpr"] == 1.0 and skip["per_probe"][str(ids[(0x32, "lr bit 0 = 1")])]["tpr"] == 1.0
+    wb = d["campaigns"][1]["summary"]
+    rng_ = wb["per_probe"][str(ids[(0x32, "lr in [-1663, 4993]")])]
+    assert 0 < rng_["tp"] < wb["tp"] < wb["faulty"] and wb["fp"] > 0
     ops = {r[2] for r in d["campaigns"][1]["runs"]}       # stratified, not the first 128
     assert len(ops) == 128 and {-1664, -1663, -1, 0, 1, 1663, 1664} <= ops
     assert max(ops) - min(ops) == 3328
+
+
+DECOMPOSE_O3 = [   # derived by hand: a in [0, Q - 1], Q = 8380417, 2 GAMMA2 = 523776
+    "0x06 r3 0 67108800 0x0 0x3ffffc0 0x0=0x0",          # ((a + 127) >> 7) * 1025
+    "0x0a r3 2097152 69205952 0x200000 0x41fffc0 0x0=0x0",  # + 2^21
+    "0x0e r3 0 15 0x0 0xf 0x0=0x0",                      # a1 = bits 22-25 (16 -> 0)
+    "0x12 r2 -15345 0 0x0 0xffffffff 0x3f0=0x0 | bit 10 = bit 0",   # -1023 a1
+    "0x16 r1 -261887 8380416 0x0 0xffffffff 0x0=0x0 | bit 20 = bit 19; bit 21 = bit 20; "
+    "bit 22 = bit 21",                                   # a - a1 * 2 GAMMA2
+    "0x1a r12 -4202496 4439807 0x0 0xffffffff 0x0=0x0 | bit 20 = bit 19; bit 21 = bit 20; "
+    "bit 22 != bit 21; r12 = 4177920 - r1",
+    "0x22 r12 -4190208 4452095 0x0 0xffffffff 0x0=0x0 | bit 20 = bit 19; bit 21 = bit 20; "
+    "bit 22 != bit 21; r12 = 4190208 - r1",              # (Q - 1) / 2 - a0
+    "0x2a r2 0 8380417 0x0 0x7fe001 0x1ffe=0x0 | bit 13 = bit 0; bit 14 = bit 13; "
+    "bit 15 = bit 14; bit 16 = bit 15; bit 17 = bit 16; bit 18 = bit 17; bit 19 = bit 18; "
+    "bit 20 = bit 19; bit 21 = bit 20; bit 22 = bit 21",  # 0 or Q
+    "0x2e r1 -261888 261888 0x0 0xffffffff 0x0=0x0",     # a0 in [-GAMMA2, GAMMA2]
+    "0x32 r0 0 15 0x0 0xf 0x0=0x0 | r0 = r3",            # return a1
+]
+
+
+def test_decompose():
+    """Dilithium decompose (GAMMA2 = (Q-1)/32, -O3, -mslow-flash-data) with the fault
+    at 0x6 (a1 * 1025): every invariant as derived by hand (DECOMPOSE_O3: the
+    output a0 lies in [-GAMMA2, GAMMA2], a1 in [0, 15], the mask is 0 or Q); campaigns
+    over 256 inputs (reg-writeback, skip, computation): no fault-free run flagged, and
+    every faulty run detected."""
+    need(concrete=True)
+    rc, rep, s2, _ = pipeline(DECOMPOSE / "decompose_O3.dis", [["--fault", "0x6", "--noalias"]])
+    assert rc == 0, rep
+    rc, report, d, err = stage3(s2, str(DECOMPOSE / "domain.json"),
+                                ["--inputs", "256", "--fault-models", "reg-writeback,skip,computation"])
+    assert rc == 0, report + err
+    want = dict(parse_invariant(x) for x in DECOMPOSE_O3)
+    got = _invariants(d)
+    assert got == want, f"\n{_show(got)}\nexpected\n{_show(want)}"
+    _check_campaigns("decompose", d)
+    for c in d["campaigns"]:
+        assert c["summary"]["faulty"] > 0 and c["summary"]["tpr"] == 1.0, c["model"]
+    table = (DECOMPOSE / "README.md").read_text()
+    for iv in d["invariants"]:
+        row = _readme_row(iv, {p["key"]: p["text"] for p in d["points"]})
+        assert row in table, f"README table lacks {row}"
 
 
 if __name__ == "__main__":

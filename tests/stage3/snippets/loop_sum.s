@@ -1,11 +1,10 @@
-@ a counted loop: the counter's subs shows Z only on the last pass; movs keeps C and V from the entry, so it shows all four combinations
+@ a counted loop: the post-indexed ldrb writes r1 (a byte) and r0 (buf + 1 .. buf + 4); the sum after pass i is at most 255 (i + 1)
 @ stage1: --fault 0x08000004 --noalias
 @ domain: {"objects": {"buf": {"size": 4, "align": 1, "elements": {"type": "uint8", "range": [0, 255]}}, "out": {"size": 4, "align": 4}}, "registers": {"r0": "buf", "r4": "out"}, "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0, "outputs": {"objects": ["out"]}, "preserve": {"objects": ["buf"]}}
-@ benign: 0x08000000 nZcv,nZcV,nZCv,nZCV
-@ benign: 0x08000002 nzcv,nzcV,nzCv,nzCV
-@ benign: 0x08000008 nzcv,nZcv
-@ benign: 0x0800000a nzCv,nZCv
-@ json: [m['executions'] for m in d['monitors'] if m['addr'] == 0x0800000a] == [4]
+@ invariant: 0x08000004 r0 0x20000001 0x20010000 0x20000001 0x20010000 0x0=0x0
+@ invariant: 0x08000004 r1 0 255 0x0 0xff 0x0=0x0
+@ invariant: 0x08000008 r2 0 1020 0x0 0x3fc 0x0=0x0
+@ json: [p['executions'] for p in d['points'] if p['key'] == 0x08000008] == [4]
 
 movs   r2, #0
 movs   r3, #4

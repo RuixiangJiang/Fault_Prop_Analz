@@ -1,9 +1,8 @@
-@ a converted instruction inside an IT block is recorded only when its condition holds (r1 < 5)
+@ a candidate inside an IT block is observed after the block, whether or not its slot ran: r2 = r1 + 1 for r1 < 5, else the 0 from movs
 @ stage1: --fault 0x08000000 --noalias
 @ domain: {"objects": {"buf": {"size": 8, "align": 4, "elements": {"type": "uint32", "range": [0, 9]}}}, "registers": {"r0": "buf"}, "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0, "outputs": {"objects": ["buf"]}}
-@ benign: 0x08000002 nZcv,nZcV,nZCv,nZCV
-@ benign: 0x08000004 Nzcv,nZCv,nzCv
-@ benign: 0x08000008 nzcv
+@ invariant: 0x08000000 r1 0 9 0x0 0x9 0x0=0x0
+@ invariant: 0x08000008 r2 0 5 0x0 0x5 0x0=0x0
 
 ldr    r1, [r0]
 movs   r2, #0

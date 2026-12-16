@@ -1,0 +1,24 @@
+
+decompose_O3.o:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00000000 <decompose>:
+   0:	f101 037f 	add.w	r3, r1, #127	@ 0x7f
+   4:	11db      	asrs	r3, r3, #7
+   6:	eb03 2383 	add.w	r3, r3, r3, lsl #10
+   a:	f503 1300 	add.w	r3, r3, #2097152	@ 0x200000
+   e:	f3c3 5383 	ubfx	r3, r3, #22, #4
+  12:	eba3 2283 	sub.w	r2, r3, r3, lsl #10
+  16:	eb01 2142 	add.w	r1, r1, r2, lsl #9
+  1a:	f5c1 1c7f 	rsb	ip, r1, #4177920	@ 0x3fc000
+  1e:	f24e 0201 	movw	r2, #57345	@ 0xe001
+  22:	f50c 5c40 	add.w	ip, ip, #12288	@ 0x3000
+  26:	f2c0 027f 	movt	r2, #127	@ 0x7f
+  2a:	ea02 72ec 	and.w	r2, r2, ip, asr #31
+  2e:	1a89      	subs	r1, r1, r2
+  30:	6001      	str	r1, [r0, #0]
+  32:	4618      	mov	r0, r3
+  34:	4770      	bx	lr
+  36:	bf00      	nop

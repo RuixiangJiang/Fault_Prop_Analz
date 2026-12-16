@@ -1,0 +1,8 @@
+{
+  "description": "decompose(a0, a) as the Dilithium reference (GAMMA2 = (Q-1)/32) calls it from poly_decompose: a is a coefficient in standard representation, [0, Q-1] with Q = 8380417. The caller gets a1 in r0 and a0 in *a0.",
+  "objects": {"a0": {"size": 4, "align": 4}},
+  "registers": {"r0": "a0", "r1": {"range": [0, 8380416]}},
+  "memory": [["0x20000000", "0x3fffffff"]],
+  "stack_bytes": 0,
+  "outputs": {"objects": ["a0"], "registers": ["r0"]}
+}

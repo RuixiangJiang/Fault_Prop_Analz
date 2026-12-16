@@ -1,8 +1,11 @@
-"""Step 5 - fault campaign: which monitor points detect which faulty runs.
+"""Step 6 - fault campaign: which probes detect which faulty runs.
 
-Detection rule (no golden reference at run time): a run is detected by monitor m if
-some execution of m shows an NZCV value outside its benign set B_m. With complete
-sets a fault-free run is never detected; the campaign checks this on every golden run.
+Detection rule (no golden reference at run time): a run is detected by probe p if
+some pass through p's point gives register values for which p shows flags outside
+its benign set (step 4). The benign sets hold every value of a fault-free run with a
+valid input, so a fault-free run is never detected; the campaign checks this on every
+golden run (and stops Stage 3's ok status if one is). Probes are evaluated on the
+recorded registers, not inserted: they change nothing in the run.
 
 Fault models. Each is named, injected on its own and reported on its own; results of
 different models are never added up:
@@ -63,8 +66,9 @@ Rates per model, over the runs that reached the fault (TP, FN: faulty runs detec
 not; FP, TN: correct-output runs detected or not):
     TPR = TP / (TP + FN)        FPR = FP / (FP + TN)
     precision = TP / (TP + FP)  accuracy = (TP + TN) / all
-and the same matrix per monitor point (as if it were the only check), with the faulty
-runs only it detects (unique TP).
+for all probes together (Stage 3's detection: the most it can reach), and the same
+matrix per probe (as if it were the only check), with the faulty runs only it
+detects (unique TP).
 Reached, injected and activated are counts of the fault's progress, not bases of a
 rate. A detection without an activated fault is impossible (the run then equals the
 golden run) and is counted as an error.
@@ -91,8 +95,8 @@ from ..stage1.step2_lift import Lifted
 from ..stage2.step6_monitor import it_block
 from .step1_load import CALLER_AREA, COVER_MAX, Domain, Stage3Error
 from .step2_symexec import SymResult
-from .step3_benign import Benign
-from .step4_concrete import Fault, Machine
+from .step4_probes import Evaluator
+from .step5_concrete import Fault, Machine
 
 GPR = [f"r{i}" for i in range(13)] + ["lr"]
 
@@ -210,7 +214,7 @@ class FaultRun:
     injected: bool
     activated: bool
     effect: str                    # one of EFFECTS
-    detected_by: list[int]         # monitors with a value outside their benign set
+    detected_by: list[int]         # probes with flags outside their benign set
 
     @property
     def faulty(self) -> bool:
@@ -232,9 +236,9 @@ class Campaign:
     runs: list[FaultRun] = field(default_factory=list)
     golden_runs: int = 0
     site_not_run: int = 0          # inputs whose run never executes the site
-    golden_outside: list = field(default_factory=list)   # (input, monitor, value) of golden
-                                                         # runs outside B (capped; must be empty)
-    golden_violated: dict = field(default_factory=dict)  # monitor -> those values (all)
+    golden_outside: list = field(default_factory=list)   # (input, probe, point) of golden runs
+                                                         # a probe flags (capped; must be empty)
+    golden_violated: dict = field(default_factory=dict)  # probe -> golden runs it flags (all)
     seconds: float = 0.0
 
     @property
@@ -264,20 +268,20 @@ class Campaign:
                 "faulty": sum(r.faulty for r in rs),
                 "tp": sum(bool(r.detected_by) and r.faulty for r in rs),
                 "fp": sum(bool(r.detected_by) and not r.faulty for r in rs)}
-        mon_tp: dict[int, int] = {}
-        mon_fp: dict[int, int] = {}
-        mon_unique: dict[int, int] = {}
+        p_tp: dict[int, int] = {}
+        p_fp: dict[int, int] = {}
+        p_unique: dict[int, int] = {}
         for r in att:
             for a in r.detected_by:
                 if r.faulty:
-                    mon_tp[a] = mon_tp.get(a, 0) + 1
+                    p_tp[a] = p_tp.get(a, 0) + 1
                     if len(r.detected_by) == 1:
-                        mon_unique[a] = mon_unique.get(a, 0) + 1
+                        p_unique[a] = p_unique.get(a, 0) + 1
                 else:
-                    mon_fp[a] = mon_fp.get(a, 0) + 1
-        per_mon = {a: {**matrix(mon_tp.get(a, 0), mon_fp.get(a, 0)),
-                       "unique_tp": mon_unique.get(a, 0)}
-                   for a in sorted(set(mon_tp) | set(mon_fp))}
+                    p_fp[a] = p_fp.get(a, 0) + 1
+        per_probe = {a: {**matrix(p_tp.get(a, 0), p_fp.get(a, 0)),
+                         "unique_tp": p_unique.get(a, 0)}
+                     for a in sorted(set(p_tp) | set(p_fp))}
         effects = {e: {"runs": 0, "detected": 0, "faulty": e in FAULTY} for e in EFFECTS}
         for r in att:
             effects[r.effect]["runs"] += 1
@@ -291,7 +295,7 @@ class Campaign:
                          sum(1 for r in neg if r.detected_by)),
                 "detected_not_activated": sum(1 for r in att
                                               if r.detected_by and not r.activated),
-                "effects": effects, "per_fault": per_fault, "per_monitor": per_mon}
+                "effects": effects, "per_fault": per_fault, "per_probe": per_probe}
 
 
 _ELEM = re.compile(r"^(\w+)\[(\d+)\]$")
@@ -342,10 +346,11 @@ def effect_of(run, out: tuple, gold_out: tuple) -> str:
     return "ineffective"
 
 
-def campaign(m: Machine, dom: Domain, ben: Benign, sym: SymResult, lifted: list[Lifted],
+def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: list[Lifted],
              fault: dict, entry: int, models: list[str], inputs: int | None = None,
              seed: int = 11, regs: tuple[str, ...] = (), progress=None) -> list[Campaign]:
-    """One Campaign per model, from the same inputs and saved states."""
+    """One Campaign per model, from the same inputs and saved states. m records the
+    registers ev's probes read (Machine.points = Probes.reads())."""
     t0 = time.time()
     if not dom.has_outputs:
         raise Stage3Error("the domain has no \"outputs\": the campaign classifies a fault by "
@@ -475,18 +480,21 @@ def campaign(m: Machine, dom: Domain, ben: Benign, sym: SymResult, lifted: list[
             gold_post = ref.post
         for c in camps:
             c.golden_runs += 1
-        for a, v in pre.records + gold.records:
-            if v not in ben.sets.get(a, ()):
-                for c in camps:
-                    c.golden_violated.setdefault(a, set()).add(v)
-                    if len(c.golden_outside) < 20:
-                        c.golden_outside.append((t, a, v))
+        flagged = set()
+        for key, regs_ in pre.records + gold.records:
+            for pid in ev.detect(key, regs_):
+                if pid not in flagged:
+                    flagged.add(pid)
+                    for c in camps:
+                        c.golden_violated[pid] = c.golden_violated.get(pid, 0) + 1
+                        if len(c.golden_outside) < 20:
+                            c.golden_outside.append((t, pid, key))
         for c in camps:
             for i, f in enumerate(c.faults):
                 restore()
                 run = m.run(uc, anchor, fault=f, fault_site=site, post=True,
                             budget=remaining, dirty=dirty, manual=manual)
-                det = sorted({a for a, v in run.records if v not in ben.sets.get(a, ())})
+                det = sorted({pid for key, regs_ in run.records for pid in ev.detect(key, regs_)})
                 activated = run.fault_injected and not same_post(gold_post, run.post)
                 c.runs.append(FaultRun(t, k, operand, i, run.fault_reached, run.fault_injected,
                                        activated, effect_of(run, _outcome(m, uc, run, inp),

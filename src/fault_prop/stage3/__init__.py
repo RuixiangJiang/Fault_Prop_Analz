@@ -1,28 +1,32 @@
-"""Stage 3: benign flag sets of every monitor point of the converted program, and the
-detection matrix of a fault campaign.
+"""Stage 3: invariant probes, and the detection matrix of a fault campaign.
 
-A monitor point detects a run when the NZCV value it shows is outside its benign set,
-the set of values it shows in fault-free runs with valid inputs. The sets come from
-symbolic execution and an SMT solver and are complete (every other value is
-unsatisfiable); a set is also exact when every value has an input that shows it
-whatever the unknown values (an external call's results) are. Confirmed values are
-replayed concretely.
+A fault can only be seen where its effect is: at the fault site and in its forward
+slice. At each candidate point there, the solver proves invariants of the registers
+the instruction writes, over every valid input (ranges, known bits, bit relations,
+relations to other registers); each invariant gives probes from a template library
+(cmp, tst, eor, sub: flag-setting checks), and each probe's benign flag set is
+enumerated by the solver. A probe detects a run when it shows flags outside its set.
+Every probe is scored in a fault campaign; Stage 3's detection is all of them
+together (no cost considered), Stage 4 picks the cheapest subset that keeps it.
 
 Pipeline (one module per step):
-    step1_load      Stage-2 JSON (converted program, monitor points, faults) and the
-                    domain (objects, element ranges, registers, memory regions,
-                    outputs, preserved state), every field checked
-    step2_symexec   symbolic execution of the P-code over the domain (Z3); records the
-                    NZCV term of every monitor execution
-    step3_benign    benign set per monitor point: solver enumeration until unsat;
-                    confirmed and unconfirmed values
-    step4_concrete  Unicorn runs, fault injection (also inside IT blocks); checks:
-                    witness replay, benign sweep
-    step5_campaign  fault campaign per named fault model: reached / injected /
-                    activated, effect class, faulty (wrong output) or not,
-                    detecting monitors, TPR and FPR
-    step6_report    report, JSON for Stage 4
+    step1_load        Stage-2 JSON (program, faults) and the domain (objects,
+                      element ranges, registers, memory regions, outputs, preserved
+                      state), every field checked
+    step2_symexec     symbolic execution of the P-code over the domain (Z3); records
+                      the register terms at every pass through a probe point
+    step3_invariants  candidate points (fault site and slice), invariants per
+                      register: interval arithmetic, solver bounds, known bits,
+                      relations proposed by samples and proved by the solver
+    step4_probes      template library -> probes (assembled, lifted), benign flag
+                      set of each by solver enumeration, run-time check, cost data
+    step5_concrete    Unicorn runs, fault injection (also inside IT blocks),
+                      registers recorded at the probe points
+    step6_campaign    fault campaign per named fault model: reached / injected /
+                      activated, effect class, faulty (wrong output) or not,
+                      detecting probes, TPR and FPR
+    step7_report      report, JSON for Stage 4
 
 Entry point:
-    cli             python -m fault_prop.stage3 S2.json --domain DOMAIN.json --json S3.json
+    cli               python -m fault_prop.stage3 S2.json --domain DOMAIN.json --json S3.json
 """

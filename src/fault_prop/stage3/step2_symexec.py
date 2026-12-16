@@ -1,28 +1,30 @@
-"""Step 2 - symbolic execution of the converted program over the input domain (Z3).
+"""Step 2 - symbolic execution of the program over the input domain (Z3).
 
 The P-code of every instruction (Stage 1's lifting, SLEIGH fixes included) is
 executed on Z3 bit-vector terms. The initial state is the input domain of step 1:
 object base addresses, element values, registers and flags are Z3 variables with the
 domain's constraints. At a conditional branch the solver checks both sides: a side
 that is unsat is dropped, if both are sat the path splits, and an `unknown` for
-either side stops the analysis. Every time a monitor point executes, the path
-records its NZCV value (a 4-bit term N:Z:C:V) together with the path condition.
+either side stops the analysis. Every time a path passes a probe point (right after
+a candidate instruction, or right after an IT block that holds one, step 3), it
+records the terms of r0-r12 and lr there together with the path condition. Every
+execution on every path is recorded, so an invariant that the solver proves over
+these records holds in every fault-free run with a valid input.
 
 Memory is a set of objects (the domain's buffers and the stack frame). An address
 must simplify to an object's base plus a constant; such loads and stores are exact.
 A load that resolves to no object returns an unknown value (a fresh variable named
-unknown...: the sets stay complete, step 3 marks the values that need it as
-unconfirmed). A store that resolves to no object, or that leaves its object, stops
-the analysis: a write to an unknown location could change any later value, and the
-benign sets would no longer be guaranteed complete.
+unknown...: an invariant must hold whatever it is). A store that resolves to no
+object, or that leaves its object, stops the analysis: a write to an unknown
+location could change any later value, and no invariant could be guaranteed.
 
 External calls (AAPCS): r0-r3, r12 and every flag the callee may change (N, Z, C, V,
 Q, GE) get unknown values, lr the return address, and every object, the stack below
 sp and the callee's stack arguments become unknown. If any value the callee receives
-can point into the caller's frame (checked with the solver), the analysis stops. A return to the
-caller (a jump to lr's value at entry) ends a path. Control going anywhere else that
-is not an instruction of the listing (a branch outside it, a fall through its end, a
-jump into the middle of an instruction) stops the analysis.
+can point into the caller's frame (checked with the solver), the analysis stops. A
+return to the caller (a jump to lr's value at entry) ends a path. Control going
+anywhere else that is not an instruction of the listing (a branch outside it, a fall
+through its end, a jump into the middle of an instruction) stops the analysis.
 """
 from __future__ import annotations
 
@@ -36,12 +38,15 @@ from .step1_load import Domain, Stage3Error
 MASK32 = 0xFFFFFFFF
 
 
+OBSERVED = [f"r{i}" for i in range(13)] + ["lr"]       # registers recorded at a point
+
+
 @dataclass
-class Occurrence:
-    """One execution of a monitor point on one path."""
-    addr: int
-    index: int                 # n-th execution of this monitor on its path
-    nzcv: z3.BitVecRef         # 4 bits: N Z C V
+class Observation:
+    """One pass of a path through a probe point: the register terms there."""
+    key: int                   # the point (instruction the probe follows)
+    index: int                 # n-th pass of this path through the point
+    regs: dict                 # register name -> 32-bit term (OBSERVED)
     path: list                 # path condition (list of Z3 booleans)
 
 
@@ -52,7 +57,7 @@ class _State:
     pc: int
     path: list
     steps: int = 0
-    seen: dict = field(default_factory=dict)      # monitor address -> executions so far
+    seen: dict = field(default_factory=dict)      # point -> passes so far
 
     def copy(self) -> "_State":
         return _State(dict(self.regs), {k: dict(v) for k, v in self.mem.items()}, self.pc,
@@ -61,7 +66,7 @@ class _State:
 
 @dataclass
 class SymResult:
-    occurrences: list[Occurrence]
+    observations: list[Observation]
     paths: int
     steps: int
     notes: list[str]           # where unknown values enter (external calls, loads outside)
@@ -194,12 +199,17 @@ def pcode_op(oc: str, a: list, out_bits: int):
 class SymExec:
     """Symbolic executor of one program (list of Lifted) over one Domain."""
 
-    def __init__(self, lifted: list[Lifted], domain: Domain, monitors: set[int],
-                 max_steps: int = 400000, max_paths: int = 64, watch: set[int] = frozenset()):
+    def __init__(self, lifted: list[Lifted], domain: Domain, points: set[int] = frozenset(),
+                 it_last: set[int] = frozenset(), max_steps: int = 400000,
+                 max_paths: int = 64, watch: set[int] = frozenset()):
+        """points: instructions a probe follows; those in it_last are the last slot of
+        an IT block, whose probe follows the block (recorded when control falls
+        through the slot, whether or not it ran)."""
         self.L = {x.insn.addr: x for x in lifted}
         self.code = (min(self.L), max(x.insn.end for x in lifted))
         self.dom = domain
-        self.monitors = set(monitors)
+        self.points = set(points)
+        self.it_last = set(it_last)
         self.max_steps = max_steps
         self.max_paths = max_paths
         self.rmap = register_map()
@@ -300,8 +310,8 @@ class SymExec:
         if obj is None or off < 0 or off + size > self.dom.size(obj):
             where = f"{obj}+{off}" if obj is not None else str(a)
             raise Stage3Error(f"{insn.addr:#x} ({insn.text}): store to {where}, outside every "
-                              "object of the input domain; the benign flag sets could not be "
-                              "guaranteed complete (describe the buffer in the domain)")
+                              "object of the input domain; no invariant could be guaranteed "
+                              "(describe the buffer in the domain)")
         for i in range(size):
             st.mem[obj][off + i] = z3.Extract(8 * i + 7, 8 * i, val) if size > 1 else val
 
@@ -316,8 +326,8 @@ class SymExec:
     def decide(self, st: _State, cond, where: str = "") -> bool | None:
         """True / False if only that side of cond is feasible on this path, None if
         both are. The solver must answer sat or unsat for both sides: unknown would
-        drop a feasible side (an incomplete set) or keep an infeasible one, so it
-        stops the analysis."""
+        drop a feasible side (an invariant could then fail on it) or keep an
+        infeasible one, so it stops the analysis."""
         c = z3.simplify(cond)
         if z3.is_true(c):
             return True
@@ -336,8 +346,8 @@ class SymExec:
             s.pop()
         self.queries += 2
         if z3.unknown in (rt, rf):
-            raise Stage3Error(f"{where}branch feasibility unknown (solver: {reason}); the benign "
-                              "sets could not be guaranteed complete")
+            raise Stage3Error(f"{where}branch feasibility unknown (solver: {reason}); the "
+                              "paths, and so the invariants, could not be guaranteed complete")
         can_t, can_f = rt == z3.sat, rf == z3.sat
         if can_t and not can_f:
             return True
@@ -375,6 +385,16 @@ class SymExec:
         instruction of the listing."""
         uniq = {} if uniq is None else uniq
         ops = L.ops
+        if i == 0:
+            for op in ops:
+                for v in list(op.ins) + ([op.out] if op.out is not None else []):
+                    if v.space == "ram" and op.opcode not in ("BRANCH", "CBRANCH", "CALL"):
+                        raise Stage3Error(
+                            f"{L.insn.addr:#x} ({L.insn.text}): reads memory at the constant "
+                            f"address {v.offset:#x}, a literal pool: Stage 1 keeps no data "
+                            "words of the listing, so its value is not known here (compile "
+                            "with -mslow-flash-data or -mpure-code: constants then come from "
+                            "movw/movt)")
         while i < len(ops):
             op = ops[i]
             oc = op.opcode
@@ -494,8 +514,8 @@ class SymExec:
             if r == z3.sat:
                 ex = m.eval(v - sp, model_completion=True).as_long()
                 raise Stage3Error(f"{where}: {what} can point into the caller's stack frame "
-                                  f"(e.g. sp + {ex:#x}); the callee could write it, so the "
-                                  "benign sets could not be guaranteed complete")
+                                  f"(e.g. sp + {ex:#x}); the callee could write it, so no "
+                                  "invariant could be guaranteed")
 
         for r in ("r0", "r1", "r2", "r3"):
             check(self.rget(st, *self.rmap[r]), r)
@@ -553,6 +573,7 @@ class SymExec:
         return memo[t.get_id()]
 
     def nzcv(self, st: _State):
+        """N:Z:C:V as one 4-bit term."""
         f = [self.rget(st, self.rmap[n][0], 1) for n in FLAG_REGS]
         return z3.simplify(z3.Concat(*[z3.Extract(0, 0, x) for x in f]))
 
@@ -560,7 +581,7 @@ class SymExec:
     def run(self, entry: int) -> SymResult:
         st0 = _State({}, {o: {} for o in self.dom.objects}, entry, [])
         work = [st0]
-        occ: list[Occurrence] = []
+        occ: list[Observation] = []
         ends: list[str] = []
         paths = 1
         steps = 0
@@ -569,8 +590,8 @@ class SymExec:
             while True:
                 if st.steps > self.max_steps:
                     raise Stage3Error(f"path longer than {self.max_steps} instructions (loop "
-                                      "bound depends on the input?); the benign sets could not "
-                                      "be guaranteed complete")
+                                      "bound depends on the input?); the paths could not be "
+                                      "followed to their end")
                 L = self.L[st.pc]
                 pre = None
                 if st.pc in self.watch:              # the site's inputs, if it executes
@@ -582,8 +603,8 @@ class SymExec:
                 if len(outs) > 1:
                     paths += len(outs) - 1
                     if paths > self.max_paths:
-                        raise Stage3Error(f"more than {self.max_paths} paths; the benign sets "
-                                          "could not be guaranteed complete")
+                        raise Stage3Error(f"more than {self.max_paths} paths; the paths could "
+                                          "not all be followed")
                 for s2, out in outs[1:]:
                     s2.steps += 1
                     self._after(s2, L, out, occ)
@@ -605,15 +626,15 @@ class SymExec:
 
     def _target(self, L: Lifted, a: int) -> int:
         """The next pc must be an instruction of the listing: code elsewhere is not
-        analysed, so a path that goes there has unknown monitor executions."""
+        analysed, so a path that goes there could break any invariant."""
         if a in self.L:
             return a
         lo, hi = self.code
         where = ("into the middle of an instruction" if lo <= a < hi else
                  "past the end of the listing" if a == L.insn.end else "outside the listing")
         raise Stage3Error(f"{L.insn.addr:#x} ({L.insn.text}): control goes to {a:#x}, "
-                          f"{where}; Stage 3 cannot follow it (the benign sets could not be "
-                          "guaranteed complete)")
+                          f"{where}; Stage 3 cannot follow it (no invariant could be "
+                          "guaranteed)")
 
     @staticmethod
     def _executed(L: Lifted, out) -> bool:
@@ -622,7 +643,14 @@ class SymExec:
 
     def _after(self, st: _State, L: Lifted, out, occ: list) -> None:
         a = L.insn.addr
-        if a in self.monitors and self._executed(L, out):
-            n = st.seen.get(a, 0)
-            st.seen[a] = n + 1
-            occ.append(Occurrence(a, n, self.nzcv(st), list(st.path)))
+        if a not in self.points:
+            return
+        if a in self.it_last:                       # after the IT block: fall through
+            if not (out[0] == "next" and out[1] == L.insn.end):
+                return
+        elif not self._executed(L, out):
+            return
+        n = st.seen.get(a, 0)
+        st.seen[a] = n + 1
+        occ.append(Observation(a, n, {r: self.rget(st, *self.rmap[r]) for r in OBSERVED},
+                               list(st.path)))

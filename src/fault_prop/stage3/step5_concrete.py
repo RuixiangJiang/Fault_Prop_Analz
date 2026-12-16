@@ -1,22 +1,11 @@
-"""Step 4 - concrete runs of the converted program (Unicorn), and the checks of the
-benign flag sets.
+"""Step 5 - concrete runs of the program (Unicorn).
 
-Machine runs the patched program from a concrete input of the domain and records the
-NZCV value after every execution of a monitor point. It can stop before an execution
-of an instruction, save the state, and continue from there with one fault (step 5
-uses this for the campaign).
-
-Checks of step 3's sets (they need no trust in the symbolic execution):
-    witness replay   every confirmed value in B_m comes with a solver model; that
-                     input is run and m must show the value
-    benign sweep     runs over valid inputs must never show a value outside B_m:
-                     a cover sweep puts every cover value at every element position
-                     (run r: element i = cover value number (r + i), so the runs
-                     cover every (position, value) pair; the cover values are the
-                     whole range, or for a range of more than 4096 values a
-                     stratified sample with its boundaries), plus random inputs
-                     (uniform, boundary values one time in eight) with random
-                     placements, registers and NZCV at entry
+Machine runs the program from a concrete input of the domain and records, at every
+pass through a probe point, the registers the point's probes read (right after the
+instruction; for a point after an IT block, when control leaves the block by falling
+through its end, whether or not each slot ran). It can stop before an execution of
+an instruction, save the state, and continue from there with one fault (step 6 uses
+this for the campaign).
 
 IT blocks. Unicorn (QEMU) translates an IT block as a whole: the code hook is not
 called for an instruction whose IT condition fails; a slot's condition is tested
@@ -25,14 +14,13 @@ for slot i+1; a stop (or a one-instruction run) inside a block takes effect only
 after it, and a pc written inside a block does not skip the instruction; register
 writes from a hook and code patches do take effect; XPSR in a hook shows N Z C V Q
 GE but not the IT bits. So:
-    - an execution is recorded when the hook is called (as on the symbolic side, an
-      instruction skipped by its condition is not an execution); no condition is
-      evaluated here, so a skipped IT instruction is recorded as the hardware runs it;
+    - a probe point inside an IT block is the end of the block (step 3), recorded at
+      the first hook outside the block when that is the block's end;
     - a run is stopped only outside IT blocks: for a fault site inside a block, at
-      the IT instruction (step 5);
+      the IT instruction (step 6);
     - a faulty run from there executes the block slot by slot (run, manual): each
       slot in a one-slot IT trampoline with its condition, the fault applied between
-      slots; step 5 checks that the fault-free slot-by-slot run equals the native one;
+      slots; step 6 checks that the fault-free slot-by-slot run equals the native one;
     - outside that mode, a skip replaces the instruction by a NOP of the same size
       for its one execution, and corruptions are written from the next hook;
     - the IT state of the post state is tracked from the IT instructions that ran.
@@ -51,7 +39,6 @@ from unicorn import arm_const as A
 from ..stage1.step2_lift import lift
 from ..stage1.validate import REGS, stub_sites
 from .step1_load import NEVER, SCRATCH, Domain, Stage3Error
-from .step3_benign import Benign
 
 STUB = bytes.fromhex("0918" "7047")          # adds r1, r1, r0 ; bx lr (as Stage 2's checker)
 NOP16, NOP32 = bytes.fromhex("00bf"), bytes.fromhex("aff30080")
@@ -124,7 +111,7 @@ class Fault:
 
 @dataclass
 class Run:
-    records: list                # [(monitor address, NZCV)]
+    records: list                # [(point, register values in Machine.points[point] order)]
     status: str                  # 'returned' | 'exited' | 'crashed' | 'hung' | 'stopped'
     final: dict = field(default_factory=dict)        # registers (and pc) at the end
     site_count: int = 0          # executions of stop_site before the stop
@@ -207,14 +194,19 @@ def probe_unicorn() -> None:
 
 
 class Machine:
-    """Runs the converted program (Cortex-M4, Thumb)."""
+    """Runs the program (Cortex-M4, Thumb).
 
-    def __init__(self, insns, domain: Domain, monitors, max_steps: int = 200000):
+    points: probe point -> the registers to record there; it_last: the points that
+    are the last slot of an IT block (recorded after the block)."""
+
+    def __init__(self, insns, domain: Domain, points: dict[int, list[str]] | None = None,
+                 it_last=frozenset(), max_steps: int = 200000):
         probe_unicorn()
         self.insns = insns
         self.addrs = {i.addr: i for i in insns}
         self.dom = domain
-        self.monitors = set(monitors)
+        self.points = {k: [REGS[r] for r in v] for k, v in (points or {}).items()}
+        self.it_last = set(it_last)
         self.max_steps = max_steps
         self.stubs = stub_sites(insns)
         lo = min(i.addr for i in insns) & ~0xFFF
@@ -336,7 +328,11 @@ class Machine:
               "reached": False, "injected": False, "post": None, "anchor": 0, "it": None}
         recs: list = []
         anchors: list = []
-        addrs, mons, stubs, blocks = self.addrs, self.monitors, self.stubs, self.it_blocks
+        addrs, stubs, blocks = self.addrs, self.stubs, self.it_blocks
+        points, it_last = self.points, self.it_last
+
+        def regs(u, key):
+            return tuple(u.reg_read(r) for r in points[key])
         limit = self.max_steps if budget is None else budget
         site_insn = self.addrs.get(fault_site) if fault is not None else None
         patched = None
@@ -428,14 +424,18 @@ class Machine:
                 after_site(u, itstate(addr))
             p = st["prev"]
             if p is not None:
-                recs.append((p, u.reg_read(A.UC_ARM_REG_APSR_NZCV) >> 28))
+                recs.append((p, regs(u, p)))
                 st["prev"] = None
+            blk = st["it"]
+            if blk is not None and addr not in blocks[blk]:
+                last = blocks[blk][-1]               # left the IT block: by its end?
+                if last in it_last and addr == addrs[last].end:
+                    recs.append((last, regs(u, last)))
+                st["it"] = None
             if addr not in addrs:
                 if not any(s <= addr < s + len(STUB) for s in stubs):
                     u.emu_stop()
                 return
-            if st["it"] is not None and addr not in blocks[st["it"]]:
-                st["it"] = None                      # left the IT block
             if addr in blocks and not (patched is not None and patched[0] == addr):
                 st["it"] = addr                      # an IT instruction ran (not its NOP)
             if count is not None:
@@ -456,7 +456,7 @@ class Machine:
                 st["pending"] = fault
                 st["in_site"] = True
                 st["access"] = 0
-            if addr in mons:
+            if addr in points and addr not in it_last:
                 st["prev"] = addr
             st["steps"] += 1
             if st["steps"] > limit:
@@ -488,7 +488,7 @@ class Machine:
                                                       # instruction, or the run crashed
         unpatch(uc)
         if st["prev"] is not None and status == "normal" and not st["stopped"]:
-            recs.append((st["prev"], uc.reg_read(A.UC_ARM_REG_APSR_NZCV) >> 28))
+            recs.append((st["prev"], regs(uc, st["prev"])))
         pc = uc.reg_read(A.UC_ARM_REG_PC) & ~1
         if st["stopped"]:
             status = "stopped"
@@ -545,69 +545,10 @@ class Machine:
                     after_site(uc, nxt)
                 else:
                     st["pending"], st["in_site"] = None, False
-            if ran and a in self.monitors:
-                recs.append((a, uc.reg_read(A.UC_ARM_REG_APSR_NZCV) >> 28))
             if pc != end:                                  # the slot branched
                 st["it"] = None
                 return pc
         st["it"] = None
+        if slots[-1] in self.it_last:                      # the point after the block
+            recs.append((slots[-1], tuple(uc.reg_read(r) for r in self.points[slots[-1]])))
         return self.addrs[slots[-1]].end
-
-
-# ---------------------------------------------------------------------- checks
-@dataclass
-class CheckResult:
-    replayed: int = 0
-    not_replayed: int = 0                                  # unconfirmed values (no witness)
-    replay_failures: list = field(default_factory=list)   # (monitor, value, what happened)
-    runs: int = 0
-    cover_runs: int = 0
-    executions: int = 0
-    outside: list = field(default_factory=list)            # (monitor, value, input kind, run)
-    seen: dict = field(default_factory=dict)               # monitor -> values seen
-    violated: dict = field(default_factory=dict)           # monitor -> values outside its
-                                                           # set (all of them; outside is
-                                                           # capped)
-    abnormal: int = 0
-
-    @property
-    def ok(self) -> bool:
-        return not self.replay_failures and not self.violated and not self.abnormal
-
-
-def replay_witnesses(m: Machine, ben: Benign, entry: int, res: CheckResult,
-                     seed: int = 5) -> None:
-    rng = random.Random(seed)
-    res.not_replayed += sum(len(ben.unconfirmed(a)) for a in ben.sets)
-    for (mon, v), inp in sorted(ben.witnesses.items()):
-        inp = dict(inp)
-        inp["regs"] = dict(inp["regs"])
-        uc = m.new(inp, m.image(inp, rng))
-        r = m.run(uc, entry)
-        res.replayed += 1
-        got = {x for a, x in r.records if a == mon}
-        if v not in got:
-            res.replay_failures.append((mon, v, f"run {r.status}, values seen "
-                                                f"{sorted(got)}"))
-
-
-def sweep(m: Machine, ben: Benign, entry: int, res: CheckResult, cover: bool = True,
-          random_runs: int = 200, seed: int = 7) -> None:
-    rng = random.Random(seed)
-    sizes = [len(o.cover_values()) for o in m.dom.objects.values() if o.elem_type]
-    plan = ([("cover", r) for r in range(max(sizes))] if cover and sizes else []) + \
-        [("random", None) for _ in range(random_runs)]
-    for kind, r in plan:
-        inp = m.dom.sample(rng, cover=r)
-        uc = m.new(inp, m.image(inp, rng))
-        run = m.run(uc, entry)
-        res.runs += 1
-        res.cover_runs += kind == "cover"
-        res.abnormal += run.status != "returned"
-        for a, v in run.records:
-            res.executions += 1
-            res.seen.setdefault(a, set()).add(v)
-            if v not in ben.sets.get(a, ()):
-                res.violated.setdefault(a, set()).add(v)
-                if len(res.outside) < 50:
-                    res.outside.append((a, v, kind, r))

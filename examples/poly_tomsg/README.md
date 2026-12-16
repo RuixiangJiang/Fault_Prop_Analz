@@ -32,17 +32,16 @@ address on the stack, so at -O3 the final `pop {r4, pc}` may jump anywhere and
 almost every instruction counts as affected.
 
 
-## Stage 3: benign flag sets and detection (-O3, fault `0x32`)
+## Stage 3: invariant probes and detection (-O3, fault `0x32`)
 
 Fault site `0x32: f20e 6e81  addw lr, lr, #1665`: the `+ 1665` of coefficient 8k+1
-in `t = ((a << 1) + 1665) * 80635 >> 28`. `addw` has no flag-setting form, so the
-fault can only be seen at the monitor points after it.
+in `t = ((a << 1) + 1665) * 80635 >> 28`.
 
 ```
 python -m fault_prop.stage1 examples/poly_tomsg/poly_tomsg_O3.dis --fault 0x32 --noalias --json s1.json
 python -m fault_prop.stage2 s1.json --json s2.json
 python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
-    --fault-models skip,reg-writeback,computation --json s3.json
+    --fault-models skip,reg-writeback --json s3.json
 ```
 
 **Domain** (`domain.json`). In the Kyber reference decryption (`indcpa_dec`),
@@ -53,144 +52,99 @@ bytes) and `a` (512 bytes) are disjoint buffers anywhere in SRAM, the stack has 
 bytes below sp, the flags at entry are any value. The caller gets `msg` (the output);
 `a`, the callee-saved registers and the caller's frame must stay unchanged.
 
-**Stage 2**: 52 instructions converted, 5 already flag-setting, 9 without a
-flag-setting form (`addw`, `ubfx`, ...): 57 monitor points; the patched program
-passes the static verification.
+**Candidates and invariants.** The site and the 12 register-writing instructions
+of its slice (the rest of coefficient 8k+1's computation, and the `orr`s that
+collect the message byte) are the 13 candidate points; one path, 2597
+instructions, 32 passes through each point. Renamed, the 32 passes of a point are
+one computation on one coefficient, so the solver works on one representative: 48
+queries for the invariants, 299 for the benign sets of 59 probes (14 s). Every
+invariant is tight and follows from the code by hand (`tests/stage3/test_stage3.py`,
+`POLY_O3`): with a in [-1664, 1664], `lr = 2a + 1665` lies in [-1663, 4993] and is
+odd, and the chain multiplies it by 63, 16127 and 80635 without overflow.
 
-**Benign sets** (upper case = flag set). One path, 2597 instructions, 1731 monitor
-executions, 1885 solver queries; 154 values in all. The function calls nothing, so
-no value depends on an unknown: every set is complete and exact.
+| point | instruction | reg | signed | unsigned | known bits | relations |
+|---|---|---|---|---|---|---|
+| `0x0032` | `addw lr, lr, #1665` | lr | [-1663, 4993] | any | bits 0x1 = 0x1 | - |
+| `0x0036` | `rsbs r4, lr, lr, lsl #6` | r4 | [-104769, 314559] | any | bits 0x1 = 0x1 | - |
+| `0x003a` | `rsbs lr, lr, r4, lsl #8` | lr | [-26819201, 80522111] | any | bits 0x1 = 0x1 | - |
+| `0x003e` | `adds.w lr, lr, lr, lsl #2` | lr | [-134096005, 402610555] | any | bits 0x1 = 0x1 | - |
+| `0x0042` | `movs.w lr, lr, lsr #27` | lr | [0, 31] | [0x0, 0x1f] | - | bit 3 = bit 2; bit 4 = bit 3 |
+| `0x0046` | `ands.w lr, lr, #2` | lr | [0, 2] | [0x0, 0x2] | bits 0x1 = 0x0 | - |
+| `0x004a` | `orrs.w r3, r3, lr` | r3 | [0, 3] | [0x0, 0x3] | - | - |
+| `0x0070` | `orrs.w r3, r3, lr` | r3 | [0, 7] | [0x0, 0x7] | - | - |
+| `0x0096` | `orrs.w r3, r3, lr` | r3 | [0, 15] | [0x0, 0xf] | - | - |
+| `0x00bc` | `orrs.w r3, r3, lr` | r3 | [0, 31] | [0x0, 0x1f] | - | - |
+| `0x00e4` | `orrs.w r3, r3, lr` | r3 | [0, 63] | [0x0, 0x3f] | - | - |
+| `0x010a` | `orrs.w r3, r3, lr` | r3 | [0, 127] | [0x0, 0x7f] | - | - |
+| `0x012c` | `orrs.w r3, r3, lr, lsl #7` | r3 | [0, 2047] | [0x0, 0x7ff] | - | bit 9 = bit 8; bit 10 = bit 9 |
 
-| address | instruction | origin | executions | benign NZCV |
+After `lsr #27`, lr is 0, 1, 2 (a >= 0) or 31 (a < 0): bits 2-4 are equal. The last
+`orr` adds 0, 1 or 15 shifted by 7: bits 8-10 are equal.
+
+**Probes** at the site (all 59 are in the report and the JSON):
+
+| probe | instructions | flags | benign | check |
 |---|---|---|---|---|
-| `0x0002` | `subs r2, r0, #1` | already | 1 | `nzCv` |
-| `0x0004` | `adds.w ip, r1, #512` | converted | 1 | `nzcv` |
-| `0x0008` | `movs r0, #0` | already | 1 | `nZcv` |
-| `0x0012` | `lsls r3, r3, #1` | already | 32 | `nzcv` `nZcv` `NzCv` |
-| `0x0018` | `rsbs r4, r3, r3, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
-| `0x001c` | `rsbs r3, r3, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
-| `0x0020` | `adds.w r3, r3, r3, lsl #2` | converted | 32 | `nzcv` `NzCv` |
-| `0x002e` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
-| `0x0036` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
-| `0x003a` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
-| `0x003e` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
-| `0x0042` | `movs.w lr, lr, lsr #27` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x0046` | `ands.w lr, lr, #2` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x004a` | `orrs.w r3, r3, lr` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x0054` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
-| `0x005c` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
-| `0x0060` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
-| `0x0064` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
-| `0x0068` | `movs.w lr, lr, lsr #26` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x006c` | `ands.w lr, lr, #4` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x0070` | `orrs.w r3, r3, lr` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x007a` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
-| `0x0082` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
-| `0x0086` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
-| `0x008a` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
-| `0x008e` | `movs.w lr, lr, lsr #25` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x0092` | `ands.w lr, lr, #8` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x0096` | `orrs.w r3, r3, lr` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x00a0` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
-| `0x00a8` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
-| `0x00ac` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
-| `0x00b0` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
-| `0x00b4` | `movs.w lr, lr, lsr #24` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x00b8` | `ands.w lr, lr, #16` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x00bc` | `orrs.w r3, r3, lr` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x00c6` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
-| `0x00ce` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
-| `0x00d2` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
-| `0x00d6` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
-| `0x00da` | `movs.w lr, lr, lsr #23` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x00de` | `ands.w lr, lr, #32` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x00e2` | `adds r1, #16` | already | 32 | `nzcv` |
-| `0x00e4` | `orrs.w r3, r3, lr` | converted | 32 | `nzcv` `nZcv` |
-| `0x00ee` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
-| `0x00f6` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
-| `0x00fa` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
-| `0x00fe` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
-| `0x0102` | `movs.w lr, lr, lsr #22` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x0106` | `ands.w lr, lr, #64` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x010a` | `orrs.w r3, r3, lr` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x0114` | `movs.w lr, lr, lsl #1` | converted | 32 | `nzcv` `nZcv` `NzCv` |
-| `0x011c` | `rsbs r4, lr, lr, lsl #6` | converted | 32 | `nzCv` `Nzcv` |
-| `0x0120` | `rsbs lr, lr, r4, lsl #8` | converted | 32 | `nzCv` `Nzcv` |
-| `0x0124` | `adds.w lr, lr, lr, lsl #2` | converted | 32 | `nzcv` `NzCv` |
-| `0x0128` | `movs.w lr, lr, lsr #28` | converted | 32 | `nzcv` `nzCv` `nZcv` `nZCv` |
-| `0x012c` | `orrs.w r3, r3, lr, lsl #7` | converted | 32 | `nzcv` `nZcv` |
-| `0x0130` | `cmp ip, r1` | already | 32 | `nzCv` `nZCv` |
+| `lr in [-1663, 4993]` | `addw r4, lr, #0x67f` ; `cmp r4, #0x1a00` | C Z | `cz` `CZ` | `bhi` |
+| `lr >= -1663` | `movw r4, #0xf981` ; `movt r4, #0xffff` ; `cmp lr, r4` | N V | `nv` | `bmi` |
+| `lr <= 4993` | `movw r4, #0x1381` ; `cmp lr, r4` | N Z V | `nZv` `Nzv` | lookup |
+| `lr <= 4993` (bgt form) | the same | N Z V | `nzV` `nZv` `Nzv` | `bgt` |
+| `lr bit 0 = 1` | `tst lr, #1` | Z | `z` | `beq` |
 
-The values follow from the ranges: `lr = 2a` lies in [-3328, 3328], so `movs.w lr,
-lr, lsl #1` is negative with C set (a < 0), zero (a = 0) or positive; `63 lr`,
-`16127 lr` and `80635 lr` keep the sign and never overflow (V clear everywhere);
-the shifts right and the masks give small non-negative values, zero or not, with C
-the last bit shifted out.
+r4 is dead after `0x32`, so every scratch register there is free.
 
-**Checks**: 154 of 154 witnesses replayed in Unicorn; 3529 benign runs (3329 cover
-runs, which put every coefficient value at every position, and 200 random inputs)
-with 6,108,699 monitor executions: no value outside the sets, and every value of
-every set seen.
-
-**Campaign**: each input faults one execution k = t mod 32 of `0x32`, the faulted
+**Campaign**: each input faults one execution k = t mod 32 of `0x32`; the faulted
 coefficient `a[8k+1]` takes each of its 3329 values once, the other coefficients
-are random. Three fault models apply to `addw` and each is run and reported on its
-own (flag corruption and memory data corruption do not apply: `addw` writes no flag
-and accesses no memory). Every run reached the site, every fault was injected, every
-faulty run returned to the caller; no golden run was flagged.
-
-Only the output decides whether a run is faulty: a run whose `msg` is wrong is a
-positive, a run whose `msg` is right counts as fault-free (a negative), whatever
-happened inside it, and a detection there is a false alarm. Every faulty run here is
-output-corrupt (no crash, hang, exit error or side effect).
+are random. Every run reached the site and was injected; no fault-free run was
+flagged by any probe; every faulty run returned with a wrong `msg` (no crash,
+hang, exit error or side effect). Only the output decides: a run whose `msg` is
+right counts as fault-free, and flagging it is a false alarm.
 
 | model | runs | faulty | right output | TP | FN | FP | TN | TPR | FPR | precision | accuracy |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| instruction skip | 3329 | 1664 | 1665 | 0 | 1664 | 1 | 1664 | **0.00 %** | 0.06 % | 0.00 % | 49.98 % |
-| register write-back corruption | 113,186 | 38,812 | 74,374 | 17,661 | 21,151 | 26,245 | 48,129 | **45.50 %** | **35.29 %** | 40.22 % | 58.13 % |
-| computation corruption | 113,186 | 38,812 | 74,374 | 17,661 | 21,151 | 26,245 | 48,129 | **45.50 %** | **35.29 %** | 40.22 % | 58.13 % |
+| instruction skip | 3329 | 1664 | 1665 | 1664 | 0 | 1665 | 0 | **100.00 %** | 100.00 % | 49.98 % | 49.98 % |
+| register write-back corruption | 113,186 | 38,812 | 74,374 | 34,191 | 4621 | 40,586 | 33,788 | **88.09 %** | 54.57 % | 45.72 % | 60.06 % |
 
-`addw` sets no flags, so computation corruption gives exactly the write-back runs.
-Every run was activated but one (write-back sets `lr` to all ones when it already is,
-a = -833).
+`addw` sets no flags, so computation corruption gives the same runs as write-back
+corruption. Every write-back run was activated but one (`lr = 0xffffffff` when it
+already is, a = -833).
+
+A skip leaves `lr = 2a`: even, so `tst lr, #1` flags every skip; half of them do
+not change the message bit (`2a` and `2a + 1665` round to the same bit), hence the
+FPR of 100 %.
 
 Register write-back corruption, per fault value (3329 runs each):
 
 | fault value | faulty | TP | FP |
 |---|---|---|---|
-| flip bit 0-7 | 0-2 each | 0 | 1 (bit 0), else 0 |
-| flip bit 8-14 | 254-2945 each | 0 | 0 |
-| flip bit 15 | 783 | 783 | 2546 |
-| flip bit 16 | 1566 | 1044 | 0 |
-| flip bit 17-23 | 195-3231 each | all but 408 (bit 18) | 98-3134 each |
-| flip bit 24, 26-28 | 1560-3329 each | 0 | 0 |
-| flip bit 25 | 2704 | 2704 | 625 |
+| flip bit 0 | 0 | 0 | 3329 |
+| flip bit 1-7 | 2 each | 0 | 1 each (127 for bit 7) |
+| flip bit 8-10 | 254-766 | 0 | 127-641 |
+| flip bit 11, 12 | 1149, 2945 | 383, 2047 | 898, 384 |
+| flip bit 13-28 | 195-3329 each | all | 0-3134 |
 | flip bit 29-31 | 0 | 0 | 3329 each |
 | set 0 | 1664 | 1664 | 1665 |
 | set 0xffffffff | 1665 | 0 | 0 |
 
-Each monitor point as the only check (TP + FN = 38,812 faulty runs, FP + TN =
-74,374 runs with the right output):
+The 4621 undetected faulty runs are flips of bits 1-12 that keep `lr` odd and inside
+[-1663, 4993], and `lr = -1` (odd, inside the range): values some valid coefficient
+also gives at this point. No probe downstream sees more: the chain after the site
+only multiplies `lr` by constants, so its invariants are those of `lr`. Telling
+these runs apart needs a relation between `lr` and the coefficient, which the
+`addw` overwrites. The false alarms are corruptions the message bit does not depend
+on: flipping bit 0 (`lr` even, 3329 runs) and bits 29-31 (out of range, 9987 runs)
+never changes `t = (lr * 80635 >> 28) & 1`.
 
-| monitor point | TP | FN | FP | TN | TPR | FPR | precision | unique TP |
+Each probe as the only check, the best ones for write-back corruption:
+
+| probe | check | TP | FN | FP | TN | TPR | FPR | precision |
 |---|---|---|---|---|---|---|---|---|
-| `0x36 rsbs r4, lr, lr, lsl #6` | 4368 | 34,444 | 5620 | 68,754 | 11.25 % | 7.56 % | 43.73 % | 2704 |
-| `0x3a rsbs lr, lr, r4, lsl #8` | 11,258 | 27,554 | 16,416 | 57,958 | 29.01 % | 22.07 % | 40.68 % | 7653 |
-| `0x3e adds.w lr, lr, lr, lsl #2` | 7304 | 31,508 | 23,442 | 50,932 | 18.82 % | 31.52 % | 23.76 % | 3177 |
-| `0x42 movs.w lr, lr, lsr #27` | 587 | 38,225 | 6463 | 67,911 | 1.51 % | 8.69 % | 8.33 % | 0 |
-| `0x46 ands.w lr, lr, #2` | 587 | 38,225 | 6463 | 67,911 | 1.51 % | 8.69 % | 8.33 % | 0 |
-| `0x4a orrs.w r3, r3, lr` | 587 | 38,225 | 6463 | 67,911 | 1.51 % | 8.69 % | 8.33 % | 0 |
-| `0x54 movs.w lr, lr, lsl #1` | 587 | 38,225 | 6463 | 67,911 | 1.51 % | 8.69 % | 8.33 % | 0 |
+| `0x32 lr in [-1663, 4993]` | `bhi` | 32,527 | 6285 | 35,593 | 38,781 | 83.81 % | 47.86 % | 47.75 % |
+| `0x36 r4 in [-104769, 314559]` | `bhi` | 32,527 | 6285 | 35,593 | 38,781 | 83.81 % | 47.86 % | 47.75 % |
+| `0x3a lr in [-26819201, 80522111]` | `bhi` | 26,000 | 12,812 | 31,519 | 42,855 | 66.99 % | 42.38 % | 45.20 % |
+| `0x32 lr <= 4993` (bgt form) | `bgt` | 23,262 | 15,550 | 25,208 | 49,166 | 59.94 % | 33.89 % | 47.99 % |
+| `0x42 lr bit 3 = bit 2, bit 4 = bit 3` | `bne` | 20,606 | 18,206 | 26,975 | 47,399 | 53.09 % | 36.27 % | 43.31 % |
+| `0x32 lr bit 0 = 1` | `beq` | 1664 | 37,148 | 4994 | 69,380 | 4.29 % | 6.71 % | 25.00 % |
 
-Only the instructions of the same coefficient detect anything, plus `0x54` (the
-next coefficient's first shift), which shows the V flag `0x3e` left behind (`movs`
-with a shift keeps V). `0x42`, `0x46`, `0x4a` and `0x54` detect the same runs,
-all of them also detected by `0x3e`, so `0x36`, `0x3a` and `0x3e` alone reach the
-same TPR and FPR; each of the three detects faulty runs that the other two miss
-(2704, 7653 and 3699; the table's unique TP of 3177 for `0x3e` leaves out the runs
-`0x42`-`0x54` also see). The faulty runs that no monitor point sees give a value that
-a valid coefficient could also give: skipping the `addw` leaves `lr = 2a`, inside
-the range of `2a + 1665`, and the flags after it depend only on the sign and the
-range. The false alarms come from corruptions that throw the value out of range in
-bits the message bit does not depend on: `t = (lr * 80635 >> 28) & 1` is computed
-modulo 2^32, so bits 29-31 of `lr` never reach bit 28 of the product.
+The range at the site and the parity together reach the full 88.09 %: they are the
+whole detection here.

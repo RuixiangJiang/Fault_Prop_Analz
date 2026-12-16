@@ -1,5 +1,6 @@
-"""Stage 3 driver: Stage-2 result + input domain -> complete benign flag sets of every
-monitor point, their checks, and a fault campaign (the detection matrix for Stage 4).
+"""Stage 3 driver: Stage-2 result + input domain -> invariants at the fault site and in
+its slice, the probes they give with their benign flag sets, and a fault campaign
+that scores every probe (the detection matrix for Stage 4).
 
 Example
   python -m fault_prop.stage1 examples/poly_tomsg/poly_tomsg_O3.dis --fault 0x32 --noalias --json s1.json
@@ -14,14 +15,16 @@ import sys
 from ..stage1.step2_lift import lift
 from .step1_load import Stage3Error, load_domain, load_stage2
 from .step2_symexec import SymExec
-from .step3_benign import benign_sets
-from .step6_report import Stage3Result, print_report, to_json
+from .step3_invariants import TIMEOUT_MS, candidate_points, invariants
+from .step4_probes import build_probes
+from .step7_report import Stage3Result, print_report, to_json
 
 
-def analyse(s2_path: str, domain_path, entry: int | None = None, check: bool = True,
-            random_runs: int = 200, campaign: bool = True, inputs: int | None = None,
-            seed: int = 11, progress=None, models: list[str] | None = None,
-            fault_regs: tuple[str, ...] = (), max_steps: int = 200000) -> Stage3Result:
+def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool = True,
+            inputs: int | None = None, seed: int = 11, progress=None,
+            models: list[str] | None = None, fault_regs: tuple[str, ...] = (),
+            max_steps: int = 200000, samples: int = 32, timeout_ms: int = TIMEOUT_MS,
+            tool_dir: str | None = None) -> Stage3Result:
     s2 = load_stage2(s2_path)
     lifted = lift(s2.patched)
     code = (min(i.addr for i in s2.patched), max(i.end for i in s2.patched))
@@ -34,41 +37,38 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, check: bool = T
     if others:
         notes.append("the program has other entry points (" + ", ".join(f"{a:#x}" for a in others)
                      + "); Stage 3 analyses the function at " + f"{entry:#x} with this domain")
-    monitors = [m["addr"] for m in s2.monitors]
     sites = {f["addr"] for f in s2.faults} if campaign else set()
     if campaign:                                  # refuse unsupported models up front
-        from .step5_campaign import check_model, default_models, fault_values
+        from .step6_campaign import check_model, default_models, fault_values
         by_addr = {L.insn.addr: L for L in lifted}
         for f in s2.faults:
             for mod in models or default_models(f):
                 check_model(mod)
                 fault_values(by_addr[f["addr"]], mod,
                              tuple(fault_regs) or tuple(f.get("seed_regs", ())))
-    sx = SymExec(lifted, dom, set(monitors), watch=sites)                   # step 2
+    points, pnotes = candidate_points(s2, lifted)                           # step 3a
+    notes += pnotes
+    it_last = {k for k, p in points.items() if p.it is not None}
+    sx = SymExec(lifted, dom, set(points), it_last, watch=sites)            # step 2
     sym = sx.run(entry)
-    ben = benign_sets(dom, sym, monitors)                                   # step 3
-    if ben.never:
-        notes.append("monitor points that never execute from this entry (empty set): "
-                     + ", ".join(f"{a:#x}" for a in ben.never))
-    checks = None
+    inv = invariants(dom, sym, points, samples, seed + 10, timeout_ms)      # step 3
+    probes = build_probes(dom, sym, points, inv, tool_dir, timeout_ms)      # step 4
     camps = []
-    if check or campaign:
+    if campaign:
         try:
-            from .step4_concrete import CheckResult, Machine, replay_witnesses, sweep
-            from .step5_campaign import campaign as run_campaign
+            from .step4_probes import Evaluator
+            from .step5_concrete import Machine
+            from .step6_campaign import campaign as run_campaign
         except ImportError as e:
-            raise Stage3Error(f"the checks and the campaign need unicorn (pip install unicorn): {e}")
-        m = Machine(s2.patched, dom, monitors, max_steps=max_steps)
-        if check:                                                           # step 4
-            checks = CheckResult()
-            replay_witnesses(m, ben, entry, checks)
-            sweep(m, ben, entry, checks, cover=True, random_runs=random_runs)
-        for f in (s2.faults if campaign else []):                            # step 5
-            camps += run_campaign(m, dom, ben, sym, lifted, f, entry,
+            raise Stage3Error(f"the campaign needs unicorn (pip install unicorn): {e}")
+        m = Machine(s2.patched, dom, probes.reads(), it_last, max_steps=max_steps)  # step 5
+        ev = Evaluator(probes)
+        for f in s2.faults:                                                  # step 6
+            camps += run_campaign(m, dom, ev, sym, lifted, f, entry,
                                   models or default_models(f), inputs, seed,
                                   tuple(fault_regs), progress)
     return Stage3Result(s2, dom, domain_path if isinstance(domain_path, str) else "(inline)",
-                        entry, sym, ben, checks, camps, notes)
+                        entry, sym, points, inv, probes, camps, notes)
 
 
 def main(argv=None) -> int:
@@ -80,14 +80,11 @@ def main(argv=None) -> int:
     ap.add_argument("--entry", type=lambda s: int(s, 16), metavar="ADDR",
                     help="function entry (hex; default: the first entry point of Stage 2)")
     ap.add_argument("--json", metavar="PATH", help="write the result for Stage 4")
-    ap.add_argument("--no-check", action="store_true",
-                    help="skip the Unicorn checks (witness replay, benign sweep)")
-    ap.add_argument("--random-runs", type=int, default=200,
-                    help="random benign runs after the cover sweep (default 200)")
-    ap.add_argument("--no-campaign", action="store_true", help="skip the fault campaign")
+    ap.add_argument("--no-campaign", action="store_true",
+                    help="invariants and probes only (no Unicorn runs)")
     ap.add_argument("--inputs", type=int, metavar="N",
                     help="campaign inputs (default: the whole range of the swept element, "
-                         "or 1000 random inputs)")
+                         "at most 4096 values of it, or 1000 random inputs)")
     ap.add_argument("--fault-models", metavar="M[,M...]",
                     help="fault models of the campaign, each run and reported on its own: "
                          "skip, reg-writeback, reg-file, computation, memory-data, flag "
@@ -98,6 +95,15 @@ def main(argv=None) -> int:
     ap.add_argument("--max-steps", type=int, default=200000, metavar="N",
                     help="instructions a concrete run may take before it counts as a hang "
                          "(default 200000)")
+    ap.add_argument("--samples", type=int, default=32, metavar="N",
+                    help="valid inputs drawn to propose relations (default 32; every "
+                         "relation kept is proved by the solver)")
+    ap.add_argument("--timeout", type=int, default=TIMEOUT_MS, metavar="MS",
+                    help=f"solver time per query (default {TIMEOUT_MS} ms; a timeout widens "
+                         "the invariant it concerns, soundly)")
+    ap.add_argument("--tool-dir", metavar="DIR",
+                    help="directory containing arm-none-eabi-as/ld/objdump (the probes are "
+                         "assembled with GNU as)")
     ap.add_argument("--seed", type=int, default=11)
     a = ap.parse_args(argv)
 
@@ -105,12 +111,12 @@ def main(argv=None) -> int:
         print(f"  campaign: {done}/{total} inputs", file=sys.stderr)
 
     try:
-        r = analyse(a.stage2_json, a.domain, a.entry, not a.no_check, a.random_runs,
-                    not a.no_campaign, a.inputs, a.seed, progress,
+        r = analyse(a.stage2_json, a.domain, a.entry, not a.no_campaign, a.inputs, a.seed,
+                    progress,
                     [x.strip() for x in a.fault_models.split(",") if x.strip()]
                     if a.fault_models else None,
                     tuple(x.strip() for x in (a.fault_regs or "").split(",") if x.strip()),
-                    a.max_steps)
+                    a.max_steps, a.samples, a.timeout, a.tool_dir)
     except Stage3Error as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
