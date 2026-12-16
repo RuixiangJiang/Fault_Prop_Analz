@@ -76,8 +76,9 @@ def reg_use_kill(L: Lifted, env) -> tuple[set[str], set[str]]:
     return use, kill
 
 
-def reg_liveness(res: SliceResult) -> dict[int, set[str]]:
-    """Live general-purpose registers after every instruction (fault-free CFG)."""
+def reg_liveness(res: SliceResult, ret_live: set[str] | None = None) -> dict[int, set[str]]:
+    """Live general-purpose registers after every instruction (fault-free CFG). At a
+    return to the caller ret_live is live (default: the AAPCS r0-r11 and sp)."""
     L = res.lifted
     n = len(L)
     env = res.env
@@ -90,8 +91,8 @@ def reg_liveness(res: SliceResult) -> dict[int, set[str]]:
         s = _insn_succs(res, j)
         succ[j] = [x for x in s if x != EXIT]
         if EXIT in s:
-            exit_live[j] = set(RET_LIVE) if (L[j].kind == "return" and _returns_to_caller(res, j)) \
-                else set(GPRS)
+            exit_live[j] = set(RET_LIVE if ret_live is None else ret_live) \
+                if (L[j].kind == "return" and _returns_to_caller(res, j)) else set(GPRS)
     live_in = {j: set() for j in range(n)}
     live_out = {j: set() for j in range(n)}
     changed = True

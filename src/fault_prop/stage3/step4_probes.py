@@ -25,6 +25,12 @@ the flag values it shows in every fault-free run with a valid input. Template li
                           cmn x, y, lsl #k        (x = -(y << k))        Z
                           sub t, x, y, lsl #k ; cmp t, #c                Z
                           add t, x, y, lsl #k ; cmp t, #c                Z
+    flags (passive)       none: the program's own flags at a point whose  N Z C V
+                          instruction writes one (cmp r0, #0 with r0 = 0 is nZCv;
+                          a fault that only flips Z shows here)
+
+sp cannot be an operand of tst, eor or a shifted register (UNPREDICTABLE), so a probe
+that reads sp starts with mov v, sp and reads the copy.
 
 A probe is built only for what the invariant does not already give through another
 probe of the same register: bounds only for a side that is not the end of the
@@ -36,12 +42,16 @@ forms for Stage 4. A single known bit uses tst (Z), which needs no scratch
 register (lsrs would).
 
 Constants. #K must be a Thumb-2 modified immediate; otherwise cmn #-K if that one
-is, for subtraction subw/addw (0-4095), else movw/movt into a scratch register.
+is, for subtraction subw/addw (0-4095), else movw/movt into a scratch register. A
+mask is split into 8-bit windows unless it and every pattern taken from it (known
+ones, bits that must differ) are modified immediates: 0x01010101 is one, its subset
+0x00010101 is not; every subset of an 8-bit window is.
 
-Every probe is assembled with GNU as and lifted to P-code (Stage 1). Its benign set
-is enumerated by the solver over the union of the point's passes (step 3): the
-observed flags of the probe's P-code applied to the registers' terms, until no
-other value is satisfiable. The set is complete by construction, whatever the
+Every active probe is assembled with GNU as and lifted to P-code (Stage 1). Its
+benign set is enumerated by the solver over the union of the point's passes (step
+3): the observed flags of the probe's P-code applied to the registers' terms, until
+no other value is satisfiable; a passive probe's set is the recorded N:Z:C:V itself,
+and a fault may leave any of its 16 values. The set is complete by construction, whatever the
 template intended. The campaign evaluates probes in Python; each Python function is
 checked against the probe's P-code on edge-case and random register values before
 use (a mismatch stops Stage 3). A probe whose benign set holds every flag value its
@@ -65,6 +75,7 @@ point's executions.
 from __future__ import annotations
 
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -114,10 +125,15 @@ def thumb_imm(v: int) -> bool:
     return hs - ls <= 7                  # an 8-bit window [hs - 7, hs], hs >= 8
 
 
-def chunks(m: int) -> list[int]:
-    """Split mask m into Thumb-2 modified immediates (8-bit windows)."""
-    if thumb_imm(m):
-        return [m] if m else []
+def chunks(m: int, subs=()) -> list[int]:
+    """Split mask m into parts that are Thumb-2 modified immediates together with each
+    of their sub-masks s & part (s in subs): m itself if it and every s & m are, else
+    8-bit windows (every subset of an 8-bit window is a modified immediate; a subset
+    of an encodable mask need not be: 0x00010101 of 0x01010101)."""
+    if not m:
+        return []
+    if thumb_imm(m) and all(thumb_imm(x & m) for x in subs):
+        return [m]
     out = []
     while m:
         lo = (m & -m).bit_length() - 1
@@ -165,7 +181,7 @@ class Spec:
 
     @property
     def scratch(self) -> int:
-        return sum(1 for s in ("{t}", "{u}") if any(s in x for x in self.lines))
+        return sum(1 for s in ("{t}", "{u}", "{v}") if any(s in x for x in self.lines))
 
 
 def _vs_const(src: str, K: int, tmp: str) -> tuple[list[str], Callable]:
@@ -251,7 +267,8 @@ def specs_for(inv: Invariant) -> list[Spec]:
                               "ls"))
     # known bits the intervals do not imply
     nm = inv.known_mask & ~inv.implied_mask
-    for c in chunks(nm):
+    kv = inv.known_value & nm
+    for c in chunks(nm, (kv, nm & ~kv)):
         p = inv.known_value & c
         bits = [b for b in range(32) if c >> b & 1]
         if len(bits) == 1:
@@ -280,7 +297,7 @@ def specs_for(inv: Invariant) -> list[Spec]:
         me, md = by_d.get(i - j, (0, 0))
         by_d[i - j] = (me | (1 << j), md) if eq else (me, md | (1 << j))
     for d, (me, md) in sorted(by_d.items()):
-        for c in chunks(me | md):
+        for c in chunks(me | md, (md,)):
             e, df = me & c, md & c
             desc = ", ".join([f"bit {j + d} = bit {j}" for j in range(32) if e >> j & 1] +
                              [f"bit {j + d} != bit {j}" for j in range(32) if df >> j & 1])
@@ -310,7 +327,23 @@ def specs_for(inv: Invariant) -> list[Spec]:
                 lines = [f"add.w {{t}}, {x}, {_shifted(y, k)}"] + cmp_
                 f = (lambda a, b, k=k, g=g: g((a + (b << k)) & MASK))
         out.append(Spec("relation", x, r.text(x), lines, "Z", (x, y), f, other=y))
-    return out
+    return [_via_copy(sp) for sp in out]
+
+
+def _via_copy(sp: Spec) -> Spec:
+    """sp cannot be an operand of tst, eor or a shifted register (UNPREDICTABLE in
+    Thumb-2): a probe that reads it reads a copy (mov {v}, sp) instead."""
+    if "sp" not in sp.reads:
+        return sp
+    lines = ["mov {v}, sp"] + [re.sub(r"\bsp\b", "{v}", x) for x in sp.lines]
+    return Spec(sp.kind, sp.reg, sp.what, lines, sp.observe, sp.reads, sp.fn, sp.other,
+                sp.intent)
+
+
+def passive_spec(pt: Point) -> Spec:
+    """The program's own flags right after the point: no instruction, N:Z:C:V read."""
+    return Spec("flags", "nzcv", f"NZCV after {pt.text}", [], "NZCV", ("nzcv",),
+                lambda v: v & 0xF)
 
 
 # ---------------------------------------------------------------------- probes
@@ -472,9 +505,13 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
     for o in sym.observations:
         by_key.setdefault(o.key, []).append(o)
     raw: list[tuple[Point, Spec]] = []
-    for (key, reg), iv in inv.by_reg.items():
-        for sp in specs_for(iv):
-            raw.append((points[key], sp))
+    for key, pt in points.items():
+        if pt.flags and by_key.get(key):
+            raw.append((pt, passive_spec(pt)))
+        for reg in pt.regs:
+            iv = inv.by_reg.get((key, reg))
+            if iv is not None:
+                raw.extend((pt, sp) for sp in specs_for(iv))
     dropped: list[tuple[int, str, str]] = []
     if not raw:
         return Probes([], dropped, time.time() - t0)
@@ -487,15 +524,16 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
         pick = free[:n]
         ok = len(pick) == n
         pick += [r for r in FALLBACK_SCRATCH if r not in sp.reads and r not in pick][:n - len(pick)]
-        names = dict(zip(("t", "u"), pick))
+        names = dict(zip([x for x in ("t", "u", "v") if any("{" + x + "}" in y for y in sp.lines)],
+                         pick))
         lines_all.append([x.format(**names) if names else x for x in sp.lines])
         scratch_of.append((pick, ok))
     flat = [("", x) for ls in lines_all for x in ls]
     try:
-        lifted_all = assemble(flat, tool_dir)
+        lifted_all = assemble(flat, tool_dir) if flat else []
     except ListingError as e:
         raise Stage3Error(f"the probes do not assemble (GNU as): {e}")
-    sx = SymExec(lifted_all, dom)
+    sx = SymExec(lifted_all, dom) if lifted_all else None
     canon = Canon(dom)
     rng = random.Random(seed)
     probes: list[Probe] = []
@@ -505,7 +543,11 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
         lifted = lifted_all[pos:pos + len(lines)]
         pos += len(lines)
         mask = sum(BIT[f] for f in sp.observe)
-        vars_, F = _sym_flags(sx, lifted, sp.reads)
+        if lifted:
+            vars_, F = _sym_flags(sx, lifted, sp.reads)
+        else:                                        # passive: the flags themselves
+            vars_ = {"nzcv": z3.BitVec("probe_nzcv", 4)}
+            F = vars_["nzcv"]
         G = z3.simplify(F & mask)
         flagvars = {str(v) for v in z3.z3util.get_vars(G)} - {str(v) for v in vars_.values()}
         if flagvars:
@@ -513,18 +555,22 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
                               "flags before it (template error)")
         # the Python function against the P-code
         for trial in range(48):
-            vals = tuple(rng.choice(_EDGE) if trial % 2 else rng.getrandbits(32)
-                         for _ in sp.reads)
-            subs = [(vars_[r], z3.BitVecVal(v, 32)) for r, v in zip(sp.reads, vals)]
+            vals = tuple(rng.getrandbits(4) if r == "nzcv" else
+                         rng.choice(_EDGE) if trial % 2 else rng.getrandbits(32)
+                         for r in sp.reads)
+            subs = [(vars_[r], z3.BitVecVal(v, vars_[r].size()))
+                    for r, v in zip(sp.reads, vals)]
             want = z3.simplify(z3.substitute(G, *subs)).as_long()
             if sp.fn(*vals) & mask != want:
                 raise Stage3Error(f"probe {'; '.join(lines)}: Python flags "
                                   f"{sp.fn(*vals) & mask:#x} != P-code {want:#x} for "
                                   f"{dict(zip(sp.reads, map(hex, vals)))} (template error)")
         # what the last instruction can show at all
-        s0 = z3.Solver()
-        possible, _ = _enumerate(s0, F, mask)
-        q += len(possible) + 1
+        if lifted:
+            possible, _ = _enumerate(z3.Solver(), F, mask)
+            q += len(possible) + 1
+        else:
+            possible = set(range(16))
         # benign set over the union of the point's passes
         passes = canon.passes(by_key.get(pt.key, []), list(sp.reads))
         s = z3.Solver()

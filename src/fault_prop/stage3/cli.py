@@ -46,7 +46,8 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
                 check_model(mod)
                 fault_values(by_addr[f["addr"]], mod,
                              tuple(fault_regs) or tuple(f.get("seed_regs", ())))
-    points, pnotes = candidate_points(s2, lifted)                           # step 3a
+    points, unobserved, pnotes = candidate_points(                          # step 3a
+        s2, lifted, dom, (lambda f: models) if models else None, tuple(fault_regs))
     notes += pnotes
     it_last = {k for k, p in points.items() if p.it is not None}
     sx = SymExec(lifted, dom, set(points), it_last, watch=sites)            # step 2
@@ -68,7 +69,7 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
                                   models or default_models(f), inputs, seed,
                                   tuple(fault_regs), progress)
     return Stage3Result(s2, dom, domain_path if isinstance(domain_path, str) else "(inline)",
-                        entry, sym, points, inv, probes, camps, notes)
+                        entry, sym, points, inv, probes, camps, notes, unobserved)
 
 
 def main(argv=None) -> int:

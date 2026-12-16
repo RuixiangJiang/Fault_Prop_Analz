@@ -21,6 +21,9 @@ GE but not the IT bits. So:
     - a faulty run from there executes the block slot by slot (run, manual): each
       slot in a one-slot IT trampoline with its condition, the fault applied between
       slots; step 6 checks that the fault-free slot-by-slot run equals the native one;
+      the post state of a slot carries the program's next pc (the next slot, the
+      block's end, or a branch target), not the trampoline's, so a skip that changes
+      nothing is not counted as activated;
     - outside that mode, a skip replaces the instruction by a NOP of the same size
       for its one execution, and corruptions are written from the next hook;
     - the IT state of the post state is tracked from the IT instructions that ran.
@@ -205,7 +208,8 @@ class Machine:
         self.insns = insns
         self.addrs = {i.addr: i for i in insns}
         self.dom = domain
-        self.points = {k: [REGS[r] for r in v] for k, v in (points or {}).items()}
+        self.points = {k: [None if r == "nzcv" else REGS[r] for r in v]   # None: N:Z:C:V
+                       for k, v in (points or {}).items()}
         self.it_last = set(it_last)
         self.max_steps = max_steps
         self.stubs = stub_sites(insns)
@@ -282,19 +286,25 @@ class Machine:
             img[base] = bytes(buf)
         return img
 
+    def read(self, uc: Uc, key: int) -> tuple:
+        """The values point key records (registers, N:Z:C:V as 4 bits)."""
+        return tuple(uc.reg_read(r) if r is not None else uc.reg_read(A.UC_ARM_REG_APSR_NZCV) >> 28
+                     for r in self.points[key])
+
     @staticmethod
-    def state(uc: Uc, itstate, pages) -> tuple:
+    def state(uc: Uc, itstate, pages, pc: int | None = None) -> tuple:
         """Architectural state: pc, r0-r12, sp, lr; N Z C V Q and GE (from XPSR); the
         IT state (Unicorn does not show it inside a block: tracked from the IT
         instructions that ran, as (IT address, next slot)); the bytes of the given
-        pages (those written since the saved state, code pages included)."""
+        pages (those written since the saved state, code pages included). pc: the
+        program's pc when Unicorn's is a trampoline's (slot-by-slot runs)."""
         mem = {}
         for p in sorted(pages):
             try:
                 mem[p] = bytes(uc.mem_read(p, 0x1000))
             except UcError:                      # unmapped: the store crashed
                 pass
-        return (uc.reg_read(A.UC_ARM_REG_PC) & ~1,
+        return (uc.reg_read(A.UC_ARM_REG_PC) & ~1 if pc is None else pc,
                 tuple(uc.reg_read(REGS[r]) for r in STATE_REGS),
                 uc.reg_read(A.UC_ARM_REG_XPSR) & 0xF80F0000,
                 itstate, mem)
@@ -331,8 +341,7 @@ class Machine:
         addrs, stubs, blocks = self.addrs, self.stubs, self.it_blocks
         points, it_last = self.points, self.it_last
 
-        def regs(u, key):
-            return tuple(u.reg_read(r) for r in points[key])
+        regs = self.read
         limit = self.max_steps if budget is None else budget
         site_insn = self.addrs.get(fault_site) if fault is not None else None
         patched = None
@@ -355,9 +364,10 @@ class Machine:
                 return (blk, blocks[blk].index(addr))
             return None
 
-        def after_site(u, itst):
+        def after_site(u, itst, pc=None):
             """The faulted execution has completed: apply the fault, record the state
-            (itst: the IT state at that point)."""
+            (itst: the IT state at that point; pc: the program's next pc, for a slot
+            run in a trampoline)."""
             f = st["pending"]
             st["pending"] = None
             st["in_site"] = False
@@ -388,7 +398,7 @@ class Machine:
                         dirty.update({maddr & ~0xFFF, (maddr + size - 1) & ~0xFFF})
                     st["injected"] = True
             if post:
-                st["post"] = self.state(u, itst, dirty or ())
+                st["post"] = self.state(u, itst, dirty or (), pc)
 
         def on_mem(u, acc, addr, size, value, _):
             if not st["in_site"]:
@@ -519,6 +529,7 @@ class Machine:
             uc.mem_write(SCRATCH, tramp)
             uc.ctl_remove_cache(SCRATCH, SCRATCH + 0x10)
             nxt = (it_addr, j + 1) if j + 1 < len(slots) else None
+            after = slots[j + 1] if j + 1 < len(slots) else self.addrs[slots[-1]].end
             site = st["armed"] and a == fault_site
             st["tramp_ran"] = False
             if site and fault.model == "skip":            # the slot does nothing
@@ -528,7 +539,7 @@ class Machine:
                     st["reached"] = st["injected"] = True
                     st["steps"] += 1
                     st["pending"] = fault
-                    after_site(uc, nxt)
+                    after_site(uc, nxt, after)
                 continue
             if site:
                 st["pending"], st["in_site"], st["access"] = fault, True, 0
@@ -542,7 +553,7 @@ class Machine:
                     st["armed"] = False
                     st["reached"] = True
                     st["injected"] = st["injected"] or fault.model == "skip"
-                    after_site(uc, nxt)
+                    after_site(uc, nxt, after if pc == end else pc)
                 else:
                     st["pending"], st["in_site"] = None, False
             if pc != end:                                  # the slot branched
@@ -550,5 +561,5 @@ class Machine:
                 return pc
         st["it"] = None
         if slots[-1] in self.it_last:                      # the point after the block
-            recs.append((slots[-1], tuple(uc.reg_read(r) for r in self.points[slots[-1]])))
+            recs.append((slots[-1], self.read(uc, slots[-1])))
         return self.addrs[slots[-1]].end

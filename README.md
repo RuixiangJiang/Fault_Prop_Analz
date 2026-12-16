@@ -14,9 +14,10 @@ Pipeline:
    form without changing any branch, the converted program, and its monitor points.
 3. **Stage 3** (implemented): invariants of the registers at the fault site and in
    its slice, proved for every valid input (ranges, known bits, bit and register
-   relations), the probes they give (short flag-setting checks: `cmp`, `tst`, ...)
-   with the complete set of flag values each shows in fault-free runs, and which
-   probes detect which faulty runs (the best TPR, every probe checked).
+   relations), the probes they give (short flag-setting checks: `cmp`, `tst`, ...,
+   and the program's own flags) with the complete set of flag values each shows in
+   fault-free runs, and which probes detect which faulty runs (the best TPR, every
+   probe checked).
 4. Stage 4: the cheapest set of probes that keeps that TPR.
 
 ## Layout
@@ -156,15 +157,16 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json --n
 Input: a Stage-2 result and the domain of the function (JSON: buffers, element
 ranges, registers, memory regions, outputs, preserved state;
 `examples/poly_tomsg/domain.json`). The fault can only show at its site and in its
-forward slice; there, the program is executed symbolically (Z3) over the domain,
-every path and every pass, and the solver proves invariants of every register the
-candidate instructions write: signed and unsigned intervals (interval arithmetic,
-exact for linear code, confirmed or searched by the solver), known bits, bit
-relations and relations to other registers (proposed by sampled valid inputs,
-proved by the solver). Each invariant gives probes from a template library (`cmp`,
-`tst`, `eor`, `sub`); each probe is assembled, and its benign flag set is
-enumerated by the solver until no other value is satisfiable, so no fault-free run
-with a valid input can trip it. The fault campaign injects one named fault model at
+forward slice (Stage 1, for every fault model of the campaign); there, the program
+is executed symbolically (Z3) over the domain, every path and every pass, and the
+solver proves invariants of every register the candidate instructions write:
+signed and unsigned intervals (interval arithmetic, exact for linear code,
+confirmed or searched by the solver), known bits, bit relations and relations to
+other registers (proposed by sampled valid inputs, proved by the solver). Each invariant gives active probes from a template library
+(`cmp`, `tst`, `eor`, `sub`), each assembled; where an instruction writes flags, the
+program's own N:Z:C:V there is a passive probe. The benign flag set of every probe
+is enumerated by the solver until no other value is satisfiable, so no fault-free
+run with a valid input can trip it. The fault campaign injects one named fault model at
 a time (instruction skip, register write-back, register, computation, memory data
 or flag corruption; a model that does not apply to the instruction is refused),
 records per run whether the fault was reached, injected and activated, its effect

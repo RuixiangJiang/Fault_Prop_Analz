@@ -7,7 +7,8 @@ domain's constraints. At a conditional branch the solver checks both sides: a si
 that is unsat is dropped, if both are sat the path splits, and an `unknown` for
 either side stops the analysis. Every time a path passes a probe point (right after
 a candidate instruction, or right after an IT block that holds one, step 3), it
-records the terms of r0-r12 and lr there together with the path condition. Every
+records the terms of r0-r12, lr, sp and N:Z:C:V there together with the path
+condition. Every
 execution on every path is recorded, so an invariant that the solver proves over
 these records holds in every fault-free run with a valid input.
 
@@ -38,15 +39,17 @@ from .step1_load import Domain, Stage3Error
 MASK32 = 0xFFFFFFFF
 
 
-OBSERVED = [f"r{i}" for i in range(13)] + ["lr"]       # registers recorded at a point
+OBSERVED = [f"r{i}" for i in range(13)] + ["lr", "sp"]   # registers a probe can read
+RECORDED = OBSERVED + ["nzcv"]                            # what a point records
 
 
 @dataclass
 class Observation:
-    """One pass of a path through a probe point: the register terms there."""
+    """One pass of a path through a probe point: the terms there."""
     key: int                   # the point (instruction the probe follows)
     index: int                 # n-th pass of this path through the point
-    regs: dict                 # register name -> 32-bit term (OBSERVED)
+    regs: dict                 # name -> term: the OBSERVED registers (32 bits) and
+                               # "nzcv" (4 bits, N:Z:C:V)
     path: list                 # path condition (list of Z3 booleans)
 
 
@@ -652,5 +655,6 @@ class SymExec:
             return
         n = st.seen.get(a, 0)
         st.seen[a] = n + 1
-        occ.append(Observation(a, n, {r: self.rget(st, *self.rmap[r]) for r in OBSERVED},
-                               list(st.path)))
+        regs = {r: self.rget(st, *self.rmap[r]) for r in OBSERVED}
+        regs["nzcv"] = self.nzcv(st)
+        occ.append(Observation(a, n, regs, list(st.path)))

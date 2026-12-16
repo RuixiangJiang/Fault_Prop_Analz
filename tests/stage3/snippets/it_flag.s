@@ -1,10 +1,10 @@
-@ the fault site is the last slot of an IT block and is converted to adds.w: after the block r2 = r1 + 1 (r1 < 5) or its entry value 0; flipping a flag the slot writes changes nothing a probe reads, and the flags are dead, so those runs are right and undetected; computation corruption of bit 31 is caught by the range
+@ the fault site is the last slot of an IT block and is converted to adds.w: after the block r2 = r1 + 1 (r1 < 5) or its entry value 0, and the flags are nzcv (the slot ran), nzCv (r1 > 5) or nZCv (r1 = 5); a flipped N, Z or V gives flags no fault-free run shows after the block, so the passive probe flags them, all false alarms (nothing reads those flags, the output is right); a flipped C gives nzCv, which r1 > 5 shows there too; computation corruption of bit 31 is caught by the range
 @ stage1: --fault 0x08000008 --noalias
 @ domain: {"objects": {"buf": {"size": 8, "align": 4, "elements": {"type": "uint32", "range": [0, 9]}}}, "registers": {"r0": "buf", "r2": 0}, "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0, "outputs": {"objects": ["buf"]}}
 @ stage3: --inputs 40 --fault-models flag,computation
 @ invariant: 0x08000008 r2 0 5 0x0 0x5 0x0=0x0
 @ campaign: [c['targets'] for c in d['campaigns'] if c['model'] == 'flag'] == [['N', 'Z', 'C', 'V']]
-@ campaign: [(s['faulty'], s['fp'], s['activated'] == s['correct_output'] > 0) for s in (c['summary'] for c in d['campaigns'] if c['model'] == 'flag')] == [(0, 0, True)]
+@ campaign: [(s['faulty'], s['tp'], [(k, v['fp'] == v['runs'] > 0) for k, v in s['per_fault'].items()]) for s in (c['summary'] for c in d['campaigns'] if c['model'] == 'flag')] == [(0, 0, [('flip N', True), ('flip Z', True), ('flip C', False), ('flip V', True)])]
 @ campaign: [c['summary']['per_fault']['r2 flip bit 31']['tp'] == c['summary']['per_fault']['r2 flip bit 31']['runs'] > 0 for c in d['campaigns'] if c['model'] == 'computation'] == [True]
 
 ldr    r1, [r0]

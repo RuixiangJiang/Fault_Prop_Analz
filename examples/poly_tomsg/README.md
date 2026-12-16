@@ -53,21 +53,27 @@ bytes below sp, the flags at entry are any value. The caller gets `msg` (the out
 `a`, the callee-saved registers and the caller's frame must stay unchanged.
 
 **Candidates and invariants.** The site and the 12 register-writing instructions
-of its slice (the rest of coefficient 8k+1's computation, and the `orr`s that
-collect the message byte) are the 13 candidate points; one path, 2597
+of its slices (skip and write-back: the rest of coefficient 8k+1's computation, and
+the `orr`s that collect the message byte) are the 13 candidate points; the 7 `strb`
+of the slice write only memory and are listed as unobserved. One path, 2597
 instructions, 32 passes through each point. Renamed, the 32 passes of a point are
-one computation on one coefficient, so the solver works on one representative: 48
-queries for the invariants, 299 for the benign sets of 59 probes (14 s). Every
-invariant is tight and follows from the code by hand (`tests/stage3/test_stage3.py`,
-`POLY_O3`): with a in [-1664, 1664], `lr = 2a + 1665` lies in [-1663, 4993] and is
-odd, and the chain multiplies it by 63, 16127 and 80635 without overflow.
+one computation on one coefficient, so the solver works on one representative: 119
+queries for the invariants, 411 for the benign sets of 93 probes (19 s). The 12
+points after the site set flags, so each also has a passive probe: the program's own
+N:Z:C:V there. Every invariant is tight and follows from the code by hand
+(`tests/stage3/test_stage3.py`, `POLY_O3`): with a in [-1664, 1664],
+`lr = 2a + 1665` lies in [-1663, 4993] and is odd, and the chain multiplies it by 63,
+16127 and 80635 without overflow. Its signed range holds 0 but no value is 0 (lr is
+odd), so the unsigned range excludes it: from the smallest non-negative value (1,
+at a = -832) to the largest negative one (-1, at a = -833), times the chain's
+constants.
 
 | point | instruction | reg | signed | unsigned | known bits | relations |
 |---|---|---|---|---|---|---|
-| `0x0032` | `addw lr, lr, #1665` | lr | [-1663, 4993] | any | bits 0x1 = 0x1 | - |
-| `0x0036` | `rsbs r4, lr, lr, lsl #6` | r4 | [-104769, 314559] | any | bits 0x1 = 0x1 | - |
-| `0x003a` | `rsbs lr, lr, r4, lsl #8` | lr | [-26819201, 80522111] | any | bits 0x1 = 0x1 | - |
-| `0x003e` | `adds.w lr, lr, lr, lsl #2` | lr | [-134096005, 402610555] | any | bits 0x1 = 0x1 | - |
+| `0x0032` | `addw lr, lr, #1665` | lr | [-1663, 4993] | [0x1, 0xffffffff] | bits 0x1 = 0x1 | - |
+| `0x0036` | `rsbs r4, lr, lr, lsl #6` | r4 | [-104769, 314559] | [0x3f, 0xffffffc1] | bits 0x1 = 0x1 | - |
+| `0x003a` | `rsbs lr, lr, r4, lsl #8` | lr | [-26819201, 80522111] | [0x3eff, 0xffffc101] | bits 0x1 = 0x1 | - |
+| `0x003e` | `adds.w lr, lr, lr, lsl #2` | lr | [-134096005, 402610555] | [0x13afb, 0xfffec505] | bits 0x1 = 0x1 | - |
 | `0x0042` | `movs.w lr, lr, lsr #27` | lr | [0, 31] | [0x0, 0x1f] | - | bit 3 = bit 2; bit 4 = bit 3 |
 | `0x0046` | `ands.w lr, lr, #2` | lr | [0, 2] | [0x0, 0x2] | bits 0x1 = 0x0 | - |
 | `0x004a` | `orrs.w r3, r3, lr` | r3 | [0, 3] | [0x0, 0x3] | - | - |
@@ -81,7 +87,7 @@ odd, and the chain multiplies it by 63, 16127 and 80635 without overflow.
 After `lsr #27`, lr is 0, 1, 2 (a >= 0) or 31 (a < 0): bits 2-4 are equal. The last
 `orr` adds 0, 1 or 15 shifted by 7: bits 8-10 are equal.
 
-**Probes** at the site (all 59 are in the report and the JSON):
+**Probes** at the site (all 93 are in the report and the JSON):
 
 | probe | instructions | flags | benign | check |
 |---|---|---|---|---|
@@ -89,7 +95,12 @@ After `lsr #27`, lr is 0, 1, 2 (a >= 0) or 31 (a < 0): bits 2-4 are equal. The l
 | `lr >= -1663` | `movw r4, #0xf981` ; `movt r4, #0xffff` ; `cmp lr, r4` | N V | `nv` | `bmi` |
 | `lr <= 4993` | `movw r4, #0x1381` ; `cmp lr, r4` | N Z V | `nZv` `Nzv` | lookup |
 | `lr <= 4993` (bgt form) | the same | N Z V | `nzV` `nZv` `Nzv` | `bgt` |
+| `lr >= 0x1` unsigned | `cmp lr, #1` | C | `C` | `bcc` |
 | `lr bit 0 = 1` | `tst lr, #1` | Z | `z` | `beq` |
+
+`addw` sets no flags, so the site has no passive probe. After `rsbs r4, lr, lr, lsl
+#6` (`0x36`) the program's flags are `nzCv` or `Nzcv` in every fault-free run (r4 is
+never 0), a passive probe with a lookup and its `beq` form.
 
 r4 is dead after `0x32`, so every scratch register there is free.
 
@@ -144,7 +155,12 @@ Each probe as the only check, the best ones for write-back corruption:
 | `0x3a lr in [-26819201, 80522111]` | `bhi` | 26,000 | 12,812 | 31,519 | 42,855 | 66.99 % | 42.38 % | 45.20 % |
 | `0x32 lr <= 4993` (bgt form) | `bgt` | 23,262 | 15,550 | 25,208 | 49,166 | 59.94 % | 33.89 % | 47.99 % |
 | `0x42 lr bit 3 = bit 2, bit 4 = bit 3` | `bne` | 20,606 | 18,206 | 26,975 | 47,399 | 53.09 % | 36.27 % | 43.31 % |
-| `0x32 lr bit 0 = 1` | `beq` | 1664 | 37,148 | 4994 | 69,380 | 4.29 % | 6.71 % | 25.00 % |
+| `0x3a` the program's N:Z:C:V (passive) | lookup | 11,258 | 27,554 | 16,416 | 57,958 | 29.01 % | 22.07 % | 40.68 % |
+| `0x32 lr >= 0x1` unsigned | `bcc` | 1664 | 37,148 | 1666 | 72,708 | 4.29 % | 2.24 % | 49.97 % |
+| `0x32 lr bit 0 = 1` | `beq` | 1664 | 37,148 | 4994 | 69,380 | 4.29 % | 6.71 % | 24.99 % |
 
 The range at the site and the parity together reach the full 88.09 %: they are the
-whole detection here.
+whole detection here. The passive probes and the unsigned ranges add no detected
+run: a corrupted `lr` that changes the flags of the chain is already out of the
+site's range or even, and the only value the unsigned range at the site excludes
+beyond the signed one is `lr = 0`, which is even.

@@ -1,13 +1,15 @@
 # Stage 3: invariant probes and detection
 
-Stage 2 gives the program that runs and, per fault, its forward slice: the
-instructions the fault can reach. A fault can only show there. Stage 3 finds, at
-every such place, properties of the registers that every valid input keeps
-(**invariants**: ranges, known bits, bit relations, relations between registers),
-proves them with an SMT solver, and turns each into **probes**: short flag-setting
-instruction sequences (`cmp`, `tst`, `eor`, `sub`) whose flags have a **benign
-set**, the values they show in every fault-free run with a valid input. A run is
-detected when a probe shows flags outside its set. Stage 3 then runs a fault
+Stage 2 gives the program that runs and the faults. A fault can only show at its
+site and in its forward slice, the instructions it can reach (Stage 1, per fault
+model). Stage 3 finds, at every such place, properties of the registers that every
+valid input keeps (**invariants**: ranges, known bits, bit relations, relations
+between registers), proves them with an SMT solver, and turns each into **active
+probes**: short flag-setting instruction sequences (`cmp`, `tst`, `eor`, `sub`).
+Where the program's own instruction sets flags, those flags are a **passive probe**
+(no instruction). Every probe has a **benign set**, the flag values it shows in
+every fault-free run with a valid input; a run is detected when a probe shows flags
+outside its set. Stage 3 then runs a fault
 campaign, one named fault model at a time, and records per faulty run which probes
 detect it.
 
@@ -23,24 +25,48 @@ matrix and the cost data of every probe.
 | Step | Module | Does |
 | --- | --- | --- |
 | 1 | `step1_load` | reads the Stage-2 JSON (refused if its verification failed) and the input domain, checking every field |
-| 2 | `step2_symexec` | executes the P-code of the program symbolically (Z3 bit-vectors) from the entry, over the domain, and records the terms of r0-r12 and lr at every pass through a probe point, with the path condition |
-| 3 | `step3_invariants` | candidate points (fault site and slice); per candidate register: intervals, known bits, bit relations and register relations, proved over every pass |
-| 4 | `step4_probes` | the template library: probes per invariant, assembled (GNU as) and lifted; benign set of each by solver enumeration; run-time check; cost data |
-| 5 | `step5_concrete` | Unicorn runs; fault injection (also inside IT blocks); registers recorded at the probe points |
+| 2 | `step2_symexec` | executes the P-code of the program symbolically (Z3 bit-vectors) from the entry, over the domain, and records the terms of r0-r12, lr, sp and N:Z:C:V at every pass through a probe point, with the path condition |
+| 3 | `step3_invariants` | candidate points (fault site and slice, per fault model); per candidate register: intervals, known bits, bit relations and register relations, proved over every pass |
+| 4 | `step4_probes` | the template library: active probes per invariant, assembled (GNU as) and lifted, and a passive probe per flag-writing point; benign set of each by solver enumeration; run-time check; cost data |
+| 5 | `step5_concrete` | Unicorn runs; fault injection (also inside IT blocks); registers and flags recorded at the probe points |
 | 6 | `step6_campaign` | fault campaign per fault model: golden run, faulty runs; reached, injected, activated; effect class; detecting probes; rates |
 | 7 | `step7_report` | report and JSON |
 
 ### Candidate points
 
-The fault site and every instruction of its slice (Stage 2's `patched.affected`)
-that writes general-purpose registers (r0-r12, lr) and does not branch is a
-candidate; its candidate registers are the ones it writes (for the `regs` fault
-model also the faulted registers, at the site). The probe point is right after the
-instruction. A probe cannot go inside an IT block (it would become part of the
-block), so for an instruction in an IT block the point is right after the block:
-the registers there, whether or not each slot ran. Points of every fault of the
-Stage-2 result are merged. Instructions outside the slice see the same values with
-and without the fault, so a probe there could never detect anything.
+The slice is computed for every fault model the campaign uses (`--fault-models`,
+default Stage 1's), with Stage 1 on the program that runs, seeded with exactly what
+the model corrupts:
+
+| Model | Stage 1 slice |
+| --- | --- |
+| `skip` | skip model (destinations and flags stale, a skipped branch falls through) |
+| `reg-writeback` | regs model, the destination registers |
+| `computation` | regs model, the destination and the N, Z it writes |
+| `reg-file` | regs model, `--fault-regs` (default Stage 1's `--regs`) |
+| `flag` | regs model, the flags the instruction writes |
+| `memory-data` | a load: regs model, its destinations; a store: data model (the memory it writes) |
+
+The fault site and every instruction of a slice that does not branch and writes a
+register a probe can read (r0-r12, lr, sp) or a flag is a candidate. Its registers
+get invariants and active probes; if it writes a flag, the program's own N:Z:C:V
+right after it is a passive probe: after `cmp r0, #0` with r0 always 0 it is always
+`nZCv`, and a fault that only flips Z shows there and nowhere else. The probe point
+is right after the instruction. A probe cannot go inside an IT block (it would
+become part of the block), so for an instruction in an IT block the point is right
+after the block: the registers and flags there, whether or not each slot ran. Points
+of every fault and model are merged (each lists its "fault model" labels).
+
+The other instructions of a site or slice are listed as **unobserved**, with the
+reason: a branch, call or return (writes pc), a store (writes only memory: a load of
+the slice reads it later), an IT instruction (its slots are points). Instructions
+outside the slices see the same values with and without the fault, so a probe there
+could never detect anything.
+
+**Scratch registers and liveness.** Free registers after a point come from a
+fault-free liveness analysis in which a return to the caller reads the domain's
+output and preserved registers and sp (`outputs.registers` may name r12, which the
+AAPCS treats as dead at a return).
 
 ### Invariants
 
@@ -98,17 +124,22 @@ For each candidate register:
   model is the new best; unsat: the bit stays 0); prefixes above the interval-
   arithmetic bound need no query. The signed interval is the same search on
   `X xor 2^31`. The unsigned interval follows from the signed one when that excludes
-  0; when it holds 0 the unsigned order wraps inside the values, and the unsigned
-  interval could only exclude values next to 0 that the signed one allows, so it is
-  the interval-arithmetic one if a pass reaches both ends, else the full range.
+  0; when it holds 0, the unsigned bounds are the smallest non-negative and the
+  largest negative value (interval arithmetic if a pass reaches both ends, else the
+  same search): x in {-3, ..., -1, 1, ..., 3} has the signed interval [-3, 3] and
+  the unsigned [1, 0xffffffff], which excludes 0.
 - **Known bits.** Bits that take one value in every pass: bits the intervals
   already fix need no query (they are marked implied); for each other bit that no
   sample has shown both ways, one query.
-- **Bit relations.** `bit i = bit j` or `bit i != bit j` in every pass. The samples
-  give classes of bits that are always equal or opposite (union-find with parity);
-  each class is proved as a chain of consecutive members (by transitivity the chain
-  holds iff every pair holds). Relations the intervals and known bits imply are
-  dropped.
+- **Bit relations.** `bit i = bit j` or `bit i != bit j` in every pass. Every one of
+  the up to 496 pairs of bits that are not known is a candidate if the samples (and
+  the solver's models so far) show it; it is proved (unsat of its negation) unless
+  proven relations already imply it (union-find with parity) or the intervals and
+  known bits do; a failed proof's model joins the samples and removes the pairs it
+  refutes. Values {0, 2, 5, 7} sampled as 0 and 7 make bits 0-2 look equal: bit 1 =
+  bit 0 and bit 2 = bit 1 fail, and bit 2 = bit 0 is still proved. Each class of
+  related bits is kept as a chain of consecutive members (by transitivity the chain
+  holds iff every pair holds), without the links the intervals imply.
 - **Register relations.** `x = c + (y << k)` or `x = c - (y << k)` for another
   register y at the same pass (k = 0: equality or a constant difference), at most
   one per y, proposed by the samples and proved by the solver.
@@ -142,10 +173,14 @@ Template library (x: the candidate register; t, u: scratch registers):
 | x = -(y << k) | `cmn x, y, lsl #k` | Z |
 | x = c ± (y << k) | `sub`/`add t, x, y, lsl #k` ; `cmp t, #c` | Z |
 
+| the program's flags (passive) | none | N Z C V |
+
 A range, signed or unsigned, is an arc of the 32-bit circle: `x - lo` moves it to
 `[0, hi - lo]`, one unsigned compare. In a bit-relation probe, bit j of t is
 `bit j xor bit j+d`; D flips the bits that must differ. One known bit uses `tst`
-(no scratch register; `lsrs` would need one).
+(no scratch register; `lsrs` would need one). sp cannot be an operand of `tst`,
+`eor` or a shifted register in Thumb-2, so a probe that reads sp reads a copy
+(`mov v, sp` first).
 
 A probe is built only for what another probe of the same register does not already
 check: a bound only for a side that is not the end of the 32-bit range, the
@@ -156,13 +191,17 @@ probes (one instruction, no scratch register), so the campaign scores both forms
 
 **Constants.** `#K` must be a Thumb-2 modified immediate (`thumb_imm`); otherwise
 `cmn #-K` if that one is, for a subtraction `subw`/`addw` (0-4095), else
-`movw`/`movt` into a scratch register. Masks that are not modified immediates are
-split into 8-bit windows, one probe each.
+`movw`/`movt` into a scratch register. A mask is split into 8-bit windows, one probe
+each, unless the mask and every pattern derived from it (the known ones of a mask,
+the bits that must differ) are modified immediates: a subset of an encodable mask
+need not be (0x00010101 of 0x01010101), every subset of an 8-bit window is.
 
-**Benign sets.** Every probe is assembled with GNU as and lifted to P-code (Stage
-1), and its benign set is enumerated by the solver over the union of the point's
-passes: the observed flags of the probe's P-code applied to the registers' terms,
-until no other value is satisfiable. The set is complete by construction, whatever
+**Benign sets.** Every active probe is assembled with GNU as and lifted to P-code
+(Stage 1), and its benign set is enumerated by the solver over the union of the
+point's passes: the observed flags of the probe's P-code applied to the registers'
+terms, until no other value is satisfiable; a passive probe's set is the
+enumeration of the recorded N:Z:C:V itself (a fault can leave any of the 16 values,
+so it holds the check of the whole flags register). The set is complete by construction, whatever
 the template intended, and often stricter than the template's condition (an upper
 bound `cmp x, #hi` never overflows when x also has a lower bound). A probe whose set
 holds every value its last instruction can produce detects nothing and is dropped.
@@ -176,7 +215,8 @@ fault handler on the inverse condition (`bhi`, `bne`, ...). Otherwise it needs
 `mrs` and a lookup of the 16-bit benign mask; such a probe gets a second entry, its
 branch form: the same instructions, with the template's condition as benign set
 (`le` for an upper bound: `bgt` to the handler) if that holds on every benign
-value, else the sound condition that holds on the fewest values. Both are scored.
+value, else the sound condition that holds on the fewest values (after
+`cmp r0, #0` with r0 = 0: `eq`, so `bne` to the handler). Both are scored.
 
 **Cost data** (for Stage 4; Stage 3 ignores cost): instructions and bytes, the
 scratch registers used and whether they are dead after the point, the flags the
@@ -185,10 +225,11 @@ executions.
 
 ### Detection rule
 
-A probe at point p detects a run if some pass through p gives register values for
-which the probe shows flags outside its benign set. The campaign does not insert
-the probes: it records the registers the probes read at every pass and evaluates
-them, so the probes change nothing in the run. With complete benign sets no
+A probe at point p detects a run if some pass through p gives register values (or,
+for a passive probe, flags) for which the probe shows flags outside its benign set.
+The campaign does not insert the probes: it records the registers and flags the
+probes read at every pass and evaluates them, so the probes change nothing in the
+run. With complete benign sets no
 fault-free run is ever flagged; the campaign checks this on every golden run.
 
 ### Fault models
@@ -305,7 +346,9 @@ Stage 3 therefore:
   fault is applied between slots, before the next condition test. A skip simply
   does not run the slot (the IT state still advances). For every input, a
   fault-free slot-by-slot run must reproduce the native golden run (records, end,
-  registers, outputs), or Stage 3 stops. Slots whose meaning depends on their
+  registers, outputs), or Stage 3 stops. The state right after a slot carries the
+  program's next pc (the next slot, the block's end, or a branch target), not the
+  trampoline's, so a skip that changes nothing is not activated. Slots whose meaning depends on their
   address (a literal load, `adr`, an immediate branch: their P-code differs when
   lifted at another address) cannot run elsewhere, so a site in such a block is
   refused;
@@ -415,10 +458,11 @@ precision, unique TP).
 | --- | --- |
 | `domain` | the parsed domain (with `outputs` and `preserve`) and its file |
 | `entry` | the entry address |
-| `points` | per probe point: `key` (the instruction it follows), `text`, `insns` (candidate instructions it covers), `regs`, `it` (IT instruction, for a point after a block), `faults`, `site`, `executions`, `free_regs`, `live_flags` |
+| `points` | per probe point: `key` (the instruction it follows), `text`, `insns` (candidate instructions it covers), `regs`, `flags` (a passive probe), `it` (IT instruction, for a point after a block), `faults` ("fault model"), `site`, `executions`, `free_regs`, `live_flags` |
 | `invariants` | per point and register: `signed`, `unsigned`, `known_mask`, `known_value`, `implied_mask` (known bits the intervals imply), `bit_relations` (`[i, j, equal]`), `relations` (`other`, `sign`, `shift`, `const`, `text`: x = const + sign (other << shift)), `values`, `free_bits`, `slack`, `tight`, `unknown_inputs` (depends on an external call's result or an unknown load), `samples` |
-| `probes` | per probe: `id`, `point`, `kind`, `reg`, `other`, `what` (the invariant), `lines` (instructions), `observe`, `reads`, `benign` (N:Z:C:V values, unobserved bits 0), `benign_text`, `benign_mask` (16-bit: bit v set iff v is benign whatever the unobserved bits), `possible`, `check` (`b<cond>` or `lookup`), `bytes`, `instructions`, `scratch`, `scratch_free`, `writes_flags`, `live_flags`, `executions` |
+| `probes` | per probe: `id`, `point`, `kind` (`flags`: passive), `reg`, `other`, `what` (the invariant), `lines` (instructions), `observe`, `reads`, `benign` (N:Z:C:V values, unobserved bits 0), `benign_text`, `benign_mask` (16-bit: bit v set iff v is benign whatever the unobserved bits), `possible`, `check` (`b<cond>` or `lookup`), `bytes`, `instructions`, `scratch`, `scratch_free`, `writes_flags`, `live_flags`, `executions` |
 | `dropped_probes` | probes not kept, with the reason |
+| `unobserved` | site and slice instructions no probe can follow: `addr`, `text`, `reason`, `faults` |
 | `symbolic` | paths, instructions, passes, branch, invariant and probe queries, time, notes, ends |
 | `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, golden runs a probe flagged (`golden_outside` examples, `golden_violated` all; must be empty), `faulty_effects`, `summary` (attempted, injected, activated, faulty, correct_output, `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `effects`, per fault value, per probe: `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `unique_tp`), `runs`: one row per faulty run `[t, k, operand, fault, reached, injected, activated, effect, faulty, detected_by]` |
 | `golden_flagged` | probes some fault-free run flagged (must be empty) |
@@ -436,9 +480,10 @@ program Stage 3 cannot handle completely).
 
 **poly_tomsg -O3**, fault `0x32` (`addw lr, lr, #1665`, the +1665 of coefficient
 8k+1), Barrett-reduced input, output `msg`, `a` preserved
-(`examples/poly_tomsg/`): 13 candidate points, 32 passes each; 48 solver queries for
-the invariants, 299 for the benign sets of 59 probes, 14 s. Campaign over every
-value of the faulted coefficient (3329 inputs), no fault-free run flagged:
+(`examples/poly_tomsg/`): 13 candidate points (12 with a passive probe), 32 passes
+each, 7 `strb` unobserved; 119 solver queries for the invariants, 411 for the benign
+sets of 93 probes, 19 s. Campaign over every value of the faulted coefficient (3329
+inputs), no fault-free run flagged:
 
 | Model | Runs | Faulty | TP | FN | FP | TN | TPR | FPR |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -448,14 +493,19 @@ value of the faulted coefficient (3329 inputs), no fault-free run flagged:
 Two probes at the site make all of it: the range `lr in [-1663, 4993]` and the
 parity `lr bit 0 = 1` (a skip leaves `lr = 2a`, even). The undetected faulty runs
 keep `lr` odd and in range, as a valid coefficient could; the probes downstream see
-nothing more, because the code after the site only multiplies `lr` by constants.
+nothing more, because the code after the site only multiplies `lr` by constants
+(the passive probes and the unsigned ranges, which exclude `lr = 0`, add no
+detected run).
 
 **decompose -O3** (ML-DSA, `examples/decompose/`), fault `0x6` (`a1 * 1025`), a in
-[0, Q-1]: 10 candidate points, 52 probes, 2.6 s. The solver finds the routine's
-contract (a1 in [0, 15], a0 in [-GAMMA2, GAMMA2], the correction mask 0 or Q).
-Campaign over 1000 random inputs: TPR 100.00 % for write-back corruption (FPR
-22.37 %), skip (FPR 0.00 %) and computation corruption (FPR 22.37 %), and the range
-of the output a0 alone detects every faulty run with no false alarm.
+[0, Q-1]: 10 candidate points (9 with a passive probe), 75 probes, 2.3 s. The
+solver finds the routine's contract (a1 in [0, 15], a0 in [-GAMMA2, GAMMA2], the
+correction mask 0 or Q). Campaign over 1000 random inputs: TPR 100.00 % for
+write-back corruption (FPR 22.37 %), skip (FPR 51.39 %) and computation corruption
+(FPR 22.37 %), and the range of the output a0 alone detects every faulty run with no
+false alarm. All skip false alarms come from the passive probe at the site: a
+skipped `adds.w` leaves the caller's random flags, which differ from the benign
+`nzcv`/`nZcv` in 37 of the 72 skips that leave the output right.
 
 ## 5. Limitations
 
@@ -485,7 +535,8 @@ of the output a0 alone detects every faulty run with no false alarm.
   `2a`) cannot be related to anything.
 - **Invariant families.** Intervals, known bits, bit pairs, and `x = c ± (y << k)`;
   other relations (products, sums of three registers, memory contents) are not
-  searched.
+  searched. A fault whose effect stays in memory is seen only where the slice loads
+  it again; a store itself is not a probe point.
 - **The campaign is a sample.** One fault per run, at one execution of the site,
   with the values listed per model; the models are ISA-level descriptions of a
   glitch, not measured fault behaviour. Computation corruption sets N and Z from
@@ -494,6 +545,10 @@ of the output a0 alone detects every faulty run with no false alarm.
 - **Not implemented:** pc / control-flow corruption, instruction replacement,
   memory address corruption, several faults in one run, faults at an execution
   skipped by its IT condition (only executed instructions are faulted).
+- **Dead flags.** A passive probe checks the flags whether or not the program reads
+  them later, so a fault that changes only dead flags (or a skip that leaves stale
+  ones) is flagged although the output is right: a false alarm under the
+  output-only labelling, which Stage 4 can avoid by not choosing that probe.
 - **Inserted probes are not run.** The campaign evaluates probes on recorded
   registers; the cost of inserting them (scratch registers, saving live flags, the
   branch or lookup) and their effect on the glitch are left to Stage 4 and the

@@ -1,13 +1,18 @@
 """Step 3 - candidate points and their invariants (Z3).
 
 Candidates. A fault can only show where its effect is: at the fault site and at the
-instructions of its forward slice (Stage 2's slice of the program that runs). Every
-such instruction that writes general-purpose registers (r0-r12, lr) and does not
-branch is a candidate; its candidate registers are the ones it writes (for the regs
-fault model also the faulted registers, at the site). The probe point is right after
-the instruction. Inside an IT block a probe cannot go there (it would become part of
-the block), so the point is right after the block: the registers there, whether or
-not each slot ran.
+instructions of its forward slice, which Stage 1 computes on the program that runs
+for every fault model the campaign uses (slice_seed: a skip, the corrupted
+destinations, named registers, flags, a store's memory). Every such instruction that
+does not branch and writes a register a probe can read (r0-r12, lr, sp) or a flag is
+a candidate: its registers get invariants (active probes, step 4), and if it writes
+a flag the program's own N:Z:C:V right after it is a passive probe (cmp r0, #0 with
+r0 always 0 shows Z; a fault that only flips Z changes nothing else). The probe point
+is right after the instruction. Inside an IT block a probe cannot go there (it would
+become part of the block), so the point is right after the block: the registers and
+flags there, whether or not each slot ran. The other instructions of a site or slice
+(branches, calls, returns, stores, an IT instruction) are listed as unobserved with
+the reason.
 
 Invariants. Step 2 gives, for every pass of a path through a point, the term of
 every register and the path condition. For a candidate register x with passes
@@ -26,9 +31,10 @@ so a model is a valid input and one pass, and finds:
     signed interval     the same on X xor 2^31.
     known bits          bits that take one value in every pass: one query per bit
                         that no sample or model has shown both ways.
-    bit relations       bit i = bit j, or bit i != bit j, in every pass (classes of
-                        bits the samples show equal or opposite, proved as chains of
-                        consecutive members).
+    bit relations       bit i = bit j, or bit i != bit j, in every pass: every pair
+                        the samples allow, proved unless proven ones imply it (a
+                        failed proof's model joins the samples); kept as chains of
+                        consecutive members of each class of related bits.
     register relations  x = c + (y << k) or x = c - (y << k), for another register y
                         at the same point (k = 0: equality or a constant difference).
 
@@ -87,72 +93,146 @@ class Point:
     text: str
     insns: list[int] = field(default_factory=list)      # candidate instructions it covers
     regs: list[str] = field(default_factory=list)       # candidate registers
+    flags: bool = False            # a covered instruction writes N, Z, C or V: the
+                                   # program's own flags there are a (passive) probe
     it: int | None = None          # IT instruction, for a point after an IT block
-    faults: list[str] = field(default_factory=list)     # faults whose site or slice has it
+    faults: list[str] = field(default_factory=list)     # "<fault> <model>" whose site or
+                                                        # slice has it
     site: bool = False             # the site of some fault
     free_regs: list[str] = field(default_factory=list)  # dead right after the point
     live_flags: list[str] = field(default_factory=list) # N Z C V live right after it
     executions: int = 0            # passes over all paths (step 2)
 
 
-def candidate_points(s2: Stage2Input, lifted: list[Lifted]) -> tuple[dict[int, Point], list[str]]:
+FAULTABLE = [f"r{i}" for i in range(13)] + ["lr"]
+
+
+def slice_seed(model: str, L: Lifted, fault: dict, fault_regs: tuple[str, ...] = ()
+               ) -> tuple[str, tuple[str, ...]]:
+    """(Stage 1 model, seed registers) whose forward slice is where a fault of this
+    Stage 3 model at L can show: a skip is Stage 1's skip; a corrupted destination,
+    named register or flag is Stage 1's regs model seeded with exactly those (a
+    computation fault also corrupts the N and Z it writes); a load's wrong data reaches
+    its destinations, a store's wrong data is Stage 1's data model (the memory it
+    writes)."""
+    dests = tuple(r for r in FAULTABLE if r in L.reg_writes)
+    flags = tuple(f for f in FLAG_REGS if f in L.reg_writes)
+    if model == "skip":
+        return "skip", ()
+    if model == "reg-writeback":
+        return "regs", dests
+    if model == "computation":
+        return "regs", dests + tuple(f for f in ("NG", "ZR") if f in flags)
+    if model == "reg-file":
+        return "regs", tuple(fault_regs) or tuple(fault.get("seed_regs") or ())
+    if model == "flag":
+        return "regs", flags
+    if model == "memory-data":
+        return ("regs", dests) if L.has_load else ("data", ())
+    raise Stage3Error(f"fault model {model}: unknown")
+
+
+@dataclass
+class Unobserved:
+    """An instruction of a site or slice where no probe can look."""
+    addr: int
+    text: str
+    reason: str
+    faults: list[str] = field(default_factory=list)
+
+
+def _why_not(L: Lifted) -> str | None:
+    """Why no probe can follow L (None: it writes a register a probe reads or a flag)."""
+    if _IT.match(L.insn.mnem.lower()):
+        return "an IT instruction (its slots are points of their own)"
+    if "pc" in L.reg_writes or L.kind != "fall":
+        return {"call": "a call", "callind": "a call", "return": "a return"}.get(
+            L.kind, "a branch") + " (writes pc)"
+    if any(r in L.reg_writes for r in OBSERVED) or any(f in L.reg_writes for f in FLAG_REGS):
+        return None
+    if L.has_store:
+        return "writes only memory (seen by the slice's later loads)"
+    return "writes no register or flag"
+
+
+def candidate_points(s2: Stage2Input, lifted: list[Lifted], dom: Domain | None = None,
+                     models_of=None, fault_regs: tuple[str, ...] = ()
+                     ) -> tuple[dict[int, Point], list[Unobserved], list[str]]:
+    """Points of every fault and every fault model it is analysed with (models_of(f),
+    default Stage 1's: data -> reg-writeback, skip -> skip, regs -> reg-file): the
+    site and the forward slice of that model, from Stage 1 on the program that runs.
+    Liveness at a return to the caller: the domain's outputs and preserved registers
+    and sp (AAPCS r0-r11 and sp without a domain)."""
     idx = {L.insn.addr: k for k, L in enumerate(lifted)}
     cfg = CFG.build(lifted)
     points: dict[int, Point] = {}
+    unobs: dict[int, Unobserved] = {}
     notes: list[str] = []
     live = lflags = None
     entries = tuple(s2.data.get("entries") or ())
+    ret_live = None
+    if dom is not None:
+        ret_live = set(dom.outputs["registers"]) | set(dom.preserve["registers"]) | {"sp"}
+    default = {"data": ["reg-writeback"], "skip": ["skip"], "regs": ["reg-file"]}
     for f in s2.faults:
         a = f["addr"]
         if a not in idx:
             raise Stage3Error(f"fault {f['label']}: {a:#x} is not an instruction of the program")
-        seeds = tuple(f.get("seed_regs") or ())
-        res = run_slice(lifted, cfg, idx[a], f["model"], seeds, bool(f.get("noalias")),
-                        entry_addrs=entries)
-        if live is None:                         # fault-free liveness (any fault's result)
-            live = reg_liveness(res)
-            lflags = flag_liveness(res, s2.scope, s2.region)
-        rec = (f.get("patched") or {}).get("affected")
-        aff = rec if rec is not None else [lifted[k].insn.addr for k in res.affected()]
-        if not (f.get("patched") or {}).get("reachable", True):
-            notes.append(f"fault {f['label']}: not reachable in the program, no candidates")
-            continue
-        for c in [a] + [x for x in aff if x != a]:
-            k = idx[c]
-            L = lifted[k]
-            if L.kind != "fall" or "pc" in L.reg_writes or _IT.match(L.insn.mnem.lower()):
+        L_site = lifted[idx[a]]
+        for model in (models_of(f) if models_of else default[f["model"]]):
+            m1, seeds = slice_seed(model, L_site, f, fault_regs)
+            if m1 == "regs" and not seeds:
+                notes.append(f"fault {f['label']}, {model}: nothing to corrupt at "
+                             f"{a:#x} ({L_site.insn.text}), no slice")
                 continue
-            regs = [r for r in OBSERVED if r in L.reg_writes]
-            if c == a and f["model"] == "regs":
-                regs += [r for r in seeds if r in OBSERVED and r not in regs]
-            if not regs:
+            res = run_slice(lifted, cfg, idx[a], m1, seeds, bool(f.get("noalias")),
+                            entry_addrs=entries)
+            if live is None:                     # fault-free liveness (any slice's CFG)
+                live = reg_liveness(res, ret_live)
+                lflags = flag_liveness(res, s2.scope, s2.region)
+            if not res.fault_reachable:
+                notes.append(f"fault {f['label']}, {model}: the site is not reachable")
                 continue
-            itb = it_block(lifted, k)
-            it = None
-            key = c
-            if itb:
-                it = itb.get("it_address")
-                if it is None:
-                    notes.append(f"{c:#x} ({L.insn.text}): predicated, but no IT instruction "
-                                 "found; no probe point")
+            label = f"{f['label']} {model}"
+            for c in [a] + [lifted[k].insn.addr for k in res.affected() if k != idx[a]]:
+                k = idx[c]
+                L = lifted[k]
+                why = _why_not(L)
+                if why is not None:
+                    u = unobs.setdefault(c, Unobserved(c, L.insn.text, why))
+                    if label not in u.faults:
+                        u.faults.append(label)
                     continue
-                key = lifted[idx[it] + itb["it_length"]].insn.addr
-            p = points.get(key)
-            if p is None:
-                p = points[key] = Point(key, lifted[idx[key]].insn.text, it=it)
-            if c not in p.insns:
-                p.insns.append(c)
-            p.regs += [r for r in regs if r not in p.regs]
-            if f["label"] not in p.faults:
-                p.faults.append(f["label"])
-            p.site = p.site or c == a
+                regs = [r for r in OBSERVED if r in L.reg_writes]
+                if c == a and model == "reg-file":
+                    regs += [r for r in seeds if r in OBSERVED and r not in regs]
+                itb = it_block(lifted, k)
+                it = None
+                key = c
+                if itb:
+                    it = itb.get("it_address")
+                    if it is None:
+                        notes.append(f"{c:#x} ({L.insn.text}): predicated, but no IT "
+                                     "instruction found; no probe point")
+                        continue
+                    key = lifted[idx[it] + itb["it_length"]].insn.addr
+                p = points.get(key)
+                if p is None:
+                    p = points[key] = Point(key, lifted[idx[key]].insn.text, it=it)
+                if c not in p.insns:
+                    p.insns.append(c)
+                p.regs += [r for r in regs if r not in p.regs]
+                p.flags = p.flags or any(x in L.reg_writes for x in FLAG_REGS)
+                if label not in p.faults:
+                    p.faults.append(label)
+                p.site = p.site or c == a
     for p in points.values():
         k = idx[p.key]
         p.insns.sort()
         p.regs.sort(key=OBSERVED.index)
         p.free_regs = [r for r in GPRS if r not in live[k] and r != "sp"]
         p.live_flags = [FLAG_LETTER[f] for f in FLAG_REGS if f in lflags[k]]
-    return dict(sorted(points.items())), notes
+    return dict(sorted(points.items())), sorted(unobs.values(), key=lambda u: u.addr), notes
 
 
 # ---------------------------------------------------------------------- samples
@@ -696,10 +776,10 @@ def _bounds(u: _Union, X, xs: list[int], terms: list, ivs: Intervals) -> tuple[t
     """(signed interval, unsigned interval, tight). Interval arithmetic gives sound
     bounds; a bound some pass reaches (one sat query) is exact. Otherwise the bitwise
     search of _umax, keeping the tighter of the two. The unsigned interval follows
-    from the signed one when that does not hold 0; when it does, the unsigned order
-    wraps inside the values and the unsigned interval could only exclude values next
-    to 0 that the signed one allows, so it is the abstract one if a pass reaches both
-    ends, else not searched ([0, 2^32 - 1])."""
+    from the signed one when that does not hold 0; when it does, it is the
+    interval-arithmetic one if a pass reaches both ends, else searched the same way
+    (x in {-3, ..., -1, 1, ..., 3}: signed [-3, 3], unsigned [1, 0xffffffff], which
+    excludes 0)."""
     if u.check()[0] == z3.unsat:
         raise Stage3Error("no valid input reaches the point (inconsistent path condition)")
     tight = True
@@ -728,7 +808,11 @@ def _bounds(u: _Union, X, xs: list[int], terms: list, ivs: Intervals) -> tuple[t
     a_u = ivs.union(terms, False)
     if a_u is not None and all(u.check(X == v)[0] == z3.sat for v in a_u):
         return (smin, smax), a_u, tight
-    return (smin, smax), (0, MASK), tight
+    # the values hold 0 in signed order: in unsigned order the negative ones are the
+    # largest; the bounds are the smallest non-negative and the largest negative value
+    m, t1 = _umax(u, X, max(xs) if xs else None)
+    m2, t2 = _umax(u, ~X, max(~v & MASK for v in xs) if xs else None)
+    return (smin, smax), (~m2 & MASK, m), tight and t1 and t2
 
 
 def register_invariant(dom: Domain, key: int, reg: str, obs: list[Observation],
@@ -775,10 +859,13 @@ def register_invariant(dom: Domain, key: int, reg: str, obs: list[Observation],
     for b in range(32):
         if kmask >> b & 1 and box0.implies(lambda V, b=b: z3.Extract(b, b, V) == (kval >> b & 1)):
             inv.implied_mask |= 1 << b
-    # bit relations among the bits that are not known: classes of bits the samples
-    # show equal or opposite (union-find with parity), each proved as a chain of
-    # consecutive members (by transitivity the chain holds iff every pair holds)
-    vals = sorted(set(xs))
+    # bit relations among the bits that are not known: every pair (i, j) the samples
+    # and the solver's models so far show always equal or always opposite is proved
+    # (unsat of its negation) unless proven relations (union-find with parity) or the
+    # intervals and known bits already imply it; a failed proof's model joins the
+    # samples. Each class of related bits is kept as a chain of consecutive members
+    # (by transitivity the chain holds iff every pair holds).
+    vals = set(xs) | u.values[reg]
     if len(vals) >= 2:
         box = Box(inv.signed, inv.unsigned, kmask, kval)
         free = [b for b in range(32) if not kmask >> b & 1]
@@ -791,40 +878,40 @@ def register_invariant(dom: Domain, key: int, reg: str, obs: list[Observation],
             r, rp = find(p)
             parent[b] = (r, par ^ rp)
             return r, par ^ rp
-        for i in free:
-            for j in free:
-                if j >= i:
+
+        def rel(V, i, j, eq):
+            a, b = z3.Extract(i, i, V), z3.Extract(j, j, V)
+            return a == b if eq else a != b
+        pairs = sorted(((i, j) for i in free for j in free if j < i),
+                       key=lambda ij: (ij[0] - ij[1], ij[1]))
+        for i, j in pairs:
+            d = {(v >> i & 1) ^ (v >> j & 1) for v in vals}
+            if len(d) != 1:
+                continue
+            (ri, pi), (rj, pj) = find(i), find(j)
+            if ri == rj:
+                continue                              # follows from proven ones
+            eq = d == {0}
+            if not box.implies(lambda V: rel(V, i, j, eq)):
+                r, _ = u.check(z3.Not(rel(X, i, j, eq)))
+                if r == z3.sat:
+                    vals |= u.values[reg]
                     continue
-                d = {(v >> i & 1) ^ (v >> j & 1) for v in vals}
-                if len(d) == 1:
-                    (ri, pi), (rj, pj) = find(i), find(j)
-                    if ri != rj:
-                        parent[ri] = (rj, pi ^ pj ^ d.pop())
+                if r == z3.unknown:
+                    inv.tight = False
+                    continue
+            parent[ri] = (rj, pi ^ pj ^ (0 if eq else 1))
         classes: dict[int, list[tuple[int, int]]] = {}
         for b in free:
             r, par = find(b)
             classes.setdefault(r, []).append((b, par))
-        proofs = 0
         for members in classes.values():
             members.sort()
             for (j, pj), (i, pi) in zip(members, members[1:]):
                 eq = pi == pj
-
-                def rel(V, i=i, j=j, eq=eq):
-                    a, b = z3.Extract(i, i, V), z3.Extract(j, j, V)
-                    return a == b if eq else a != b
-                if box.implies(rel):
-                    continue
-                if proofs >= MAX_PROOFS:
-                    break
-                proofs += 1
-                a, b = z3.Extract(i, i, X), z3.Extract(j, j, X)
-                r, _ = u.check(a != b if eq else a == b)
-                if r == z3.unsat:
+                if not box.implies(lambda V, i=i, j=j, eq=eq: rel(V, i, j, eq)):
                     inv.bit_relations.append((i, j, eq))
-                elif r == z3.unknown:
-                    inv.tight = False
-        inv.bit_relations.sort(key=lambda x: (x[0] - x[1], x[1]))
+        inv.bit_relations.sort(key=lambda x: (x[1], x[0]))   # a chain, from the low end
     inv.queries = u.queries
     inv.tight = inv.tight and tight
     inv.values = count_values(inv.signed, inv.unsigned, kmask, kval)

@@ -3,9 +3,10 @@
 JSON (--json)
     stage, source, domain (file, description, parsed, outputs, preserve), entry
     points        per probe point: address, instruction, the candidate instructions
-                  it covers, candidate registers, IT instruction (a point after an
-                  IT block), faults, site, executions (all paths together), free
-                  registers and live flags right after it
+                  it covers, candidate registers, flags (a covered instruction writes
+                  a flag: passive probe), IT instruction (a point after an IT
+                  block), faults ("<fault> <model>"), site, executions (all paths
+                  together), free registers and live flags right after it
     invariants    per point and register: signed and unsigned interval, known bits
                   (mask, value) and those the intervals imply, bit relations
                   [i, j, equal], register relations (x = const + sign * (other <<
@@ -13,8 +14,9 @@ JSON (--json)
                   bits allow), free bits (log2 of that), slack (32 - free bits), tight
                   (no solver timeout widened it), unknown_inputs (it depends on an
                   external call's result or an unknown load)
-    probes        per probe: id, point, kind, register(s), the invariant it checks,
-                  instructions (scratch registers filled in), observed flags,
+    probes        per probe: id, point, kind (kind "flags": the program's own N:Z:C:V
+                  after the point, no instruction), register(s), the invariant it
+                  checks, instructions (scratch registers filled in), observed flags,
                   benign (N:Z:C:V values with the unobserved bits 0), benign_text,
                   benign_mask (16-bit lookup: bit v set when value v is benign
                   whatever the unobserved bits), possible (what its last instruction
@@ -23,6 +25,9 @@ JSON (--json)
                   the point), flags it writes, live_flags (written and live after the
                   point: they need saving), executions
     dropped_probes  probes not kept: [point, what, why]
+    unobserved    site and slice instructions no probe can follow: address, text,
+                  reason (a branch, a call, a return, writes only memory, an IT
+                  instruction), faults
     symbolic      paths, instructions, passes, branch queries, notes, path ends
     campaigns     one per fault site and fault model: site, model, model name,
                   targets, fault values, how inputs were chosen, summary (counts,
@@ -43,7 +48,7 @@ from dataclasses import dataclass, field
 
 from .step1_load import Domain, Stage2Input
 from .step2_symexec import SymResult
-from .step3_invariants import Invariants, Point
+from .step3_invariants import Invariants, Point, Unobserved
 from .step4_probes import Probes, flags_text
 from .step6_campaign import EFFECTS, FAULTY, Campaign
 
@@ -60,6 +65,7 @@ class Stage3Result:
     probes: Probes
     campaigns: list[Campaign] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    unobserved: list[Unobserved] = field(default_factory=list)
 
     @property
     def golden_flagged(self) -> set[int]:
@@ -135,13 +141,19 @@ def print_report(r: Stage3Result) -> None:
         print(f"  {key:#010x}  {r.points[key].text:<{w}}  {reg:<3} {iv.executions:>5}  "
               f"{_ival(iv.signed, False):<26} {_ival(iv.unsigned, True):<26} {_known(iv):<12} "
               f"{iv.free_bits:>5.1f}  {'; '.join(rel) or '-'}{tag}")
+    if r.unobserved:
+        print()
+        print("Site and slice instructions no probe can follow")
+        for u in r.unobserved:
+            print(f"  {u.addr:#010x}  {u.text:<{w}}  {u.reason}")
     print()
     print("Probes (flags: observed, benign: their values in fault-free runs, upper case = "
-          "set; check: branch to the fault handler, or a lookup of the benign mask)")
+          "set; check: branch to the fault handler, or a lookup of the benign mask; "
+          "kind flags: the program's own N:Z:C:V, no instruction)")
     print(f"  {'id':>3}  {'point':<10}  {'checks':<34} {'instructions':<46} {'flags':<5} "
           f"{'benign':<12} {'check':<6} {'bytes':>5}  scratch")
     for p in pr.probes:
-        ins = "; ".join(p.lines)
+        ins = "; ".join(p.lines) or "(none: the program's flags)"
         sc = ",".join(p.scratch) + ("" if p.scratch_free else " (not free)") if p.scratch else "-"
         lf = f"  saves {''.join(p.live_flags)}" if p.live_flags else ""
         print(f"  {p.pid:>3}  {p.key:#010x}  {p.what:<34} {ins:<46} {p.observe:<5} "
@@ -208,7 +220,7 @@ def print_report(r: Stage3Result) -> None:
 def to_json(path: str, r: Stage3Result) -> None:
     dom = r.domain
     pts = [{"key": p.key, "key_hex": f"{p.key:#010x}", "text": p.text, "insns": p.insns,
-            "regs": p.regs, "it": p.it, "faults": p.faults, "site": p.site,
+            "regs": p.regs, "flags": p.flags, "it": p.it, "faults": p.faults, "site": p.site,
             "executions": p.executions, "free_regs": p.free_regs, "live_flags": p.live_flags}
            for p in r.points.values()]
     invs = [{"point": k, "reg": reg, "executions": iv.executions, "signed": list(iv.signed),
@@ -267,6 +279,8 @@ def to_json(path: str, r: Stage3Result) -> None:
         "invariants": invs,
         "probes": probes,
         "dropped_probes": [list(x) for x in r.probes.dropped],
+        "unobserved": [{"addr": u.addr, "text": u.text, "reason": u.reason, "faults": u.faults}
+                       for u in r.unobserved],
         "symbolic": {"paths": r.sym.paths, "instructions": r.sym.steps,
                      "passes": len(r.sym.observations), "branch_queries": r.sym.queries,
                      "invariant_queries": r.invariants.queries,

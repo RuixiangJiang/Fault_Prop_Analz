@@ -1,8 +1,9 @@
-@ with one stack argument (call_stack_args 1) the callee owns the word at sp and may write it: the analysis goes on (the local read back is unknown); the fault site cmp writes no register, no candidate
+@ with one stack argument (call_stack_args 1) the callee owns the word at sp and may write it: the analysis goes on (the local read back is unknown); the fault site cmp writes only flags: its passive probe allows every result of cmp r2, #0 (nzCv, nZCv, NzCv)
 @ stage1: --fault 0x08000012 --noalias
 @ domain: {"objects": {}, "registers": {"r1": {"range": [256, 4096]}}, "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 16, "call_stack_args": 1, "outputs": {"registers": ["r2"]}}
 @ stage3: --inputs 20 --fault-models flag
-@ json: d['points'] == []
+@ json: [(p['key'], p['regs'], p['flags']) for p in d['points']] == [(0x08000012, [], True)]
+@ json: [p['benign_text'] for p in d['probes'] if p['check'] == 'lookup'] == [['nzCv', 'nZCv', 'NzCv']]
 
 push   {r4, lr}
 sub    sp, #8

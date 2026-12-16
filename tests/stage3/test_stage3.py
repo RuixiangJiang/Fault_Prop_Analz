@@ -231,6 +231,56 @@ def test_bit_relations_found():
                                                                 for b in range(14, 23)])
 
 
+def test_unsigned_interval_when_signed_holds_zero():
+    """The review's example: x in {-3, -2, -1, 1, 2, 3} (signed [-3, 3]) has the
+    unsigned interval [1, 0xffffffff], which excludes 0: an unsigned lower-bound
+    probe (cmp x, #1, C clear -> handler) catches a fault that sets x to 0, which the
+    signed range cannot."""
+    need()
+    import z3
+    from fault_prop.stage3.step2_symexec import OBSERVED, Observation, SymResult
+    from fault_prop.stage3.step3_invariants import Point, invariants
+    from fault_prop.stage3.step4_probes import specs_for
+    dom = load_domain({"objects": {"a": {"size": 1, "elements": {"type": "int8",
+                                                                  "range": [-3, 3]}}},
+                       "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0},
+                      (0x08000000, 0x08000100))
+    a0 = dom.elems["a"][0]
+    regs = {r: z3.BitVecVal(0, 32) for r in OBSERVED}
+    regs["r0"] = z3.If(a0 == 0, z3.BitVecVal(1, 32), z3.SignExt(24, a0))
+    sym = SymResult([Observation(0x10, 0, regs, [])], 1, 0, [], [])
+    iv = invariants(dom, sym, {0x10: Point(0x10, "t", regs=["r0"])}, samples=8).by_reg[(0x10, "r0")]
+    assert iv.signed == (-3, 3) and iv.unsigned == (1, MASK), (iv.signed, iv.unsigned)
+    lower = [sp for sp in specs_for(iv) if sp.kind == "unsigned lower"]
+    assert len(lower) == 1 and lower[0].lines == ["cmp r0, #1"]
+    assert not lower[0].fn(0) & 2 and all(lower[0].fn(v & MASK) & 2 for v in (-3, -1, 1, 3))
+
+
+def test_bit_relations_from_few_samples():
+    """The review's example: values {0, 2, 5, 7}, bit 2 = bit 0. With the samples 0
+    and 7 only, bits 0-2 all look equal; bit 1 = bit 0 and bit 2 = bit 1 fail (their
+    models 2 and 5 join the samples) and bit 2 = bit 0 is still tried and proved,
+    because every pair is."""
+    need()
+    import z3
+    from fault_prop.stage3.step2_symexec import OBSERVED, Observation
+    from fault_prop.stage3.step3_invariants import register_invariant
+    dom = load_domain({"objects": {"a": {"size": 1, "elements": {"type": "uint8",
+                                                                  "range": [0, 3]}}},
+                       "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0},
+                      (0x08000000, 0x08000100))
+    a0 = z3.ZeroExt(24, dom.elems["a"][0])
+    t = z3.If(a0 == 0, z3.BitVecVal(0, 32), z3.If(a0 == 1, z3.BitVecVal(2, 32),
+                                                  z3.If(a0 == 2, z3.BitVecVal(5, 32),
+                                                        z3.BitVecVal(7, 32))))
+    regs = {r: z3.BitVecVal(0, 32) for r in OBSERVED}
+    regs["r0"] = t
+    iv = register_invariant(dom, 0x10, "r0", [Observation(0x10, 0, regs, [])],
+                            [{"r0": 0}, {"r0": 7}])
+    assert iv.bit_relations == [(2, 0, True)], iv.bit_relations
+    assert iv.signed == (0, 7) and iv.known_mask & 0xFFFFFFF8 == 0xFFFFFFF8
+
+
 def test_count_values():
     """count_values (digit DP over the 32 bits) against brute force: signed and
     unsigned windows, both, and masks with ones and zeros."""
@@ -269,7 +319,7 @@ def test_canon_groups_passes():
     S2 = load_stage2(os.path.join(tmp, "s2.json"))
     L = lift(S2.patched)
     dom = load_domain(str(EXAMPLES / "domain.json"), (0, max(i.end for i in S2.patched)))
-    pts, _ = candidate_points(S2, L)
+    pts, _, _ = candidate_points(S2, L)
     sym = SymExec(L, dom, set(pts)).run(0)
     canon = Canon(dom)
     for key, p in pts.items():
@@ -278,6 +328,23 @@ def test_canon_groups_passes():
 
 
 # ---------------------------------------------------------------------- probes
+def test_slice_per_fault_model():
+    """The slice follows the campaign's fault models, not only Stage 1's: on
+    model_slices, --fault-models reg-file --fault-regs r0 seeds r0 at the site (a
+    candidate there with the destination r1; its use is the address of the str, not
+    a point) and none of the movs is a point; reg-writeback and skip are in the
+    snippet itself."""
+    need()
+    s = SNIPPETS["model_slices"]
+    rc, _, s2, _ = pipeline(s.path, s.stage1)
+    rc, report, d, err = stage3(s2, s.domain, ["--no-campaign", "--fault-models", "reg-file",
+                                               "--fault-regs", "r0"])
+    assert rc == 0, err
+    assert [(p["key"], p["regs"], p["faults"]) for p in d["points"]] == \
+        [(0x08000002, ["r0", "r1"], ["0x8000002:data:noalias reg-file"])]
+    assert [u["addr"] for u in d["unobserved"]] == [0x0800000c]
+
+
 def test_thumb_imm_matches_gnu_as():
     """thumb_imm (ThumbExpandImm) against GNU as: every value it accepts assembles as
     tst.w r0, #v; a sample of the values it refuses does not; chunks() splits a mask
@@ -304,14 +371,19 @@ def test_thumb_imm_matches_gnu_as():
     for m in [0x1FFE, 0x3FE000, 0xFFFFFFFF, 0x80000001, 0x7FE001, 0]:
         cs = chunks(m)
         assert all(thumb_imm(c) for c in cs) and sum(cs) == m, (hex(m), cs)
+    assert chunks(0x01010101) == [0x01010101]
+    assert chunks(0x01010101, (0x00010101,)) == [1, 0x100, 0x10000, 0x1000000]
 
 
 def test_probe_templates_match_unicorn():
     """Every template (bounds with plain, cmn and movw/movt constants, ranges with
     sub/add, subw/addw and movw/movt offsets, equality, known bits all-zero, mixed and
     single, bit relations equal and opposite, register relations by cmp, cmn and
-    sub/add + compare): assembled with GNU as and run in Unicorn on edge and random
-    values, the observed flags equal the Python function's."""
+    sub/add + compare, sp read through mov): assembled with GNU as and run in Unicorn
+    on edge and random values, the observed flags equal the Python function's. The
+    review's masks: known bits 0x01010101 = 0x00010101 and bit relations whose
+    opposite bits 0x00010101 lie in the encodable 0x01010101 are split into 8-bit
+    windows (GNU as would refuse eor #0x00010101)."""
     need(concrete=True)
     from unicorn import UC_ARCH_ARM, UC_MODE_MCLASS, UC_MODE_THUMB, Uc
     from unicorn import arm_const as A
@@ -339,16 +411,24 @@ def test_probe_templates_match_unicorn():
         Invariant(0, "r1", 1, full_s, full_u, relations=[
             Relation("r2", 1, 0, 0), Relation("r2", -1, 3, 0), Relation("r2", 1, 9, 4177920),
             Relation("r2", -1, 0, 0x12345), Relation("r2", 1, 2, MASK - 6)]),
+        # the review's masks: 0x01010101 is a modified immediate, 0x00010101 is not
+        Invariant(0, "r1", 1, full_s, full_u, 0x01010101, 0x00010101),
+        Invariant(0, "r1", 1, full_s, full_u, 0, 0, bit_relations=[
+            (1, 0, False), (9, 8, False), (17, 16, False), (25, 24, True)]),
+        # sp: read through a copy
+        Invariant(0, "sp", 1, (0x20000008, 0x2000FFB8), (0x20000008, 0x2000FFB8), 7, 0),
+        Invariant(0, "r1", 1, full_s, full_u, relations=[Relation("sp", 1, 0, 8),
+                                                        Relation("sp", -1, 2, 0)]),
     ]
     specs = [sp for iv in invs for sp in specs_for(iv)]
     kinds = {sp.kind for sp in specs}
     assert kinds >= {"signed range", "signed lower", "signed upper", "unsigned range",
                      "unsigned lower", "unsigned upper", "equal", "known bits", "known bit",
                      "bit relation", "relation"}, kinds
-    lines = [[x.format(t="r11", u="r12") for x in sp.lines] for sp in specs]
+    lines = [[x.format(t="r11", u="r12", v="r10") for x in sp.lines] for sp in specs]
     texts = " ".join(" ".join(ls) for ls in lines)
     for form in ("cmn", "movw", "movt", "subw", "addw", "sub.w", "add.w", "eor.w", "tst",
-                 "lsl #", "lsr #"):
+                 "lsl #", "lsr #", "mov r10, sp", "#0x1000000"):
         assert form in texts, form
     lifted = assemble([("", x) for ls in lines for x in ls])
     rng = random.Random(7)
@@ -363,14 +443,14 @@ def test_probe_templates_match_unicorn():
         mask = sum({"N": 8, "Z": 4, "C": 2, "V": 1}[f] for f in sp.observe)
         for trial in range(40):
             vals = {r: (rng.choice(edge) if trial % 2 else rng.getrandbits(32)) for r in sp.reads}
-            if sp.other and trial % 5 == 0:      # make relations hold sometimes
-                pass
+            if "sp" in vals:
+                vals["sp"] &= ~3                 # M profile: sp bits 1:0 read as zero
             uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
             uc.ctl_set_cpu_model(A.UC_CPU_ARM_CORTEX_M4)
             uc.mem_map(base, 0x1000)
             uc.mem_write(base, code)
-            for r in ("r1", "r2", "r11", "r12"):
-                uc.reg_write(REGS[r], vals.get(r, rng.getrandbits(32)))
+            for r in ("r1", "r2", "r10", "r11", "r12", "sp"):
+                uc.reg_write(REGS[r], vals.get(r, rng.getrandbits(32) & ~3))
             uc.reg_write(A.UC_ARM_REG_APSR_NZCV, rng.randrange(16) << 28)
             uc.emu_start(base | 1, base + len(code))
             got = (uc.reg_read(A.UC_ARM_REG_APSR_NZCV) >> 28) & mask
@@ -888,11 +968,13 @@ def _poly(args):
     return stage3(s2, str(EXAMPLES / "domain.json"), args)
 
 
-POLY_O3 = [   # derived by hand: a in [-1664, 1664], lr0 = 2a + 1665 in [-1663, 4993], odd
-    "0x32 lr -1663 4993 0x0 0xffffffff 0x1=0x1",                  # 2a + 1665
-    "0x36 r4 -104769 314559 0x0 0xffffffff 0x1=0x1",              # 63 lr0
-    "0x3a lr -26819201 80522111 0x0 0xffffffff 0x1=0x1",          # 16127 lr0
-    "0x3e lr -134096005 402610555 0x0 0xffffffff 0x1=0x1",        # 80635 lr0
+POLY_O3 = [   # derived by hand: a in [-1664, 1664], lr0 = 2a + 1665 in [-1663, 4993], odd;
+              # unsigned: the smallest non-negative and the largest negative value (lr0 = 1
+              # at a = -832, lr0 = -1 at a = -833, times the chain's constant)
+    "0x32 lr -1663 4993 0x1 0xffffffff 0x1=0x1",                  # 2a + 1665
+    "0x36 r4 -104769 314559 0x3f 0xffffffc1 0x1=0x1",             # 63 lr0
+    "0x3a lr -26819201 80522111 0x3eff 0xffffc101 0x1=0x1",       # 16127 lr0
+    "0x3e lr -134096005 402610555 0x13afb 0xfffec505 0x1=0x1",    # 80635 lr0
     "0x42 lr 0 31 0x0 0x1f 0x0=0x0 | bit 3 = bit 2; bit 4 = bit 3",  # >> 27: 0..2 or 31
     "0x46 lr 0 2 0x0 0x2 0x1=0x0",                                # & 2: 0 or 2
     "0x4a r3 0 3 0x0 0x3 0x0=0x0",
@@ -907,8 +989,9 @@ POLY_O3 = [   # derived by hand: a in [-1664, 1664], lr0 = 2a + 1665 in [-1663, 
 
 def test_poly_tomsg_invariants():
     """poly_tomsg O3, fault 0x32: one path, 13 candidate points (the site and the 12
-    register-writing instructions of its slice) passed 32 times each; every invariant
-    as derived by hand (POLY_O3) and as in the README's table."""
+    register-writing instructions of its slice; all but the site also write flags,
+    so they have passive probes) passed 32 times each; every invariant as derived by
+    hand (POLY_O3) and as in the README's table."""
     need()
     rc, report, d, err = _poly(["--no-campaign"])
     assert rc == 0, err
@@ -917,6 +1000,10 @@ def test_poly_tomsg_invariants():
     got = _invariants(d)
     assert got == want, f"\n{_show(got)}\nexpected\n{_show(want)}"
     assert all(iv["tight"] for iv in d["invariants"])
+    assert [p["key"] for p in d["points"] if p["flags"]] == [k for k, _ in want][1:]
+    flags = {p["point"]: p["benign_text"] for p in d["probes"]
+             if p["kind"] == "flags" and p["check"] == "lookup"}
+    assert flags[0x36] == ["nzCv", "Nzcv"] and flags[0x42] == ["nzcv", "nzCv", "nZcv", "nZCv"]
     table = (EXAMPLES / "README.md").read_text()
     for iv in d["invariants"]:
         row = _readme_row(iv, {p["key"]: p["text"] for p in d["points"]})
@@ -959,17 +1046,16 @@ def test_poly_tomsg_campaign():
     assert max(ops) - min(ops) == 3328
 
 
-DECOMPOSE_O3 = [   # derived by hand: a in [0, Q - 1], Q = 8380417, 2 GAMMA2 = 523776
+DECOMPOSE_O3 = [   # derived by hand, and by brute force over every a in [0, Q - 1]:
+                   # Q = 8380417, 2 GAMMA2 = 523776
     "0x06 r3 0 67108800 0x0 0x3ffffc0 0x0=0x0",          # ((a + 127) >> 7) * 1025
     "0x0a r3 2097152 69205952 0x200000 0x41fffc0 0x0=0x0",  # + 2^21
     "0x0e r3 0 15 0x0 0xf 0x0=0x0",                      # a1 = bits 22-25 (16 -> 0)
-    "0x12 r2 -15345 0 0x0 0xffffffff 0x3f0=0x0 | bit 10 = bit 0",   # -1023 a1
+    "0x12 r2 -15345 0 0x0 0xfffffc01 0x3f0=0x0 | bit 10 = bit 0",   # -1023 a1
     "0x16 r1 -261887 8380416 0x0 0xffffffff 0x0=0x0 | bit 20 = bit 19; bit 21 = bit 20; "
     "bit 22 = bit 21",                                   # a - a1 * 2 GAMMA2
-    "0x1a r12 -4202496 4439807 0x0 0xffffffff 0x0=0x0 | bit 20 = bit 19; bit 21 = bit 20; "
-    "bit 22 != bit 21; r12 = 4177920 - r1",
-    "0x22 r12 -4190208 4452095 0x0 0xffffffff 0x0=0x0 | bit 20 = bit 19; bit 21 = bit 20; "
-    "bit 22 != bit 21; r12 = 4190208 - r1",              # (Q - 1) / 2 - a0
+    "0x1a r12 -4202496 4439807 0x3bc100 0xffc3deff 0x0=0x0 | r12 = 4177920 - r1",
+    "0x22 r12 -4190208 4452095 0x3bf100 0xffc40eff 0x0=0x0 | r12 = 4190208 - r1",
     "0x2a r2 0 8380417 0x0 0x7fe001 0x1ffe=0x0 | bit 13 = bit 0; bit 14 = bit 13; "
     "bit 15 = bit 14; bit 16 = bit 15; bit 17 = bit 16; bit 18 = bit 17; bit 19 = bit 18; "
     "bit 20 = bit 19; bit 21 = bit 20; bit 22 = bit 21",  # 0 or Q
