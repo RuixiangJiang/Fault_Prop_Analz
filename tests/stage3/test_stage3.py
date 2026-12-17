@@ -308,7 +308,7 @@ def test_relations_every_candidate():
     smp = [{**{r: 0 for r in OBSERVED}, "r0": 0, "r1": 0},
            {**{r: 0 for r in OBSERVED}, "r0": 0x80000000, "r1": 0x80000000}]
     iv = register_invariant(dom, 0x10, "r0", obs, smp)
-    _relations(dom, iv, obs, smp, 30000, set(), Canon(dom))
+    _relations(dom, iv, obs, smp, 30000, Canon(dom))
     assert iv.relations == [Relation("r1", -1, 0, 0)], iv.relations
     assert iv.relations[0].text("r0") == "r0 = -r1" and iv.tight
 
@@ -357,13 +357,13 @@ def test_relations_rare_values():
     assert decided and const == set(OBSERVED) - {"r0", "r1"} and q == 1   # one model
     assert {(d["r0"], d["r1"]) for d in psmp} == {(5, 0), (6, 1)}           # does both
     iv = S3.register_invariant(dom, 0x10, "r0", obs, psmp)
-    S3._relations(dom, iv, obs, psmp, 30000, set(), S3.Canon(dom), const)
+    S3._relations(dom, iv, obs, psmp, 30000, S3.Canon(dom), const)
     assert iv.relations == [S3.Relation("r1", 1, 0, 5)] and iv.relations_complete
     old = S3.MAX_PROOFS
     try:
         S3.MAX_PROOFS = 0
         iv = S3.register_invariant(dom, 0x10, "r0", obs, psmp)
-        S3._relations(dom, iv, obs, psmp, 30000, set(), S3.Canon(dom), const)
+        S3._relations(dom, iv, obs, psmp, 30000, S3.Canon(dom), const)
         assert iv.relations == [] and not iv.relations_complete
     finally:
         S3.MAX_PROOFS = old
@@ -632,6 +632,58 @@ def test_ast_id_caches_keep_their_terms():
         assert not SymExec._mentions_stack(sx, s2), i
         del b, s2
         gc.collect()
+
+
+def test_relation_checks_merge_only_equivalent():
+    """Step 4 builds a relation probe once per check, not per direction: two specs share
+    relation_check exactly when they flag the same register values. Over all bits and
+    without a shift the two directions are one check (x = y + 5 is y = x - 5, x = 7 - y
+    is y = 7 - x); with a shift they are two (the reverse is proved, or not, on its
+    own); on output-sensitive bits each direction has its own mask: on a low field
+    the equation holds mod 2^w either way, above bit 0 only (x ^ y) & m is
+    symmetric (a constant or a sign brings borrows from below). Each pair is checked
+    on edge and random values with the probes' own Python functions."""
+    need()
+    from fault_prop.stage3.step3_invariants import Invariant, Projection, Relation
+    from fault_prop.stage3.step4_probes import projected_relation_spec, specs_for
+    full = ((-(1 << 31), (1 << 31) - 1), (0, MASK))
+
+    def whole(x, rel):
+        sp, = [s for s in specs_for(Invariant(0, x, 1, *full, relations=[rel]))
+               if s.kind == "relation"]
+        return sp
+
+    def alarms(sp, a, b):                      # Z clear: the relation does not hold
+        v = {"r0": a, "r1": b}
+        return not sp.fn(*[v[r] for r in sp.reads]) & 4
+    lo8, b1 = Projection(0xFF, 0, 8), Projection(0xFF00, 8, 8)
+    pairs = [   # (spec 1, spec 2, same check)
+        (whole("r0", Relation("r1", 1, 0, 5)), whole("r1", Relation("r0", 1, 0, MASK - 4)), True),
+        (whole("r0", Relation("r1", -1, 0, 7)), whole("r1", Relation("r0", -1, 0, 7)), True),
+        (whole("r0", Relation("r1", 1, 0, 0)), whole("r1", Relation("r0", 1, 0, 0)), True),
+        (whole("r0", Relation("r1", 1, 2, 0)), whole("r1", Relation("r0", 1, 2, 0)), False),
+        (projected_relation_spec("r0", Relation("r1", 1, 0, 0), lo8),
+         projected_relation_spec("r1", Relation("r0", 1, 0, 0), lo8), True),
+        (projected_relation_spec("r0", Relation("r1", 1, 0, 0), lo8),
+         projected_relation_spec("r1", Relation("r0", 1, 0, 0), b1), False),
+        (projected_relation_spec("r0", Relation("r1", 1, 0, 0x80), lo8),    # mod 2^8
+         projected_relation_spec("r1", Relation("r0", 1, 0, MASK - 0x7F), lo8), True),
+        (projected_relation_spec("r0", Relation("r1", 1, 0, 0x80), b1),     # borrows
+         projected_relation_spec("r1", Relation("r0", 1, 0, MASK - 0x7F), b1), False),
+        (projected_relation_spec("r0", Relation("r1", -1, 0, 0), b1),
+         projected_relation_spec("r1", Relation("r0", -1, 0, 0), b1), False),
+        (projected_relation_spec("r0", Relation("r1", -1, 0, 0), lo8),
+         projected_relation_spec("r1", Relation("r0", -1, 0, 0), lo8), True),
+    ]
+    rng = random.Random(3)
+    edge = [0, 1, 0x7F, 0x80, 0xFF, 0x100, 0xFFFF, 0x7FFFFFFF, 0x80000000, MASK]
+    for s1, s2, same in pairs:
+        assert (s1.check == s2.check) == same, (s1.what, s2.what)
+        vals = [(a, b) for a in edge for b in edge] + \
+            [(rng.getrandbits(32), rng.getrandbits(32)) for _ in range(2000)]
+        vals += [(b + 5 & MASK, b) for _, b in vals[:200]] + [(7 - b & MASK, b) for _, b in vals[:200]]
+        differ = any(alarms(s1, a, b) != alarms(s2, a, b) for a, b in vals)
+        assert differ != same, (s1.what, s2.what)
 
 
 def test_count_values():
@@ -912,7 +964,8 @@ def test_probes_benign_sets_and_checks():
     rc, report, d, err = _poly(["--no-campaign", "--probe-mode", "original"])
     assert rc == 0, err
     assert d["settings"]["output_bits"] is False and len(d["probes"]) == 93
-    assert "probe mode  : original" in report and {p["family"] for p in d["probes"]} == {"both"}
+    assert "probe mode  : original" in report        # no output bits computed: every
+    assert {p["family"] for p in d["probes"]} == {"original"}   # probe is just original
     assert all(iv["projection"] is None and iv["output_mask"] == MASK for iv in d["invariants"])
     flags = {p["point"]: p["benign_text"] for p in d["probes"]
              if p["kind"] == "flags" and p["check"] == "lookup"}

@@ -160,6 +160,10 @@ For each candidate register:
   solver; a failed proof's model joins the samples and removes the candidates it
   refutes, and every proven relation is kept. Samples x = y in {0, 0x80000000} allow
   both `x = y` and `x = -y`; for x + y = 0 the first fails and the second is proved.
+  When two candidate registers of a point are related, each direction is searched
+  and proved on its own (`x = y << 2` does not give `y = x >> 2`, and on
+  output-sensitive bits the two directions check different bits); step 4 builds a
+  probe once per check.
 
 Samples are valid inputs drawn from the domain (`--samples`, default 32), evaluated
 on the terms; a sample counts for a pass only if it satisfies the pass's path
@@ -248,7 +252,8 @@ Stage 3 keeps both views as candidates (`--probe-mode`):
   outputs;
 - **combined** (default): both sets, for Stage 4 to choose from. A probe that is the
   same in both (a register all of whose bits count, a relation of such a register)
-  is built once and belongs to each set (`family` `both`). All probes together are
+  is built once and belongs to each set (`family` `both`). With `--probe-mode
+  original` no output-sensitive bit is computed, and every probe is `original`. All probes together are
   the original set's detection plus the projected set's, which is the most a probe
   set detects but not the fewest false alarms: the report and the JSON also give the
   rates of each set alone (`by_family`); choosing among them is Stage 4's.
@@ -278,7 +283,15 @@ The projected set, at a point:
   Z must be set by a test of the kept bits (`tst`, or `lsls`/`lsrs` for a field
   `tst` cannot encode). xor, not subtraction: a borrow from below must not leak into
   the kept bits. A relation of a register none of whose bits count is only in the
-  original set.
+  original set. When both registers are candidates, each direction is a relation of
+  its own register (proved on its own) and checks that register's kept bits; two
+  relation probes that flag the same register values are one probe, in the union of
+  their sets: over all bits, or on a low field (mod 2^w), and without a shift,
+  `x = c ± y` is `y = ∓c ± x`, and `(x ^ y) & m` is symmetric. On a field above bit 0
+  a sign or a constant brings borrows from below that differ between the directions,
+  and with a shift the reverse is another relation: those stay separate (r0 = r1
+  with only r0's low byte and r1's second byte reaching the output gives the whole
+  relation once and one projected relation per direction).
 - A passive probe observes only the flags that can reach the outputs (after `cmp r0,
   #0` read by `bne`: Z alone), and there is none where no flag can.
 

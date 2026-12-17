@@ -43,9 +43,12 @@ v, x, #lo ; lsl.w v, v, #lo for one up to bit 31; ubfx v, x, #lo, #w ; lsl.w v, 
 the templates on its invariant (Invariant.out); a projected value that takes every
 value gets none. A register relation x = c +- (y << k) checks x with y as the
 reference, whatever y's own bits: as is when every bit of x counts, else on the kept
-bits of x (projected_relation_spec: z into t, eor with x, test of the kept bits). A
-passive probe observes only the flags that can reach the outputs, and there is none
-where no flag can.
+bits of x (projected_relation_spec: z into t, eor with x, test of the kept bits).
+Both directions of two related candidate registers are relations of their own; two
+relation specs with the same relation_check (they flag the same register values) are
+built once, in the union of their sets. A passive probe observes only the flags that
+can reach the outputs, and there is none where no flag can. --probe-mode original
+computes no output-sensitive bit: every probe is original.
 
 A probe is built only for what the invariant does not already give through another
 probe of the same register: bounds only for a side that is not the end of the
@@ -194,6 +197,8 @@ class Spec:
     fn: Callable                   # register values (reads order) -> N:Z:C:V
     other: str | None = None
     intent: str | None = None      # the condition the template means (benign side)
+    check: tuple | None = None     # a relation's condition, the same for two specs that
+                                   # flag the same register values (relation_check)
 
     @property
     def scratch(self) -> int:
@@ -346,7 +351,8 @@ def specs_for(inv: Invariant) -> list[Spec]:
                 cmp_, g = _vs_const("{t}", c, "{u}")
                 lines = [f"add.w {{t}}, {x}, {_shifted(y, k)}"] + cmp_
                 f = (lambda a, b, k=k, g=g: g((a + (b << k)) & MASK))
-        out.append(Spec("relation", x, r.text(x), lines, "Z", (x, y), f, other=y))
+        out.append(Spec("relation", x, r.text(x), lines, "Z", (x, y), f, other=y,
+                        check=relation_check(x, r)))
     return [_via_copy(sp) for sp in out]
 
 
@@ -357,7 +363,7 @@ def _via_copy(sp: Spec) -> Spec:
         return sp
     lines = ["mov {v}, sp"] + [re.sub(r"\bsp\b", "{v}", x) for x in sp.lines]
     return Spec(sp.kind, sp.reg, sp.what, lines, sp.observe, sp.reads, sp.fn, sp.other,
-                sp.intent)
+                sp.intent, sp.check)
 
 
 def project_lines(x: str, pr: Projection) -> list[str]:
@@ -392,6 +398,23 @@ def projected_specs(inv: Invariant) -> list[Spec]:
     return [Spec(sp.kind, x, sp.what.replace("{v}", name), pre + sp.lines, sp.observe, (x,),
                  lambda v, f=sp.fn: f(pr.value(v)), None, sp.intent)
             for sp in specs_for(base)]
+
+
+def relation_check(x: str, r: Relation, mask: int = MASK) -> tuple:
+    """The condition a relation probe flags, alike for two directions that flag the
+    same register values. Without a shift, x - s y = c (s = +-1) is y - s x = -s c
+    over all bits, and also on a low field (mask 2^w - 1: the same equation mod 2^w),
+    and (x ^ y) & m = 0 is symmetric for any mask; anything else is kept as it is (with
+    a shift the reverse relation is another check, and on a field above bit 0 a sign
+    or a constant brings borrows from below that differ between the directions)."""
+    s, k, c, y = r.sign, r.shift, r.const & MASK, r.other
+    low = mask & (mask + 1) == 0                        # 2^w - 1, the whole register too
+    if k == 0 and (low or (s > 0 and c == 0)):
+        a, b = sorted((x, y), key=lambda n: (len(n), n))
+        if a != x:
+            c = -s * c & MASK
+        return (a, b, s, 0, c & mask, mask)
+    return (x, y, s, k, c, mask)
 
 
 def _add_const(r: str, c: int, tmp: str) -> list[str]:
@@ -445,7 +468,7 @@ def projected_relation_spec(x: str, r: Relation, pr: Projection) -> Spec:
         z = (c + sg * ((b << k) & MASK)) & MASK
         return (((z ^ a) & m) == 0) << 2
     return _via_copy(Spec("relation", x, f"{r.text(x)} on {pr.text(x)}", lines, "Z", (x, y),
-                          fn, other=y))
+                          fn, other=y, check=relation_check(x, r, m)))
 
 
 FAMILIES = ("original", "projected", "both")
@@ -629,10 +652,23 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
     if probe_mode not in MODES:
         raise Stage3Error(f"probe mode {probe_mode!r}: one of {', '.join(MODES)}")
     want = MODES[probe_mode]
+    cand: list[list] = []                           # [point, spec, family], in order
+    by_check: dict[tuple, list] = {}
+    SETS = {"original": {"o"}, "projected": {"p"}, "both": {"o", "p"}}
 
     def add(pt, sp, fam):
-        if fam in want:
-            raw.append((pt, sp, fam))
+        """A relation that flags the same values as one already there (the other
+        direction over all bits) is that probe, in the union of both sets."""
+        if sp.check is not None:
+            seen = by_check.get((pt.key, sp.check))
+            if seen is not None:
+                u = SETS[seen[2]] | SETS[fam]
+                seen[2] = "both" if u == {"o", "p"} else seen[2]
+                return
+        item = [pt, sp, fam]
+        cand.append(item)
+        if sp.check is not None:
+            by_check[(pt.key, sp.check)] = item
     for key, pt in points.items():
         if pt.flags and by_key.get(key):
             out = pt.flags_out
@@ -667,6 +703,10 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
                     add(pt, sp, "projected")
             for r in iv.relations:                     # the other register is the
                 add(pt, projected_relation_spec(reg, r, pr), "projected")   # reference
+    for pt, sp, fam in cand:
+        if fam in want:                  # without output bits (original mode) a probe is
+            raw.append((pt, sp, "original" if probe_mode == "original" else fam))  # no
+                                         # more than an original one
     if not raw:
         return Probes([], dropped, time.time() - t0)
     # scratch registers: dead ones after the point first

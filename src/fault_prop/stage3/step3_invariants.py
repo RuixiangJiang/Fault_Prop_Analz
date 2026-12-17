@@ -1159,7 +1159,7 @@ def _diversify(dom: Domain, obs: list[Observation], samples: list[dict], timeout
 
 
 def _relations(dom: Domain, inv: Invariant, obs: list[Observation], samples: list[dict],
-               timeout_ms: int, skip: set, canon: Canon, const: set = frozenset()) -> None:
+               timeout_ms: int, canon: Canon, const: set = frozenset()) -> None:
     """Register relations x = c +- (y << k) at the point. Every (sign, k) the samples
     allow (they fix c) is a candidate and is proved by the solver; a failed proof's
     model joins the samples and removes the candidates it refutes (samples x = y in
@@ -1167,7 +1167,10 @@ def _relations(dom: Domain, inv: Invariant, obs: list[Observation], samples: lis
     proved). Every proven relation is kept. The samples come from _diversify: a
     register they show with one value is constant (const) unless the solver could not
     decide it. relations_complete is False when the search did not
-    decide every candidate (an undecided query, or MAX_PROOFS)."""
+    decide every candidate (an undecided query, or MAX_PROOFS). Every other register
+    is a candidate y, also one whose own relation to x is proved: the reverse
+    direction is proved on its own (with a shift it need not hold, and on
+    output-sensitive bits it checks other bits; step 4 merges equal checks)."""
     x = inv.reg
     xs = [d[x] for d in samples]
     if len(set(xs)) < 2:
@@ -1176,8 +1179,10 @@ def _relations(dom: Domain, inv: Invariant, obs: list[Observation], samples: lis
         return
     proofs = 0
     for y in OBSERVED:
-        if y == x or (y, x) in skip:
-            continue
+        if y == x:                 # each direction on its own: with a shift the reverse need
+            continue               # not hold, and on output-sensitive bits the two
+                                   # directions check different bits (step 4 merges
+                                   # the checks that are the same)
         pairs = {(d[x], d[y]) for d in samples}
         if len({p[1] for p in pairs}) < 2:          # y constant: x would be constant too
             if y not in const:                       # no second value of y was found
@@ -1203,7 +1208,6 @@ def _relations(dom: Domain, inv: Invariant, obs: list[Observation], samples: lis
                 inv.queries += u.queries - n0
                 if r == z3.unsat:
                     inv.relations.append(rel)
-                    skip.add((x, y))
                 elif r == z3.sat:
                     pairs.add((m.eval(X, model_completion=True).as_long(),
                                m.eval(Y, model_completion=True).as_long()))
@@ -1241,7 +1245,6 @@ def invariants(dom: Domain, sym: SymResult, points: dict[int, Point], samples: i
             continue
         if not p.regs:                    # flags only (cmp, tst): its passive probe needs
             continue                      # no invariant and no second values
-        skip: set = set()
         psmp, const, dq, decided = _diversify(dom, obs, smp.get(p.key, []), timeout_ms,
                                               canon)
         q += dq
@@ -1250,7 +1253,7 @@ def invariants(dom: Domain, sym: SymResult, points: dict[int, Point], samples: i
                          "not finish (solver timeout); relations may be missing")
         for reg in p.regs:
             inv = register_invariant(dom, p.key, reg, obs, psmp, timeout_ms, ivs, canon)
-            _relations(dom, inv, obs, psmp, timeout_ms, skip, canon, const)
+            _relations(dom, inv, obs, psmp, timeout_ms, canon, const)
             inv.diversification_complete = decided
             inv.unknown_inputs = _unknown_vars(obs, reg, sym.unknowns)
             inv.out_mask = p.bits(reg)
