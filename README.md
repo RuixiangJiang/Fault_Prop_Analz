@@ -52,6 +52,8 @@ src/fault_prop/            the package
         step5_concrete.py  Unicorn runs, fault injection, registers at the probe points
         step6_campaign.py  fault campaign per model: effects, detecting probes, TPR, FPR
         step7_report.py    report, JSON (detection matrix for Stage 4)
+        faults.py          fault models and values, runs and rates (no Unicorn)
+        plan.py            the campaign's plan: inputs, executions, size (no Unicorn)
         cli.py             python -m fault_prop.stage3
         README.md          what Stage 3 does, soundness, input, output, limitations
 tests/

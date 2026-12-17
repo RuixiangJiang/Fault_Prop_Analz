@@ -651,13 +651,13 @@ def test_memory_data_destinations():
     takes it to (sp included); Stage 3's slice is seeded with exactly the registers
     the campaign's fault values reach; a word that goes to pc is not faulted
     (control-flow corruption is not supported), and a load whose every word goes to
-    pc is refused by the campaign and has no slice."""
-    need(concrete=True)
+    pc is refused by the campaign and has no slice. (faults.py: no Unicorn needed.)"""
+    need()
     from fault_prop.stage1.step1_listing import load_listing
     from fault_prop.stage1.step2_lift import lift
     from fault_prop.stage3.step1_load import Stage3Error
     from fault_prop.stage3.step3_invariants import load_destinations, slice_seed
-    from fault_prop.stage3.step6_campaign import fault_values
+    from fault_prop.stage3.faults import fault_values
     src = ("pop {r4, pc}\npop {pc}\nldr.w pc, [r0]\nldr.w sp, [r0]\nldr.w r0, [r1], #4\n"
            "ldrd r0, r1, [r2]\nldrb r0, [r1]\npop {r4, r5, lr}\nldmia r0!, {r1, r2}\n")
     Ls = lift(load_listing(src, 0x08000000))
@@ -1209,6 +1209,46 @@ def test_duplicate_fault_registers_and_models():
         assert rc == 2 and err_ in err, (args, rc, err)
 
 
+def test_unicorn_tests_declared():
+    """A test that imports what needs Unicorn (step5_concrete, step6_campaign), or calls
+    a helper that does, declares it with need(concrete=True), so that without Unicorn
+    it is skipped instead of failing with ModuleNotFoundError; the campaign's plan
+    (plan.py) and fault definitions (faults.py) need no Unicorn."""
+    import ast
+    tree = ast.parse(Path(__file__).read_text())
+    heavy = ("step5_concrete", "step6_campaign")
+
+    def imports(fn):
+        return any(isinstance(n, ast.ImportFrom) and n.module and n.module.endswith(heavy)
+                   or isinstance(n, ast.Import) and any(a.name.endswith(heavy) for a in n.names)
+                   for n in ast.walk(fn))
+
+    def calls(fn, names):
+        return any(isinstance(n, ast.Call) and getattr(n.func, "id", None) in names
+                   for n in ast.walk(fn))
+
+    def concrete(fn):
+        return any(isinstance(n, ast.Call) and getattr(n.func, "id", None) == "need" and
+                   (any(k.arg == "concrete" and getattr(k.value, "value", False) is True
+                        for k in n.keywords) or
+                    any(getattr(a, "value", None) is True for a in n.args))
+                   for n in ast.walk(fn))
+    fns = [f for f in tree.body if isinstance(f, ast.FunctionDef)]
+    helpers = {f.name for f in fns if not f.name.startswith("test_") and imports(f)}
+    bad = [f.name for f in fns if f.name.startswith("test_")
+           and (imports(f) or calls(f, helpers)) and not concrete(f)]
+    assert not bad, bad
+    import subprocess
+    import fault_prop
+    src = os.path.dirname(os.path.dirname(fault_prop.__file__))
+    code = ("import sys; sys.modules['unicorn'] = None\n"
+            "import fault_prop.stage3.plan, fault_prop.stage3.faults")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                       env=dict(os.environ, PYTHONPATH=src + os.pathsep +
+                                os.environ.get("PYTHONPATH", "")))
+    assert r.returncode == 0, r.stderr
+
+
 def test_sweep_plan():
     """Swept inputs are (execution, value) pairs, and a value is never tied to one
     execution. Values [0, 7] with K = 4 and 8 inputs: every value once, every
@@ -1218,7 +1258,7 @@ def test_sweep_plan():
     executions 0 and 1). 3329 values, 32 executions, 4096 inputs: every value, every
     execution 128 times, distinct pairs."""
     need()
-    from fault_prop.stage3.step6_campaign import sweep_coverage, sweep_plan
+    from fault_prop.stage3.plan import sweep_coverage, sweep_plan
     plan = sweep_plan(list(range(8)), 8, 4, 8, random.Random(1))
     cv = sweep_coverage(plan, 8, 4)
     assert (cv["mode"], cv["values_covered"], cv["per_execution_min"],
@@ -1268,7 +1308,7 @@ def test_campaign_memory_bounds():
     change."""
     need(concrete=True)
     import fault_prop.stage3.step1_load as S1
-    import fault_prop.stage3.step6_campaign as S6
+    import fault_prop.stage3.plan as S6
     import fault_prop.stage3.step7_report as S7
     s = SNIPPETS["effects"]
     rc2, _, s2, _ = pipeline(s.path, s.stage1)
@@ -1305,7 +1345,7 @@ def test_random_campaign_executions():
     or 3 times), the executions only the long runs reach are taken whenever such a run
     comes; coverage counts every observed execution, a never faulted one as 0."""
     need(concrete=True)
-    from fault_prop.stage3.step6_campaign import pick_execution, random_coverage
+    from fault_prop.stage3.plan import pick_execution, random_coverage
     s = SNIPPETS["random_executions"]
     rc2, _, s2, _ = pipeline(s.path, s.stage1)
     rc, _, d, err = stage3(s2, s.domain, ["--inputs", "64"])
@@ -1323,6 +1363,12 @@ def test_random_campaign_executions():
     assert random_coverage({0: 2, 5: 1}, 8) == {
         "mode": "random", "executions_observed": 8, "executions_covered": 2,
         "per_execution_min": 0, "per_execution_max": 2}
+    import fault_prop.stage3.cli as C                     # a built campaign is frozen
+    with tempfile.TemporaryDirectory() as tmp:
+        p2 = os.path.join(tmp, "s2.json")
+        json.dump(s2, open(p2, "w"))
+        r = C.analyse(p2, s.domain, inputs=8)
+    assert r.campaigns and all(isinstance(x.runs, tuple) for x in r.campaigns)
 
 
 def test_campaign_size_limit():
@@ -1332,7 +1378,7 @@ def test_campaign_size_limit():
     execution): with the limits lowered, --inputs all and --inputs 8 are refused the
     same way, and 5 inputs x 34 fault values exceed 100 runs."""
     need(concrete=True)
-    import fault_prop.stage3.step6_campaign as S6
+    import fault_prop.stage3.plan as S6
     s = SNIPPETS["entry_option"]
     rc2, _, s2, _ = pipeline(s.path, s.stage1)
     base = ["--entry", "0x08000004", "--fault-models", "reg-writeback"]
@@ -1462,7 +1508,7 @@ def test_fault_models_refused():
     """A model that does not apply to the instruction is refused with the reason;
     models Stage 3 does not implement and unknown names are refused by name."""
     need(concrete=True)
-    from fault_prop.stage3.step6_campaign import check_model, fault_values
+    from fault_prop.stage3.faults import check_model, fault_values
     S2, lifted, _, _ = _program("memory_fault")
     L = {x.insn.addr: x for x in lifted}
     ldr, adds, st, bx = (L[a] for a in (0x08000000, 0x08000002, 0x08000004, 0x08000006))
@@ -1504,8 +1550,7 @@ def test_campaign_rates():
     probes together and per probe as if it were the only check; a detection without
     an activated fault is counted (it is an error)."""
     need()
-    from fault_prop.stage3.step5_concrete import Fault
-    from fault_prop.stage3.step6_campaign import Campaign, FaultRun
+    from fault_prop.stage3.faults import Campaign, Fault, FaultRun
     c = Campaign(0x10, "adds r0, #1", "reg-writeback", "x", ["r0"],
                  [Fault("reg-writeback", "r0", "flip", 1)], 1, "test")
     rows = [(True, True, True, "output-corrupt", [1]),               # TP
@@ -1533,6 +1578,46 @@ def test_campaign_rates():
     assert sm["detected_not_activated"] == 0
     c.runs.append(FaultRun(9, 0, None, 0, True, True, False, "ineffective", [1]))
     assert c.summary()["detected_not_activated"] == 1
+
+
+def test_summary_never_stale():
+    """The review's case: one output-corrupt run that probe 1 detects (TPR 100 %);
+    with the detection taken away the summary says 0 %, not the kept 100 %. While
+    the runs are a list nothing is kept; once frozen (campaign() freezes them) they
+    are a tuple of tuples, which nothing changes in place, and a new tuple is a new
+    summary. Every call returns a copy. rates(probes) evaluates any probe set
+    without a cache (for Stage 4) and agrees with the summary."""
+    need()
+    from fault_prop.stage3.faults import Campaign, Fault, FaultRun
+    c = Campaign(0x10, "adds r0, #1", "reg-writeback", "x", ["r0"],
+                 [Fault("reg-writeback", "r0", "flip", 1)], 1, "test")
+    c.probe_ids = [1, 2]
+    c.runs = [FaultRun(0, 0, None, 0, True, True, True, "output-corrupt", (1,))]
+    assert c.summary()["tpr"] == 1.0
+    c.runs[0] = c.runs[0]._replace(detected_by=())
+    assert c.summary()["tpr"] == 0.0                      # used to stay 1.0
+    sm = c.summary()
+    sm["tpr"], sm["per_probe"][1]["tp"] = 7, 99           # the caller's copy only
+    assert c.summary()["tpr"] == 0.0 and c.summary()["per_probe"][1]["tp"] == 0
+    c.runs = [FaultRun(0, 0, None, 0, True, True, True, "output-corrupt", (1,)),
+              FaultRun(1, 0, None, 0, True, True, True, "ineffective", (2,))]
+    c.freeze()
+    assert isinstance(c.runs, tuple) and c.summary()["tpr"] == 1.0
+    try:
+        c.runs[0] = c.runs[0]._replace(detected_by=())
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("a frozen run was replaced")
+    c.runs = (c.runs[0]._replace(detected_by=()), c.runs[1])
+    assert c.summary()["tpr"] == 0.0                      # a new tuple, a new summary
+    c.golden_runs = 5
+    assert c.summary()["inputs"] == 5                     # so are new counters
+    assert c.rates({1, 2}) == {k: c.summary()[k] for k in
+                               ("tp", "fn", "fp", "tn", "tpr", "fpr", "precision", "accuracy")}
+    r2 = c.rates({2})
+    assert (r2["tp"], r2["fp"]) == (0, 1) and \
+        {k: v for k, v in c.summary()["per_probe"][2].items() if k != "unique_tp"} == r2
 
 
 def test_refuses_unverified_stage2():

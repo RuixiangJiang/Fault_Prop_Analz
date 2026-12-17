@@ -32,6 +32,7 @@ matrix and the cost data of every probe.
 | 6 | `step6_campaign` | fault campaign per fault model: golden run, faulty runs; reached, injected, activated; effect class; detecting probes; rates |
 | 7 | `step7_report` | report and JSON |
 | - | `faults` | the fault models, their validation and fault values, and the campaign's result types; needs no Unicorn, so the analysis alone (`--no-campaign`) runs without it, and the fault models are checked in both modes |
+| - | `plan` | the campaign's plan and its coverage: the (execution, value) pairs of a sweep, the execution a random input faults, the size limits; pure functions, no Unicorn |
 
 ### Candidate points
 
@@ -388,6 +389,15 @@ matches Stage 1's: `data` → `reg-writeback`, `skip` → `skip`, `regs` → `re
   runs and fails if there are any. The invariants stay those of fault-free runs: a
   faulty run with the right output does not widen them, since the same values can
   occur in runs whose output is wrong.
+- **A built campaign does not change.** `campaign()` freezes each campaign: its runs
+  become a tuple of `FaultRun` (themselves tuples), so no run can be replaced or
+  changed in place. `summary()` is kept only for frozen runs, together with that
+  very tuple and the counters it was computed from (a new tuple or a changed counter
+  is a new summary; `invalidate()` drops it), and each call returns a copy. Runs held
+  in a list are summed up again at every call. Stage 4 evaluates a candidate probe
+  set with `rates(probes)` (or `faults.detection_rates(runs, probes)`): TP, FN, FP,
+  TN and the rates if only those probes were inserted, computed from the runs each
+  time; with every probe it equals the summary, with one probe its `per_probe` row.
 
 ### IT blocks in the concrete runs
 

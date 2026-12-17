@@ -3,10 +3,13 @@ faults that does not run code, so the analysis (--no-campaign) needs no Unicorn.
 
 check_model / fault_values validate a model at an instruction (also without a
 campaign); Fault is one fault value; FaultRun and Campaign hold a campaign's runs and
-rates (step 6 fills them, step 7 reports them).
+rates (step 6 fills them, step 7 reports them). A built campaign is frozen: its runs
+are a tuple, and its summary is kept only for that tuple and returned as a copy.
+detection_rates (Campaign.rates) gives the rates of any probe set, for Stage 4.
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -177,6 +180,28 @@ def fault_values(L: Lifted, model: str, regs: tuple[str, ...] = ()) -> tuple[lis
     raise AssertionError(model)
 
 
+def detection_rates(runs, probes) -> dict:
+    """TP FN FP TN, TPR, FPR, precision and accuracy over the reached runs, a run
+    counting as detected when one of `probes` (probe ids) flags it."""
+    probes = set(probes)
+    P = N = tp = fp = 0
+    for r in runs:
+        if not r.reached:
+            continue
+        bad = r.effect in FAULTY
+        det = not probes.isdisjoint(r.detected_by)
+        P += bad
+        N += not bad
+        tp += det and bad
+        fp += det and not bad
+
+    def rate(a, b):
+        return a / b if b else None
+    return {"tp": tp, "fn": P - tp, "fp": fp, "tn": N - fp, "tpr": rate(tp, P),
+            "fpr": rate(fp, N), "precision": rate(tp, tp + fp),
+            "accuracy": rate(tp + N - fp, P + N)}
+
+
 class FaultRun(NamedTuple):
     """One faulty run (a tuple: a campaign may hold millions of them)."""
     t: int                         # input number
@@ -206,7 +231,7 @@ class Campaign:
     executions: int                # executions of the site per run (0: varies)
     sweep: str                     # how inputs were chosen
     anchor: int | None = None      # IT instruction the runs stop at (site in an IT block)
-    runs: list[FaultRun] = field(default_factory=list)
+    runs: list[FaultRun] = field(default_factory=list)   # a tuple once frozen
     golden_runs: int = 0           # inputs the faults are injected in (they run the site)
     site_not_run: int = 0          # inputs whose run never executes the site: fault-free
                                    # runs, checked like the others, not faulted
@@ -227,13 +252,33 @@ class Campaign:
     def name(self) -> str:
         return MODELS[self.model]
 
+    def freeze(self) -> None:
+        """The campaign is built: its runs become a tuple of tuples (FaultRun), so no
+        run can be replaced or changed in place, and the summary can be kept."""
+        self.runs = tuple(self.runs)
+        self._summary = None
+
+    def invalidate(self) -> None:
+        """Forget the kept summary (after changing the campaign's counters or runs)."""
+        self._summary = None
+
+    def rates(self, probes) -> dict:
+        """TP FN FP TN and rates over the reached runs if only the probes in `probes`
+        were inserted: a run is detected when one of them flags it. Computed from the
+        runs each time (for Stage 4's candidate probe sets); nothing is kept."""
+        return detection_rates(self.runs, probes)
+
     def summary(self) -> dict:
         """Counts and rates, in one pass over the runs (no copies of them: a campaign
-        may hold millions); kept until the runs change."""
-        key = (id(self.runs), len(self.runs), self.golden_runs, self.site_not_run,
-               self.golden_checked, self.golden_flagged_runs, len(self.probe_ids))
-        if self._summary is not None and self._summary[0] == key:
-            return self._summary[1]
+        may hold millions). Kept only for frozen runs (a tuple, which nothing can
+        change in place; the kept result holds that very tuple and the counters it
+        was made from), and every call returns a copy, so a caller's changes never
+        reach a later call."""
+        key = (self.golden_runs, self.site_not_run, self.golden_checked,
+               self.golden_flagged_runs, tuple(self.probe_ids), tuple(self.faults))
+        if (isinstance(self.runs, tuple) and self._summary is not None
+                and self._summary[0] is self.runs and self._summary[1] == key):
+            return copy.deepcopy(self._summary[2])
         nf = len(self.faults)
         f_runs, f_act, f_faulty, f_tp, f_fp = ([0] * nf for _ in range(5))
         p_tp: dict[int, int] = {}
@@ -293,5 +338,6 @@ class Campaign:
                "faulty": P, "correct_output": N, **matrix(tp, fp),
                "detected_not_activated": dna,
                "effects": effects, "per_fault": per_fault, "per_probe": per_probe}
-        self._summary = (key, out)
-        return out
+        if isinstance(self.runs, tuple):
+            self._summary = (self.runs, key, out)
+        return copy.deepcopy(out)
