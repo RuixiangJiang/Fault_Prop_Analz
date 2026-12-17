@@ -372,6 +372,8 @@ class Probe:
     writes_flags: list[str] = field(default_factory=list)
     live_flags: list[str] = field(default_factory=list)  # overwritten and live after the point
     executions: int = 0            # passes of the point over all paths
+    possible_complete: bool = True     # 'possible' was enumerated to the end; else it
+                                       # is every observed value (an over-approximation)
 
     @property
     def mask(self) -> int:
@@ -571,9 +573,14 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
                                   f"{sp.fn(*vals) & mask:#x} != P-code {want:#x} for "
                                   f"{dict(zip(sp.reads, map(hex, vals)))} (template error)")
         # what the last instruction can show at all
+        possible_ok = True
         if lifted:
-            possible, _ = _enumerate(z3.Solver(), F, mask)
+            ps = z3.Solver()
+            ps.set("timeout", timeout_ms)
+            possible, possible_ok = _enumerate(ps, F, mask)
             q += len(possible) + 1
+            if not possible_ok:                  # not finished: every observed value, so
+                possible = {v & mask for v in range(16)}  # the branch choice stays sound
         else:
             possible = set(range(16))
         # benign set over the union of the point's passes
@@ -606,7 +613,7 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
         br = _branch(benign, possible, sp.observe)
         probes.append(Probe(0, pt.key, sp.kind, sp.reg, sp.other, sp.what, lines, sp.observe,
                             sp.reads, sp.fn, benign, possible, br, size, pick, ok, writes,
-                            live, pt.executions))
+                            live, pt.executions, possible_ok))
         if br is None:                         # also the branch-only form, if one is sound
             cc = _sound_branch(benign, possible, sp.observe, sp.intent)
             if cc is not None:
@@ -614,7 +621,7 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
                 probes.append(Probe(0, pt.key, sp.kind, sp.reg, sp.other,
                                     f"{sp.what} (b{INVERSE[cc]} form)", lines, sp.observe,
                                     sp.reads, sp.fn, H, possible, INVERSE[cc], size, pick, ok,
-                                    writes, live, pt.executions))
+                                    writes, live, pt.executions, possible_ok))
     for i, p in enumerate(probes):
         p.pid = i + 1
     return Probes(probes, dropped, time.time() - t0, q)

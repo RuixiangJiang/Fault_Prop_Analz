@@ -13,6 +13,7 @@ import argparse
 import sys
 
 from ..stage1.step2_lift import lift
+from .faults import check_model, default_models, fault_values
 from .step1_load import Stage3Error, load_domain, load_stage2
 from .step2_symexec import SymExec
 from .step3_invariants import TIMEOUT_MS, candidate_points, invariants
@@ -38,14 +39,12 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
         notes.append("the program has other entry points (" + ", ".join(f"{a:#x}" for a in others)
                      + "); Stage 3 analyses the function at " + f"{entry:#x} with this domain")
     sites = {f["addr"] for f in s2.faults} if campaign else set()
-    if campaign:                                  # refuse unsupported models up front
-        from .step6_campaign import check_model, default_models, fault_values
-        by_addr = {L.insn.addr: L for L in lifted}
-        for f in s2.faults:
-            for mod in models or default_models(f):
-                check_model(mod)
-                fault_values(by_addr[f["addr"]], mod,
-                             tuple(fault_regs) or tuple(f.get("seed_regs", ())))
+    by_addr = {L.insn.addr: L for L in lifted}    # refuse unsupported models up front,
+    for f in s2.faults:                           # with or without the campaign
+        for mod in models or default_models(f):
+            check_model(mod)
+            fault_values(by_addr[f["addr"]], mod,
+                         tuple(fault_regs) or tuple(f.get("seed_regs", ())))
     points, unobserved, pnotes = candidate_points(                          # step 3a
         s2, lifted, dom, (lambda f: models) if models else None, tuple(fault_regs), entry)
     notes += pnotes

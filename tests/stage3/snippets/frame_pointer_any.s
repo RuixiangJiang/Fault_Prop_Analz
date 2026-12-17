@@ -1,5 +1,6 @@
 @ r0 = sp + r1 with r1 any value: some r1 makes r0 point into the frame, so Stage 3 stops (the address is not base + constant)
 @ stage1: --fault 0x08000012 --noalias
+@ stage3: --fault-models flag
 @ domain: {"objects": {}, "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 16}
 @ error: r0 can point into the caller's stack frame
 

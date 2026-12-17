@@ -14,8 +14,9 @@ JSON (--json)
                   [i, j, equal], register relations (x = const + sign * (other <<
                   shift)), values (how many 32-bit values the intervals and known
                   bits allow), free bits (log2 of that), slack (32 - free bits), tight
-                  (no solver timeout widened it), relations_complete (every relation
-                  candidate decided), unknown_inputs (it depends on an external
+                  (bounds and bits complete), bounds_complete, bits_complete,
+                  relations_complete, diversification_complete (each search
+                  finished), unknown_inputs (it depends on an external
                   call's result or an unknown load)
     probes        per probe: id, point, kind (kind "flags": the program's own N:Z:C:V
                   after the point, no instruction), register(s), the invariant it
@@ -33,7 +34,9 @@ JSON (--json)
                   instruction), faults
     symbolic      paths, instructions, passes, branch queries, notes, path ends
     campaigns     one per fault site and fault model: site, model, model name,
-                  targets, fault values, how inputs were chosen, summary (counts,
+                  targets, fault values, how inputs were chosen, golden runs checked
+                  and flagged (golden_flagged_runs: each flagged run once), summary
+                  (counts,
                   TP FN FP TN, TPR, FPR, precision, accuracy for all probes
                   together, effects, per fault value, per probe - every probe, also
                   one that flags no run: the same matrix and rates, unique TP), runs [[t, k, operand, fault value index,
@@ -44,8 +47,10 @@ JSON (--json)
     golden_flagged  probes some fault-free run flagged (must be empty)
     ok            nothing is wrong (no fault-free run flagged, no detection without
                   an activated fault)
-    analysis_complete, incomplete   whether the solver decided every query, else the
-                  parts it did not (what is kept is sound; ok may still be true)
+    analysis_complete, completeness, incomplete   whether every solver search
+                  finished (bounds, bits, relations, diversification, possible
+                  flags, benign flags), else the parts that did not (what is kept is
+                  sound; ok may still be true)
     notes         the analysis notes
 """
 from __future__ import annotations
@@ -57,7 +62,7 @@ from .step1_load import Domain, Stage2Input
 from .step2_symexec import SymResult
 from .step3_invariants import Invariants, Point, Unobserved
 from .step4_probes import Probes, flags_text
-from .step6_campaign import EFFECTS, FAULTY, Campaign
+from .faults import EFFECTS, FAULTY, Campaign
 
 
 @dataclass
@@ -92,16 +97,38 @@ class Stage3Result:
             not c.summary()["detected_not_activated"] for c in self.campaigns)
 
     @property
+    def completeness(self) -> dict[str, bool]:
+        """Every kind of solver search, and whether all of it was decided (no query
+        'unknown', no limit reached)."""
+        ivs = list(self.invariants.by_reg.values())
+        return {
+            "bounds": all(iv.bounds_complete for iv in ivs),
+            "bits": all(iv.bits_complete for iv in ivs),
+            "relations": all(iv.relations_complete for iv in ivs),
+            "diversification": all(iv.diversification_complete for iv in ivs),
+            "possible_flags": all(p.possible_complete for p in self.probes.probes),
+            "benign_flags": not any("could not finish" in why
+                                    for _, _, why in self.probes.dropped)}
+
+    @property
     def incomplete(self) -> list[str]:
         """The parts of the search the solver did not finish (a query timed out, the
         relation proof limit): what is kept is sound, but an invariant may be wider,
-        a relation or a probe missing."""
+        a relation or a probe missing, a branch form less exact."""
         out = []
         for (k, reg), iv in self.invariants.by_reg.items():
-            if not iv.tight:
-                out.append(f"{k:#x} {reg}: invariant not tight (a solver query timed out)")
+            if not iv.bounds_complete:
+                out.append(f"{k:#x} {reg}: interval not tight (a solver query timed out)")
+            if not iv.bits_complete:
+                out.append(f"{k:#x} {reg}: known bits or bit relations not all decided")
             if not iv.relations_complete:
                 out.append(f"{k:#x} {reg}: register-relation search not finished")
+            if not iv.diversification_complete:
+                out.append(f"{k:#x} {reg}: search for second register values not finished")
+        for p in self.probes.probes:
+            if not p.possible_complete:
+                out.append(f"{p.key:#x} {p.what}: possible flags not enumerated to the end "
+                           "(taken as every value)")
         for key, what, why in self.probes.dropped:
             if "could not finish" in why:
                 out.append(f"{key:#x} {what}: benign set not finished, probe dropped")
@@ -109,7 +136,7 @@ class Stage3Result:
 
     @property
     def analysis_complete(self) -> bool:
-        return not self.incomplete
+        return all(self.completeness.values())
 
 
 def _pct(x) -> str:
@@ -172,7 +199,8 @@ def print_report(r: Stage3Result) -> None:
         rel = [f"bit {i} {'=' if eq else '!='} bit {j}" for i, j, eq in iv.bit_relations]
         rel += [x.text(reg) for x in iv.relations]
         tag = ("" if iv.tight else "  (not tight)") + \
-            ("" if iv.relations_complete else "  (relation search not finished)")
+            ("" if iv.relations_complete else "  (relation search not finished)") + \
+            ("" if iv.diversification_complete else "  (second values not searched to the end)")
         print(f"  {key:#010x}  {r.points[key].text:<{w}}  {reg:<3} {iv.executions:>5}  "
               f"{_ival(iv.signed, False):<26} {_ival(iv.unsigned, True):<26} {_known(iv):<12} "
               f"{iv.free_bits:>5.1f}  {'; '.join(rel) or '-'}{tag}")
@@ -215,7 +243,7 @@ def print_report(r: Stage3Result) -> None:
               f"{c.golden_runs} inputs")
         print(f"  runs        : {sm['runs']}; reached {sm['attempted']}, injected "
               f"{sm['injected']}, activated {sm['activated']}; fault-free runs checked "
-              f"{c.golden_checked}, a probe flagged: {sum(c.golden_violated.values())}")
+              f"{c.golden_checked}, flagged by a probe: {c.golden_flagged_runs}")
         for t_, pid, key in c.golden_outside[:10]:
             print(f"      input {t_}: probe {pid} at {key:#x} flagged the fault-free run")
         print(f"  outcome     : {sm['faulty']} faulty (output wrong or not delivered), "
@@ -267,7 +295,9 @@ def to_json(path: str, r: Stage3Result) -> None:
                             "const": x.const, "text": x.text(reg)} for x in iv.relations],
              "values": iv.values, "free_bits": round(iv.free_bits, 3),
              "slack": round(iv.slack, 3), "tight": iv.tight,
+             "bounds_complete": iv.bounds_complete, "bits_complete": iv.bits_complete,
              "relations_complete": iv.relations_complete,
+             "diversification_complete": iv.diversification_complete,
              "unknown_inputs": iv.unknown_inputs, "samples": iv.samples}
             for (k, reg), iv in r.invariants.by_reg.items()]
     probes = [{"id": p.pid, "point": p.key, "kind": p.kind, "reg": p.reg, "other": p.other,
@@ -278,7 +308,8 @@ def to_json(path: str, r: Stage3Result) -> None:
                "check": check_text(p), "bytes": p.size, "instructions": len(p.lines),
                "scratch": p.scratch, "scratch_free": p.scratch_free,
                "writes_flags": p.writes_flags, "live_flags": p.live_flags,
-               "executions": p.executions} for p in r.probes.probes]
+               "executions": p.executions, "possible_complete": p.possible_complete}
+              for p in r.probes.probes]
     camps = []
     for c in r.campaigns:
         sm = c.summary()
@@ -289,6 +320,7 @@ def to_json(path: str, r: Stage3Result) -> None:
             "faults": [f.label() for f in c.faults], "executions": c.executions,
             "inputs": c.sweep, "golden_runs": c.golden_runs,
             "golden_checked": c.golden_checked, "inputs_without_site": c.site_not_run,
+            "golden_flagged_runs": c.golden_flagged_runs,
             "golden_outside": [list(x) for x in c.golden_outside],
             "golden_violated": {str(a): n for a, n in c.golden_violated.items()},
             "summary": sm,
@@ -331,6 +363,7 @@ def to_json(path: str, r: Stage3Result) -> None:
         "golden_flagged": sorted(r.golden_flagged),
         "ok": r.ok,
         "analysis_complete": r.analysis_complete,
+        "completeness": r.completeness,
         "incomplete": r.incomplete,
         "notes": r.notes,
     }

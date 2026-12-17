@@ -369,6 +369,113 @@ def test_relations_rare_values():
         S3.MAX_PROOFS = old
 
 
+def test_golden_flagged_runs_counted_once():
+    """A fault-free run that several probes flag is one flagged run: with every probe
+    made to fire on every record, each of the 20 golden runs is flagged once
+    (golden_flagged_runs = 20, also in the report), while the per-probe counts add up
+    to more; the result is not ok."""
+    need(concrete=True)
+    import fault_prop.stage3.step4_probes as S4
+    s = SNIPPETS["exit_liveness"]
+    rc2, _, s2, _ = pipeline(s.path, s.stage1)
+    detect = S4.Evaluator.detect
+    try:
+        S4.Evaluator.detect = lambda self, key, vals: tuple(
+            pid for pid, *_ in self.compiled.get(key, ()))
+        rc, report, d, err = stage3(s2, s.domain, ["--inputs", "20"])
+    finally:
+        S4.Evaluator.detect = detect
+    assert rc == 1 and not d["ok"], err
+    c = d["campaigns"][0]
+    assert c["golden_checked"] == c["golden_flagged_runs"] == 20
+    assert sum(c["golden_violated"].values()) > 20 and len(c["golden_violated"]) > 1
+    assert "fault-free runs checked 20, flagged by a probe: 20" in report
+
+
+def test_analysis_without_unicorn():
+    """The analysis (--no-campaign) imports nothing that needs Unicorn: the fault
+    definitions and their validation live in faults.py. Fault models are validated
+    in both modes: computation at pop {r4, pc} is refused also without a campaign."""
+    need()
+    import subprocess
+    import fault_prop
+    src = os.path.dirname(os.path.dirname(fault_prop.__file__))
+    s = SNIPPETS["memory_pop"]
+    rc2, _, s2, _ = pipeline(s.path, s.stage1)
+    assert rc2 == 0
+    code = ("import sys; sys.modules['unicorn'] = None\n"
+            "from fault_prop.stage3 import cli\nsys.exit(cli.main(sys.argv[1:]))")
+    env = dict(os.environ, PYTHONPATH=src + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    with tempfile.TemporaryDirectory() as tmp:
+        p2, pd, p3 = (os.path.join(tmp, x) for x in ("s2.json", "domain.json", "s3.json"))
+        json.dump(s2, open(p2, "w"))
+        json.dump(s.domain, open(pd, "w"))
+        run = lambda *a: subprocess.run([sys.executable, "-c", code, p2, "--domain", pd,  # noqa: E731
+                                         "--json", p3, *a], env=env, capture_output=True,
+                                        text=True, timeout=600)
+        r = run("--no-campaign")
+        assert r.returncode == 0 and json.load(open(p3))["campaigns"] == [], r.stderr
+        r = run("--no-campaign", "--fault-models", "computation")
+        assert r.returncode == 2 and "a memory access is not a computation" in r.stderr, \
+            (r.returncode, r.stderr)
+        r = run()
+        assert r.returncode == 2 and "unicorn" in r.stderr, (r.returncode, r.stderr)
+
+
+def test_completeness_propagated():
+    """Every solver search reports whether it finished, and analysis_complete is the
+    conjunction (bounds, bits, relations, diversification, possible flags, benign
+    flags). An unfinished search for second register values, and an unfinished
+    enumeration of what a probe's last instruction can show (taken as every observed
+    value, so the branch choice stays sound), each make the analysis not complete
+    while ok stays true; the campaign still flags no fault-free run."""
+    need(concrete=True)
+    import fault_prop.stage3.step3_invariants as S3
+    import fault_prop.stage3.step4_probes as S4
+    s = SNIPPETS["exit_liveness"]
+    rc2, _, s2, _ = pipeline(s.path, s.stage1)
+    rc, _, d, err = stage3(s2, s.domain, ["--no-campaign"])
+    assert rc == 0 and d["analysis_complete"] and all(d["completeness"].values()), err
+    div, enum = S3._diversify, S4._enumerate
+    try:
+        S3._diversify = lambda *a: div(*a)[:3] + (False,)
+        rc, _, d, err = stage3(s2, s.domain, ["--no-campaign"])
+        assert rc == 0 and d["ok"] and not d["analysis_complete"], err
+        assert [k for k, v in d["completeness"].items() if not v] == ["diversification"]
+        assert all(not iv["diversification_complete"] for iv in d["invariants"])
+        S3._diversify = div
+        S4._enumerate = lambda sv, F, m: (set(), False) if not sv.assertions() else enum(sv, F, m)
+        rc, _, d, err = stage3(s2, s.domain, ["--inputs", "20"])
+        assert rc == 0 and d["ok"] and not d["golden_flagged"], err
+        assert [k for k, v in d["completeness"].items() if not v] == ["possible_flags"]
+        active = [p for p in d["probes"] if p["kind"] != "flags"]
+        assert active and all(not p["possible_complete"] and len(p["possible"]) ==
+                              1 << sum(1 for f in "NZCV" if f in p["observe"]) for p in active)
+    finally:
+        S3._diversify, S4._enumerate = div, enum
+
+
+def test_diversify_without_samples():
+    """With no sample at the point, a first model of the union is taken before any
+    register is compared, and then every register gets its own search for a second
+    value: r0 (an element in [0, 3]) is found to vary, r1 = 7 and the zero registers
+    are constant (constant terms need no query)."""
+    need()
+    import z3
+    import fault_prop.stage3.step3_invariants as S3
+    from fault_prop.stage3.step2_symexec import OBSERVED, Observation
+    dom = load_domain({"objects": {"a": {"size": 1, "elements": {"type": "uint8",
+                                                                  "range": [0, 3]}}},
+                       "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0},
+                      (0x08000000, 0x08000100))
+    regs = {r: z3.BitVecVal(0, 32) for r in OBSERVED}
+    regs["r0"], regs["r1"] = z3.ZeroExt(24, dom.elems["a"][0]), z3.BitVecVal(7, 32)
+    obs = [Observation(0x10, 0, regs, [])]
+    smp, const, q, decided = S3._diversify(dom, obs, [], 30000, S3.Canon(dom))
+    assert decided and q == 2                       # the first model, then r0's second value
+    assert len({d["r0"] for d in smp}) == 2 and const == set(OBSERVED) - {"r0"}
+
+
 def test_analysis_complete():
     """ok says nothing is wrong; analysis_complete says the solver decided every query.
     A search cut short (here the relation proof limit set to 0, on exit_liveness.s
@@ -1027,6 +1134,31 @@ def test_one_budget_per_run():
         r = mm.run(uc, 0x08000004, fault=Fault("none"), fault_site=0x08000004,
                    budget=mm.max_steps - pre.steps)
         assert r.status == want, (steps, r.status)
+
+
+def test_budget_boundary():
+    """An instruction the step budget stops before it runs is neither observed nor
+    faulted; what completed before it is kept. effects.s: movs, adds, then subs r3
+    (a point) at 0x08000004. With a budget of 2 the subs never runs: no record of its
+    point, the fault at it not reached, the run hangs. With 3 the subs completes and
+    its record (r3 = 3) is kept, though the bne after it is stopped."""
+    need(concrete=True)
+    from fault_prop.stage3.step5_concrete import Fault
+    S2, _, dom, m = _program("effects", {0x08000004: ["r3"]})
+    rng = random.Random(3)
+    inp = dom.sample(rng)
+    img = m.image(inp, rng)
+    r = m.run(m.new(inp, img), 0x08000000, budget=2)
+    assert (r.status, r.records, r.steps) == ("hung", [], 2), (r.status, r.records)
+    f = Fault("reg-writeback", "r3", "flip", 1)
+    r = m.run(m.new(inp, img), 0x08000000, fault=f, fault_site=0x08000004, post=True,
+              budget=2)
+    assert r.status == "hung" and not r.fault_reached and not r.fault_injected and r.post is None
+    r = m.run(m.new(inp, img), 0x08000000, budget=3)
+    assert (r.status, r.records, r.steps) == ("hung", [(0x08000004, (3,))], 3), r.records
+    r = m.run(m.new(inp, img), 0x08000000, fault=f, fault_site=0x08000004, post=True,
+              budget=3)
+    assert r.fault_reached and r.fault_injected and r.records == [(0x08000004, (2,))]
 
 
 def test_memory_data_injection():

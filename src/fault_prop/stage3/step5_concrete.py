@@ -5,7 +5,9 @@ pass through a probe point, the registers the point's probes read (right after t
 instruction; for a point after an IT block, when control leaves the block by falling
 through its end, whether or not each slot ran). It can stop before an execution of
 an instruction, save the state, and continue from there with one fault (step 6 uses
-this for the campaign).
+this for the campaign). A run has a step budget; it is checked in the hook before an
+instruction runs, so the instruction it stops is neither observed nor faulted, and
+what completed before it is kept (the run is then a hang).
 
 IT blocks. Unicorn (QEMU) translates an IT block as a whole: the code hook is not
 called for an instruction whose IT condition fails; a slot's condition is tested
@@ -41,6 +43,7 @@ from unicorn import arm_const as A
 
 from ..stage1.step2_lift import lift
 from ..stage1.validate import REGS, stub_sites
+from .faults import Fault
 from .step1_load import NEVER, SCRATCH, Domain, Stage3Error
 
 STUB = bytes.fromhex("0918" "7047")          # adds r1, r1, r0 ; bx lr (as Stage 2's checker)
@@ -69,47 +72,6 @@ INVERSE = {"eq": "ne", "ne": "eq", "cs": "cc", "hs": "lo", "cc": "cs", "lo": "hs
            "pl": "mi", "vs": "vc", "vc": "vs", "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge",
            "gt": "le", "le": "gt"}
 FLAG_BIT = {"N": 3, "Z": 2, "C": 1, "V": 0}
-
-
-@dataclass(frozen=True)
-class Fault:
-    """One fault at one execution of the site, in one named fault model.
-
-    skip            the instruction does nothing (NOP of the same size)
-    reg-writeback   the value written back to destination register `target` is wrong
-    reg-file        register `target` is corrupted right after the instruction
-    computation     the result is wrong inside the datapath: the destination and the
-                    N and Z flags the instruction sets follow the wrong result (C and V
-                    as computed)
-    memory-data     the data of memory access number `target` (0 = first) is wrong:
-                    a load reads wrong data (memory keeps the right value), a store
-                    writes wrong data
-    flag            flag `target` (N, Z, C or V) that the instruction writes is flipped
-    op: 'flip' (xor value) or 'set' (value); width: bits of the target;
-    access: 'read' | 'write' (memory-data); nz: the flags among N, Z the instruction
-    sets (computation)
-    """
-    model: str
-    target: str = ""
-    op: str = "skip"
-    value: int = 0
-    width: int = 32
-    access: str = ""
-    nz: tuple = ()
-
-    def label(self) -> str:
-        if self.model == "skip":
-            return "skip"
-        if self.model == "flag":
-            return f"flip {self.target}"
-        what = f"access {self.target}" if self.model == "memory-data" else self.target
-        if self.op == "flip":
-            return f"{what} flip bit {self.value.bit_length() - 1}"
-        return f"{what} = {self.value:#x}"
-
-    def apply(self, v: int) -> int:
-        mask = (1 << self.width) - 1
-        return (v ^ self.value) & mask if self.op == "flip" else self.value & mask
 
 
 @dataclass
@@ -337,7 +299,7 @@ class Machine:
         st = {"prev": None, "steps": 0, "site": 0, "pending": None, "stopped": False,
               "armed": fault is not None, "in_site": False, "access": 0, "mem": None,
               "reached": False, "injected": False, "post": None, "anchor": 0, "it": None,
-              "last": None}
+              "last": None, "out": False}
         recs: list = []
         anchors: list = []
         addrs, stubs, blocks = self.addrs, self.stubs, self.it_blocks
@@ -345,6 +307,7 @@ class Machine:
 
         regs = self.read
         limit = self.max_steps if budget is None else budget
+        st["limit"] = limit
         site_insn = self.addrs.get(fault_site) if fault is not None else None
         patched = None
         if fault is not None and fault.model == "skip":   # NOP for the one execution
@@ -447,11 +410,22 @@ class Machine:
             elif blk is None and st["last"] in it_last and addr == addrs[st["last"]].end:
                 recs.append((st["last"], regs(u, st["last"])))   # the block's slots ran
                                                       # without their IT (it was skipped)
-            st["last"] = addr if addr in addrs else None
             if addr not in addrs:
+                st["last"] = None
                 if not any(s <= addr < s + len(STUB) for s in stubs):
                     u.emu_stop()
                 return
+            # everything above concerns instructions that completed; from here on, the
+            # one at addr, which runs only if the run is not stopped before it
+            if addr == stop_site and st["site"] == stop_k:
+                st["stopped"] = True
+                u.emu_stop()
+                return
+            if st["steps"] >= limit:                 # no budget left for it: it does not
+                st["out"] = True                     # run, so it is neither observed nor
+                u.emu_stop()                         # faulted (earlier records stay)
+                return
+            st["last"] = addr
             if addr in blocks and not (patched is not None and patched[0] == addr):
                 st["it"] = addr                      # an IT instruction ran (not its NOP)
             if count is not None:
@@ -460,10 +434,6 @@ class Machine:
                 if addr == count[0]:
                     anchors.append(st["anchor"] - (count[0] == count[1]))
             if addr == stop_site:
-                if st["site"] == stop_k:
-                    st["stopped"] = True
-                    u.emu_stop()
-                    return
                 st["site"] += 1
             if st["armed"] and addr == fault_site:
                 st["armed"] = False
@@ -475,8 +445,6 @@ class Machine:
             if addr in points and addr not in it_last:
                 st["prev"] = addr
             st["steps"] += 1
-            if st["steps"] > limit:
-                u.emu_stop()
 
         hooks = [uc.hook_add(UC_HOOK_CODE, on_code)]
         if dirty is not None:
@@ -490,7 +458,7 @@ class Machine:
                 start = self._manual_block(uc, start, st, recs, fault, fault_site, after_site)
             except UcError as e:
                 status, error = "crashed", str(e)
-        if limit > 0 and status == "normal" and st["steps"] <= limit:
+        if limit > 0 and status == "normal" and not st["out"]:
             try:
                 uc.emu_start(start | 1, NEVER, count=limit * 4)
             except UcError as e:
@@ -509,7 +477,7 @@ class Machine:
         if st["stopped"]:
             status = "stopped"
         elif status == "normal":
-            if st["steps"] > limit or pc in addrs or limit <= 0:
+            if st["out"] or pc in addrs or limit <= 0:
                 status = "hung"
             else:
                 status = "returned" if pc == getattr(uc, "_fp_ret", NEVER) else "exited"
@@ -525,9 +493,15 @@ class Machine:
         """Run the IT block at it_addr slot by slot (see run, manual). Returns where the
         run continues: the end of the block, or the target of a slot that branched."""
         slots = self.it_blocks[it_addr]
+        if st["steps"] >= st["limit"]:                     # no budget for the IT instruction
+            st["out"] = True
+            return it_addr
         st["steps"] += 1                                   # the IT instruction
         st["it"] = it_addr
         for j, a in enumerate(slots):
+            if st["steps"] >= st["limit"]:                 # none for this slot: it does
+                st["out"] = True                           # not run, nothing of it counts
+                return a
             ins = self.addrs[a]
             it16 = bytes([(COND[self.slot_cond[a]] << 4) | 0x8, 0xBF])
             tramp = it16 + ins.raw

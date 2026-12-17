@@ -51,7 +51,13 @@ holds whatever they are.
 
 A solver 'unknown' (the per-query timeout) gives up only what it concerns, soundly:
 a bound becomes the widest value with the bits decided so far, a bit is not known, a
-relation is not kept. The invariant is then marked not tight.
+relation is not kept. Each kind of search records whether it finished
+(bounds_complete, bits_complete, relations_complete, diversification_complete;
+tight = bounds and bits).
+
+Canon renames object elements and unconstrained values in separate namespaces
+(~obj:<name>[i] with the object's range, ~unknown[i]), so an object's name never
+constrains an unknown value.
 
 values: the number of 32-bit values inside both intervals with the known bits; its
 log2 is the register's free bits, and 32 minus that is the slack a probe can use.
@@ -299,6 +305,13 @@ def _leaves(terms, memo: dict) -> dict:
     return out
 
 
+def is_unknown_name(name: str) -> bool:
+    """A value step 2 made up (an external call's result, a load outside the objects):
+    'unknown<n>_<what>'. An object's element is '<object>[i]', so an object called
+    unknown... is not one."""
+    return name.startswith("unknown") and "[" not in name
+
+
 def _value(dom: Domain, inp: dict, name: str, bits: int, rng: random.Random) -> int:
     m = _ELEM.match(name)
     if name.startswith("base_") and name[5:] in inp["bases"]:
@@ -366,13 +379,19 @@ class Canon:
         self.vars: dict[tuple, object] = {}
         self.constraints: list = []
 
-    def _var(self, kind: str, k: int, width: int):
-        key = (kind, k, width)
+    def _var(self, ns: tuple, k: int, width: int):
+        """The k-th renamed variable of a namespace: ("object", name) for an object's
+        elements (they keep its range), ("unknown",) for unconstrained values. The two
+        never share a key or a Z3 name, so an object may be called anything (free,
+        unknown, ...) without constraining an unknown value."""
+        key = ns + (k, width)
         v = self.vars.get(key)
         if v is None:
-            v = z3.BitVec(f"{kind}[~{k}]" if width == 0 else f"{kind}[~{k}]:{width}", width)
+            name = (f"~obj:{ns[1]}[{k}]:{width}" if ns[0] == "object"
+                    else f"~unknown[{k}]:{width}")
+            v = z3.BitVec(name, width)
             self.vars[key] = v
-            spec = self.dom.objects.get(kind)
+            spec = self.dom.objects.get(ns[1]) if ns[0] == "object" else None
             if spec is not None and spec.elem_type:
                 lo, hi = spec.elem_range
                 self.constraints.append(z3.And(v >= lo, v <= hi) if lo < 0 else
@@ -385,7 +404,7 @@ class Canon:
         for o in obs:
             terms = [o.regs[r] for r in regs] + list(o.path)
             seen: set[int] = set()
-            count: dict[str, int] = {}
+            count: dict[tuple, int] = {}
             subs = []
             stack = list(reversed(terms))
             while stack:
@@ -402,14 +421,16 @@ class Canon:
                         and z3.is_bv(n)):
                     continue
                 name = str(n)
-                kind = self.obj_of.get(name)
-                if kind is None and (name.startswith("unknown") or ".byte" in name):
-                    kind = "free"
-                if kind is None:
+                obj = self.obj_of.get(name)
+                if obj is not None:
+                    ns = ("object", obj)
+                elif is_unknown_name(name) or ".byte" in name:
+                    ns = ("unknown",)
+                else:
                     continue
-                i = count.get(kind, 0)
-                count[kind] = i + 1
-                subs.append((n, self._var(kind, i, n.size())))
+                i = count.get(ns, 0)
+                count[ns] = i + 1
+                subs.append((n, self._var(ns, i, n.size())))
             ct = [z3.substitute(t, *subs) if subs else t for t in terms]
             key = tuple(t.get_id() for t in ct)
             if key not in groups:
@@ -791,8 +812,16 @@ class Invariant:
     implied_mask: int = 0          # known bits the intervals already imply
     bit_relations: list[tuple[int, int, bool]] = field(default_factory=list)  # (i, j, equal)
     relations: list[Relation] = field(default_factory=list)
-    tight: bool = True             # no solver 'unknown' widened anything
-    relations_complete: bool = True    # every relation candidate was decided
+    tight: bool = True             # bounds_complete and bits_complete
+    bounds_complete: bool = True   # no solver 'unknown' widened an interval
+    bits_complete: bool = True     # every known-bit and bit-relation query decided
+    relations_complete: bool = True    # every register-relation candidate decided
+    diversification_complete: bool = True  # the point's search for second values decided
+
+    @property
+    def complete(self) -> bool:
+        return (self.bounds_complete and self.bits_complete and self.relations_complete
+                and self.diversification_complete)
     unknown_inputs: bool = False   # its terms or paths involve unknown values
     values: int = 1 << 32
     samples: int = 0               # (input, pass) samples at the point
@@ -816,7 +845,7 @@ def _unknown_vars(obs: list[Observation], reg: str) -> bool:
     walks with its own visited set: a node seen for another register must be seen
     again (r0 = unknown1, r1 = unknown1 + 1: both involve unknown1)."""
     terms = [o.regs[reg] for o in obs] + [c for o in obs for c in o.path]
-    return any(n.startswith("unknown") for n in _leaves(terms, {}))
+    return any(is_unknown_name(n) for n in _leaves(terms, {}))
 
 
 def _bounds(u: _Union, X, xs: list[int], terms: list, ivs: Intervals) -> tuple[tuple, tuple, bool]:
@@ -871,9 +900,11 @@ def register_invariant(dom: Domain, key: int, reg: str, obs: list[Observation],
     xs = [d[reg] for d in samples]
     ivs = ivs or Intervals(dom)
     try:
-        (smin, smax), (umin, umax), tight = _bounds(u, X, xs, [o.regs[reg] for o in obs], ivs)
+        (smin, smax), (umin, umax), bounds_ok = _bounds(u, X, xs, [o.regs[reg] for o in obs],
+                                                        ivs)
     except Stage3Error as e:
         raise Stage3Error(f"{key:#x} {reg}: {e}")
+    bits_ok = True
     # known bits: the ones no sample or model shows both ways, then the solver
     seen = set(xs) | u.values[reg]
     ones = zeros = 0
@@ -896,13 +927,13 @@ def register_invariant(dom: Domain, key: int, reg: str, obs: list[Observation],
             kmask |= 1 << b
             kval |= cand << b
         elif r == z3.unknown:
-            tight = False
+            bits_ok = False
         else:
             for v in u.values[reg]:
                 ones |= v
                 zeros |= ~v & MASK
     inv = Invariant(key, reg, len(obs), (smin, smax), (umin, umax), kmask, kval,
-                    tight=tight, samples=len(xs))
+                    samples=len(xs))
     for b in range(32):
         if kmask >> b & 1 and box0.implies(lambda V, b=b: z3.Extract(b, b, V) == (kval >> b & 1)):
             inv.implied_mask |= 1 << b
@@ -945,7 +976,7 @@ def register_invariant(dom: Domain, key: int, reg: str, obs: list[Observation],
                     vals |= u.values[reg]
                     continue
                 if r == z3.unknown:
-                    inv.tight = False
+                    bits_ok = False
                     continue
             parent[ri] = (rj, pi ^ pj ^ (0 if eq else 1))
         classes: dict[int, list[tuple[int, int]]] = {}
@@ -959,8 +990,11 @@ def register_invariant(dom: Domain, key: int, reg: str, obs: list[Observation],
                 if not box.implies(lambda V, i=i, j=j, eq=eq: rel(V, i, j, eq)):
                     inv.bit_relations.append((i, j, eq))
         inv.bit_relations.sort(key=lambda x: (x[1], x[0]))   # a chain, from the low end
+    elif smin != smax:                 # it varies, but no second value to compare with
+        bits_ok = False
     inv.queries = u.queries
-    inv.tight = inv.tight and tight
+    inv.bounds_complete, inv.bits_complete = bounds_ok, bits_ok
+    inv.tight = bounds_ok and bits_ok
     inv.values = count_values(inv.signed, inv.unsigned, kmask, kval)
     return inv
 
@@ -968,30 +1002,50 @@ def register_invariant(dom: Domain, key: int, reg: str, obs: list[Observation],
 def _diversify(dom: Domain, obs: list[Observation], samples: list[dict], timeout_ms: int,
                canon: Canon) -> tuple[list[dict], set[str], int, bool]:
     """Samples are random valid inputs, so a rare value (r0 = 1 for 1 % of the inputs)
-    may never show. For every register the point's samples show with at most one
-    value, the solver looks for a pass where it differs: the model (every register's
-    value in that pass) joins the samples, or unsat proves the register constant at
-    the point. Returns (samples, constant registers, queries, decided: no 'unknown')."""
+    may never show. Without any sample at the point, a first model of the union gives
+    one. Then for every register the samples show with one value the solver looks for
+    a pass where it differs: the model (every register's value in that pass) joins the
+    samples, or unsat proves the register constant at the point. Returns (samples,
+    constant registers, queries, decided: no query was 'unknown')."""
     samples = list(samples)
     const: set[str] = set()
-    u, q, decided = None, 0, True
+    q, decided = 0, True
+    u = None
+
+    def union():
+        nonlocal u
+        if u is None:
+            u = _Union(dom, canon.passes(obs, OBSERVED), OBSERVED, timeout_ms,
+                       canon.constraints)
+        return u
+
+    def add(m):
+        samples.append({k: m.eval(u.X[k], model_completion=True).as_long() for k in OBSERVED})
+
+    if not samples:                                  # one witness before any comparison
+        n0 = union().queries
+        res, m = u.check()
+        q += u.queries - n0
+        if res == z3.sat:
+            add(m)
+        elif res == z3.unsat:                         # no valid pass at all: nothing varies
+            return samples, set(OBSERVED), q, True
+        else:
+            return samples, set(), q, False
     for r in OBSERVED:
         vals = {d[r] for d in samples}
         if len(vals) > 1:
             continue
-        terms = {z3.simplify(o.regs[r]).sexpr() for o in obs}
-        if vals and len(terms) == 1 and z3.is_bv_value(z3.simplify(obs[0].regs[r])):
+        v = vals.pop()
+        if all(z3.is_bv_value(t) and t.as_long() == v
+               for t in (z3.simplify(o.regs[r]) for o in obs)):
             const.add(r)                              # a constant term in every pass
             continue
-        if u is None:
-            u = _Union(dom, canon.passes(obs, OBSERVED), OBSERVED, timeout_ms,
-                       canon.constraints)
-        n0 = u.queries
-        res, m = u.check(u.X[r] != vals.pop()) if vals else u.check()
+        n0 = union().queries
+        res, m = u.check(u.X[r] != v)
         q += u.queries - n0
         if res == z3.sat:
-            samples.append({k: m.eval(u.X[k], model_completion=True).as_long()
-                            for k in OBSERVED})
+            add(m)
         elif res == z3.unsat:
             const.add(r)
         else:
@@ -1049,7 +1103,6 @@ def _relations(dom: Domain, inv: Invariant, obs: list[Observation], samples: lis
                     pairs.add((m.eval(X, model_completion=True).as_long(),
                                m.eval(Y, model_completion=True).as_long()))
                 else:
-                    inv.tight = False
                     inv.relations_complete = False
 
 
@@ -1082,11 +1135,16 @@ def invariants(dom: Domain, sym: SymResult, points: dict[int, Point], samples: i
             notes.append(f"{p.key:#x} ({p.text}): never executes from this entry, no invariant")
             continue
         skip: set = set()
-        psmp, const, dq, _ = _diversify(dom, obs, smp.get(p.key, []), timeout_ms, canon)
+        psmp, const, dq, decided = _diversify(dom, obs, smp.get(p.key, []), timeout_ms,
+                                              canon)
         q += dq
+        if not decided:
+            notes.append(f"{p.key:#x}: the search for second values of the registers did "
+                         "not finish (solver timeout); relations may be missing")
         for reg in p.regs:
             inv = register_invariant(dom, p.key, reg, obs, psmp, timeout_ms, ivs, canon)
             _relations(dom, inv, obs, psmp, timeout_ms, skip, canon, const)
+            inv.diversification_complete = decided
             inv.unknown_inputs = _unknown_vars(obs, reg)
             if not inv.tight:
                 notes.append(f"{p.key:#x} {reg}: the solver timed out on some query; the "
