@@ -15,7 +15,7 @@ detect it.
 
 Stage 3 maximises detection without counting cost: all probes together give its
 TPR. It does not cheat: no probe can fire on a fault-free run (the solver proves it
-for every valid input, and every golden run of the campaign checks it), and no
+for every valid input, and the fault-free run of every campaign input checks it), and no
 probe recomputes the region (each checks one register, or one register against one
 other, at one point). Stage 4 keeps that TPR at the least cost, from the detection
 matrix and the cost data of every probe.
@@ -45,10 +45,14 @@ the model corrupts:
 | `computation` | regs model, the destination and the N, Z it writes |
 | `reg-file` | regs model, `--fault-regs` (default Stage 1's `--regs`) |
 | `flag` | regs model, the flags the instruction writes |
-| `memory-data` | a load: regs model, its destinations; a store: data model (the memory it writes) |
+| `memory-data` | a load: regs model, the registers its faulted words go to (sp included); a store: data model (the memory it writes) |
 
-The fault site and every instruction of a slice that does not branch and writes a
-register a probe can read (r0-r12, lr, sp) or a flag is a candidate. Its registers
+The slices start at the function's entry (`--entry`, default Stage 2's first entry
+point), where lr holds the caller's return address. The fault site and every
+instruction of a slice that does not branch and writes a register a probe can read
+(r0-r12, lr, sp) or a flag is a candidate; at the site of a `reg-file` fault, the
+corrupted registers count as written (a `nop` site with `--fault-regs r0` is a point
+for r0). Its registers
 get invariants and active probes; if it writes a flag, the program's own N:Z:C:V
 right after it is a passive probe: after `cmp r0, #0` with r0 always 0 it is always
 `nZCv`, and a fault that only flips Z shows there and nowhere else. The probe point
@@ -141,8 +145,11 @@ For each candidate register:
   related bits is kept as a chain of consecutive members (by transitivity the chain
   holds iff every pair holds), without the links the intervals imply.
 - **Register relations.** `x = c + (y << k)` or `x = c - (y << k)` for another
-  register y at the same pass (k = 0: equality or a constant difference), at most
-  one per y, proposed by the samples and proved by the solver.
+  register y at the same pass (k = 0: equality or a constant difference). Every
+  (sign, k) the samples allow (they fix c) is a candidate and is proved by the
+  solver; a failed proof's model joins the samples and removes the candidates it
+  refutes, and every proven relation is kept. Samples x = y in {0, 0x80000000} allow
+  both `x = y` and `x = -y`; for x + y = 0 the first fails and the second is proved.
 
 Samples are valid inputs drawn from the domain (`--samples`, default 32), evaluated
 on the terms; a sample counts for a pass only if it satisfies the pass's path
@@ -243,7 +250,7 @@ different models are never added up.
 | `reg-writeback` | register write-back corruption | a destination register (r0-r12, lr) receives a wrong value; flags as computed | instructions that write one of them | 34 per register |
 | `reg-file` | register corruption | a named register is wrong right after the instruction | every instruction; registers from Stage 1's `--regs` or `--fault-regs` | 34 per register |
 | `computation` | computation corruption | the result is wrong inside the datapath: the destination and the N and Z flags the instruction sets follow it (C and V as computed) | data processing with one destination register (no memory access, no branch) | 34 |
-| `memory-data` | memory data corruption | a load reads wrong data (memory keeps the right value), or a store writes wrong data | loads and stores (each access separately) | 8w + 2 per access of w bytes |
+| `memory-data` | memory data corruption | a load reads wrong data (memory keeps the right value), or a store writes wrong data | loads and stores (each access separately; a loaded word that goes to pc is not faulted) | 8w + 2 per access of w bytes |
 | `flag` | flag corruption | one flag the instruction writes is flipped | flag-setting instructions | 1 per written flag |
 
 The 34 values are the 32 single-bit flips, all zeros and all ones. A model that
@@ -251,7 +258,12 @@ does not apply to the fault site is refused with the reason (computation of a
 load: "a memory access is not a computation"; flag of `addw`: "the instruction
 writes no flag"). Models Stage 3 does not implement are refused by name: pc /
 control-flow corruption, instruction replacement (opcode corruption), memory address
-corruption, multiple faults in one run. By default the campaign uses the model that
+corruption, multiple faults in one run. For the same reason a memory-data fault
+never corrupts a word a load puts into pc (`pop {r4, pc}`: only the word for r4;
+the targets say which register each word goes to), and a load whose every word goes
+to pc (`pop {pc}`, `ldr pc, [r0]`) is refused; the slice of a memory-data fault is
+seeded with exactly the registers of the faulted words (sp included). By default
+the campaign uses the model that
 matches Stage 1's: `data` → `reg-writeback`, `skip` → `skip`, `regs` → `reg-file`;
 `--fault-models` lists others.
 
@@ -268,8 +280,10 @@ matches Stage 1's: `data` → `reg-writeback`, `skip` → `skip`, `regs` → `re
   inputs: every value of the faulted coefficient with every fault value; with
   `--inputs 128`, 128 values spread over [-1664, 1664] with its boundaries.
   Otherwise, `--inputs N` random inputs (default 1000; elements uniform, a boundary
-  value one time in eight); inputs whose run never executes the site are counted
-  and skipped. No range is ever listed whole: a uint32 range is sampled.
+  value one time in eight). An input whose run never executes the site is a
+  fault-free input: its run is checked like every golden run (it returns, keeps the
+  preserved state and the caller's frame, no probe flags it), counted, and not
+  faulted. No range is ever listed whole: a uint32 range is sampled.
 - **Runs.** Each input runs to just before the faulted execution. The state is
   saved: the registers and every mapped page. The golden run continues without the
   fault, and every faulty run restarts from the saved state. A write hook records
@@ -335,9 +349,10 @@ Stage 3 therefore:
 - records a point that follows an instruction when the next hook is called after
   it, and a point that follows an IT block when control leaves the block through
   its end (whether or not each slot ran; the symbolic side records the same
-  passes); it evaluates no condition itself, so a fault that skips the IT
-  instruction (the slots then run unconditionally) is recorded as the hardware runs
-  it;
+  passes); it evaluates no condition itself. When a fault skips the IT instruction,
+  the slots run unconditionally as ordinary instructions, and the point is recorded
+  when the last slot falls through to the block's end, as the hardware runs it
+  (`movs r0, #0; cmp r0, #0; it ne; movne.w r0, #1`: the skip leaves r0 = 1 there);
 - stops a run only outside IT blocks: for a fault site inside a block, the saved
   state is just before that block's IT instruction;
 - runs that block **slot by slot** in every faulty run: each slot runs alone in a
@@ -464,7 +479,9 @@ precision, unique TP).
 | `dropped_probes` | probes not kept, with the reason |
 | `unobserved` | site and slice instructions no probe can follow: `addr`, `text`, `reason`, `faults` |
 | `symbolic` | paths, instructions, passes, branch, invariant and probe queries, time, notes, ends |
-| `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, golden runs a probe flagged (`golden_outside` examples, `golden_violated` all; must be empty), `faulty_effects`, `summary` (attempted, injected, activated, faulty, correct_output, `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `effects`, per fault value, per probe: `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `unique_tp`), `runs`: one row per faulty run `[t, k, operand, fault, reached, injected, activated, effect, faulty, detected_by]` |
+| `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, `golden_runs` (inputs faulted),
+`inputs_without_site` (fault-free inputs, not faulted), `golden_checked` (fault-free
+runs checked: every input), golden runs a probe flagged (`golden_outside` examples, `golden_violated` all; must be empty), `faulty_effects`, `summary` (attempted, injected, activated, faulty, correct_output, `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `effects`, per fault value, per probe: `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `unique_tp`), `runs`: one row per faulty run `[t, k, operand, fault, reached, injected, activated, effect, faulty, detected_by]` |
 | `golden_flagged` | probes some fault-free run flagged (must be empty) |
 | `ok` | no fault-free run flagged, no detection without an activated fault |
 

@@ -3,9 +3,10 @@
 Candidates. A fault can only show where its effect is: at the fault site and at the
 instructions of its forward slice, which Stage 1 computes on the program that runs
 for every fault model the campaign uses (slice_seed: a skip, the corrupted
-destinations, named registers, flags, a store's memory). Every such instruction that
-does not branch and writes a register a probe can read (r0-r12, lr, sp) or a flag is
-a candidate: its registers get invariants (active probes, step 4), and if it writes
+destinations, named registers, flags, the registers a load's faulted words go to, a
+store's memory), entered at Stage 3's --entry. Every such instruction that does not
+branch and writes a register a probe can read (r0-r12, lr, sp) or a flag is a
+candidate (at a reg-file fault's site, its corrupted registers count as written): its registers get invariants (active probes, step 4), and if it writes
 a flag the program's own N:Z:C:V right after it is a passive probe (cmp r0, #0 with
 r0 always 0 shows Z; a fault that only flips Z changes nothing else). The probe point
 is right after the instruction. Inside an IT block a probe cannot go there (it would
@@ -36,7 +37,9 @@ so a model is a valid input and one pass, and finds:
                         failed proof's model joins the samples); kept as chains of
                         consecutive members of each class of related bits.
     register relations  x = c + (y << k) or x = c - (y << k), for another register y
-                        at the same point (k = 0: equality or a constant difference).
+                        at the same point (k = 0: equality or a constant difference):
+                        every (sign, k) the samples allow is proved (a failed
+                        proof's model joins the samples); all proven ones are kept.
 
 Relations are proposed from samples (valid inputs drawn from the domain, evaluated on
 the terms; a sample counts for a pass only if it satisfies the pass's path
@@ -107,14 +110,40 @@ class Point:
 FAULTABLE = [f"r{i}" for i in range(13)] + ["lr"]
 
 
+def load_destinations(L: Lifted) -> list[tuple[str, ...]]:
+    """For every memory read of L (its P-code LOADs, in order): the registers among
+    r0-r12, sp, lr and pc its data reaches within the instruction (pop {r4, pc}: r4,
+    then pc)."""
+    def key(v):
+        return (v.space, v.offset, v.size)
+    out = []
+    for i, op in enumerate(L.ops):
+        if op.opcode != "LOAD" or op.out is None:
+            continue
+        tainted = {key(op.out)}
+        regs = {op.out.name} if op.out.space == "register" else set()
+        for nxt in L.ops[i + 1:]:
+            if nxt.out is None:
+                continue
+            if any(key(v) in tainted for v in nxt.ins):
+                tainted.add(key(nxt.out))
+                if nxt.out.space == "register":
+                    regs.add(nxt.out.name)
+            else:
+                tainted.discard(key(nxt.out))      # overwritten by something else
+        out.append(tuple(r for r in OBSERVED + ["pc"] if r in regs))
+    return out
+
+
 def slice_seed(model: str, L: Lifted, fault: dict, fault_regs: tuple[str, ...] = ()
                ) -> tuple[str, tuple[str, ...]]:
     """(Stage 1 model, seed registers) whose forward slice is where a fault of this
     Stage 3 model at L can show: a skip is Stage 1's skip; a corrupted destination,
     named register or flag is Stage 1's regs model seeded with exactly those (a
     computation fault also corrupts the N and Z it writes); a load's wrong data reaches
-    its destinations, a store's wrong data is Stage 1's data model (the memory it
-    writes)."""
+    the registers its words go to (sp included; a word that goes to pc is not faulted:
+    control-flow corruption is not supported), a store's wrong data is Stage 1's data
+    model (the memory it writes)."""
     dests = tuple(r for r in FAULTABLE if r in L.reg_writes)
     flags = tuple(f for f in FLAG_REGS if f in L.reg_writes)
     if model == "skip":
@@ -128,7 +157,10 @@ def slice_seed(model: str, L: Lifted, fault: dict, fault_regs: tuple[str, ...] =
     if model == "flag":
         return "regs", flags
     if model == "memory-data":
-        return ("regs", dests) if L.has_load else ("data", ())
+        if not L.has_load:
+            return "data", ()
+        to = [d for d in load_destinations(L) if "pc" not in d]
+        return "regs", tuple(r for r in OBSERVED if any(r in d for d in to))
     raise Stage3Error(f"fault model {model}: unknown")
 
 
@@ -141,14 +173,17 @@ class Unobserved:
     faults: list[str] = field(default_factory=list)
 
 
-def _why_not(L: Lifted) -> str | None:
-    """Why no probe can follow L (None: it writes a register a probe reads or a flag)."""
+def _why_not(L: Lifted, corrupted: tuple[str, ...] = ()) -> str | None:
+    """Why no probe can follow L (None: right after it, a register a probe reads or a
+    flag holds what L wrote or what the fault corrupted: corrupted, a reg-file fault's
+    registers at its site)."""
     if _IT.match(L.insn.mnem.lower()):
         return "an IT instruction (its slots are points of their own)"
     if "pc" in L.reg_writes or L.kind != "fall":
         return {"call": "a call", "callind": "a call", "return": "a return"}.get(
             L.kind, "a branch") + " (writes pc)"
-    if any(r in L.reg_writes for r in OBSERVED) or any(f in L.reg_writes for f in FLAG_REGS):
+    if any(r in L.reg_writes or r in corrupted for r in OBSERVED) \
+            or any(f in L.reg_writes for f in FLAG_REGS):
         return None
     if L.has_store:
         return "writes only memory (seen by the slice's later loads)"
@@ -156,20 +191,23 @@ def _why_not(L: Lifted) -> str | None:
 
 
 def candidate_points(s2: Stage2Input, lifted: list[Lifted], dom: Domain | None = None,
-                     models_of=None, fault_regs: tuple[str, ...] = ()
+                     models_of=None, fault_regs: tuple[str, ...] = (),
+                     entry: int | None = None
                      ) -> tuple[dict[int, Point], list[Unobserved], list[str]]:
     """Points of every fault and every fault model it is analysed with (models_of(f),
     default Stage 1's: data -> reg-writeback, skip -> skip, regs -> reg-file): the
-    site and the forward slice of that model, from Stage 1 on the program that runs.
-    Liveness at a return to the caller: the domain's outputs and preserved registers
-    and sp (AAPCS r0-r11 and sp without a domain)."""
+    site and the forward slice of that model, from Stage 1 on the program that runs,
+    entered at entry (Stage 3's --entry; default Stage 2's first entry point), where
+    lr holds the caller's return address. Liveness at a return to the caller: the
+    domain's outputs and preserved registers and sp (AAPCS r0-r11 and sp without a
+    domain)."""
     idx = {L.insn.addr: k for k, L in enumerate(lifted)}
     cfg = CFG.build(lifted)
     points: dict[int, Point] = {}
     unobs: dict[int, Unobserved] = {}
     notes: list[str] = []
     live = lflags = None
-    entries = tuple(s2.data.get("entries") or ())
+    entries = (s2.entry_points[0] if entry is None else entry,)
     ret_live = None
     if dom is not None:
         ret_live = set(dom.outputs["registers"]) | set(dom.preserve["registers"]) | {"sp"}
@@ -182,8 +220,10 @@ def candidate_points(s2: Stage2Input, lifted: list[Lifted], dom: Domain | None =
         for model in (models_of(f) if models_of else default[f["model"]]):
             m1, seeds = slice_seed(model, L_site, f, fault_regs)
             if m1 == "regs" and not seeds:
-                notes.append(f"fault {f['label']}, {model}: nothing to corrupt at "
-                             f"{a:#x} ({L_site.insn.text}), no slice")
+                why = ("every word it loads goes to pc (control-flow corruption is not "
+                       "supported)" if model == "memory-data" else "nothing to corrupt")
+                notes.append(f"fault {f['label']}, {model}: {why} at {a:#x} "
+                             f"({L_site.insn.text}), no slice")
                 continue
             res = run_slice(lifted, cfg, idx[a], m1, seeds, bool(f.get("noalias")),
                             entry_addrs=entries)
@@ -197,15 +237,16 @@ def candidate_points(s2: Stage2Input, lifted: list[Lifted], dom: Domain | None =
             for c in [a] + [lifted[k].insn.addr for k in res.affected() if k != idx[a]]:
                 k = idx[c]
                 L = lifted[k]
-                why = _why_not(L)
+                # a reg-file fault corrupts its registers right after the site, whatever
+                # the site writes (a nop included)
+                corrupted = tuple(seeds) if c == a and model == "reg-file" else ()
+                why = _why_not(L, corrupted)
                 if why is not None:
                     u = unobs.setdefault(c, Unobserved(c, L.insn.text, why))
                     if label not in u.faults:
                         u.faults.append(label)
                     continue
-                regs = [r for r in OBSERVED if r in L.reg_writes]
-                if c == a and model == "reg-file":
-                    regs += [r for r in seeds if r in OBSERVED and r not in regs]
+                regs = [r for r in OBSERVED if r in L.reg_writes or r in corrupted]
                 itb = it_block(lifted, k)
                 it = None
                 key = c
@@ -730,7 +771,7 @@ class Relation:
         c = signed(self.const)
         if self.sign > 0:
             return f"{x} = {y}" + (f" + {c}" if c > 0 else f" - {-c}" if c < 0 else "")
-        return f"{x} = {c} - {y}"
+        return f"{x} = -{y}" if c == 0 else f"{x} = {c} - {y}"
 
     def holds(self, x: int, y: int) -> bool:
         return (x - self.sign * (y << self.shift) - self.const) & MASK == 0
@@ -920,8 +961,11 @@ def register_invariant(dom: Domain, key: int, reg: str, obs: list[Observation],
 
 def _relations(dom: Domain, inv: Invariant, obs: list[Observation], samples: list[dict],
                timeout_ms: int, skip: set, canon: Canon) -> None:
-    """Register relations x = c +- (y << k) at the point, proposed by the samples and
-    proved by the solver; at most one per other register y."""
+    """Register relations x = c +- (y << k) at the point. Every (sign, k) the samples
+    allow (they fix c) is a candidate and is proved by the solver; a failed proof's
+    model joins the samples and removes the candidates it refutes (samples x = y in
+    {0, 0x80000000} allow x = y and x = -y; the first fails, the second is still
+    proved). Every proven relation is kept."""
     x = inv.reg
     xs = [d[x] for d in samples]
     if len(set(xs)) < 2:
@@ -930,32 +974,34 @@ def _relations(dom: Domain, inv: Invariant, obs: list[Observation], samples: lis
     for y in OBSERVED:
         if y == x or (y, x) in skip:
             continue
-        pairs = sorted({(d[x], d[y]) for d in samples})
+        pairs = {(d[x], d[y]) for d in samples}
         if len({p[1] for p in pairs}) < 2:          # y constant: x would be constant too
             continue
-        found = None
+        u = None
         for k in range(32):
             for sign in (1, -1):
                 c = {(xv - sign * (yv << k)) & MASK for xv, yv in pairs}
-                if len(c) == 1:
-                    found = Relation(y, sign, k, c.pop())
-                    break
-            if found:
-                break
-        if found is None:
-            continue
-        if proofs >= MAX_PROOFS:
-            break
-        proofs += 1
-        u = _Union(dom, canon.passes(obs, [x, y]), [x, y], timeout_ms, canon.constraints)
-        X, Y = u.X[x], u.X[y]
-        r, _ = u.check(X - found.sign * (Y << found.shift) != found.const)
-        inv.queries += u.queries
-        if r == z3.unsat:
-            inv.relations.append(found)
-            skip.add((x, y))
-        elif r == z3.unknown:
-            inv.tight = False
+                if len(c) != 1:
+                    continue                         # refuted by a sample or a model
+                if proofs >= MAX_PROOFS:
+                    return
+                proofs += 1
+                rel = Relation(y, sign, k, c.pop())
+                if u is None:
+                    u = _Union(dom, canon.passes(obs, [x, y]), [x, y], timeout_ms,
+                               canon.constraints)
+                X, Y = u.X[x], u.X[y]
+                n0 = u.queries
+                r, m = u.check(X - rel.sign * (Y << rel.shift) != rel.const)
+                inv.queries += u.queries - n0
+                if r == z3.unsat:
+                    inv.relations.append(rel)
+                    skip.add((x, y))
+                elif r == z3.sat:
+                    pairs.add((m.eval(X, model_completion=True).as_long(),
+                               m.eval(Y, model_completion=True).as_long()))
+                else:
+                    inv.tight = False
 
 
 @dataclass

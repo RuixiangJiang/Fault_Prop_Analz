@@ -335,7 +335,8 @@ class Machine:
         """
         st = {"prev": None, "steps": 0, "site": 0, "pending": None, "stopped": False,
               "armed": fault is not None, "in_site": False, "access": 0, "mem": None,
-              "reached": False, "injected": False, "post": None, "anchor": 0, "it": None}
+              "reached": False, "injected": False, "post": None, "anchor": 0, "it": None,
+              "last": None}
         recs: list = []
         anchors: list = []
         addrs, stubs, blocks = self.addrs, self.stubs, self.it_blocks
@@ -442,6 +443,10 @@ class Machine:
                 if last in it_last and addr == addrs[last].end:
                     recs.append((last, regs(u, last)))
                 st["it"] = None
+            elif blk is None and st["last"] in it_last and addr == addrs[st["last"]].end:
+                recs.append((st["last"], regs(u, st["last"])))   # the block's slots ran
+                                                      # without their IT (it was skipped)
+            st["last"] = addr if addr in addrs else None
             if addr not in addrs:
                 if not any(s <= addr < s + len(STUB) for s in stubs):
                     u.emu_stop()

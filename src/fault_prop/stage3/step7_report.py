@@ -173,13 +173,14 @@ def print_report(r: Stage3Result) -> None:
         if c.anchor is not None:
             print(f"  IT block    : runs stop at the IT instruction {c.anchor:#x}")
         print(f"  inputs      : {c.sweep}"
-              + (f"; {c.site_not_run} inputs never run the site" if c.site_not_run else ""))
+              + (f"; {c.site_not_run} inputs never run the site (fault-free: checked, not "
+                 "faulted)" if c.site_not_run else ""))
         print(f"  fault values: {len(c.faults)} ({', '.join(f.label() for f in c.faults[:3])}"
               + (", ..." if len(c.faults) > 3 else "") + f"), one execution each, "
               f"{c.golden_runs} inputs")
         print(f"  runs        : {sm['runs']}; reached {sm['attempted']}, injected "
-              f"{sm['injected']}, activated {sm['activated']}; fault-free runs a probe "
-              f"flagged: {sum(c.golden_violated.values())}")
+              f"{sm['injected']}, activated {sm['activated']}; fault-free runs checked "
+              f"{c.golden_checked}, a probe flagged: {sum(c.golden_violated.values())}")
         for t_, pid, key in c.golden_outside[:10]:
             print(f"      input {t_}: probe {pid} at {key:#x} flagged the fault-free run")
         print(f"  outcome     : {sm['faulty']} faulty (output wrong or not delivered), "
@@ -251,6 +252,7 @@ def to_json(path: str, r: Stage3Result) -> None:
             "model_name": c.name, "targets": c.targets, "anchor": c.anchor,
             "faults": [f.label() for f in c.faults], "executions": c.executions,
             "inputs": c.sweep, "golden_runs": c.golden_runs,
+            "golden_checked": c.golden_checked, "inputs_without_site": c.site_not_run,
             "golden_outside": [list(x) for x in c.golden_outside],
             "golden_violated": {str(a): n for a, n in c.golden_violated.items()},
             "summary": sm,

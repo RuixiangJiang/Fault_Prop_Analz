@@ -19,6 +19,8 @@ snippets/*.s   one small program per file; its header ('@' comment lines) gives 
     @ campaign: <Python expression over d>   must hold for the JSON of the run with the
                                              campaign (concrete tests only)
     @ error: <text>                          Stage 3 must stop with this error (exit 2)
+    @ campaign-error: <text>                 the run with the campaign must stop with this
+                                             error (exit 2; the static analysis succeeds)
 """
 from __future__ import annotations
 
@@ -27,7 +29,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 SNIPPET_DIR = Path(__file__).resolve().parent / "snippets"
-KEYS = ("stage1", "domain", "stage3", "invariant", "expect", "json", "campaign", "error")
+KEYS = ("stage1", "domain", "stage3", "invariant", "expect", "json", "campaign", "error",
+        "campaign-error")
 
 
 def parse_invariant(text: str) -> tuple[tuple[int, str], tuple]:
@@ -64,6 +67,7 @@ class Snippet:
     json: list[str] = field(default_factory=list)
     campaign: list[str] = field(default_factory=list)
     error: str = ""
+    campaign_error: str = ""
 
 
 def load_snippet(path: Path) -> Snippet:
@@ -88,6 +92,8 @@ def load_snippet(path: Path) -> Snippet:
             s.invariants[k] = v
         elif key == "error":
             s.error = val
+        elif key == "campaign-error":
+            s.campaign_error = val
         else:
             getattr(s, key).append(val)
     return s

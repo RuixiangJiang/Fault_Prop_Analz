@@ -116,6 +116,10 @@ def _snippet_test(name, concrete):
         if s.error:
             assert rc == 2 and s.error in err, f"{name}: expected error {s.error!r}, got {rc} {err}"
             return
+        if concrete and s.campaign_error:
+            assert rc == 2 and s.campaign_error in err, \
+                f"{name}: expected campaign error {s.campaign_error!r}, got {rc} {err}"
+            return
         assert rc == 0, f"{name}: exit code {rc}\n{report}\n{err}"
         got = _invariants(d)
         assert got == s.invariants, f"{name}: invariants\n{_show(got)}\nexpected\n" \
@@ -281,6 +285,34 @@ def test_bit_relations_from_few_samples():
     assert iv.signed == (0, 7) and iv.known_mask & 0xFFFFFFF8 == 0xFFFFFFF8
 
 
+def test_relations_every_candidate():
+    """The review's example: x + y = 0 (mod 2^32), sampled only at y = 0 and
+    y = 0x80000000, where x = y holds too. Both x = y and x = -y are candidates; the
+    first is refuted (its model joins the samples) and the second is still proved."""
+    need()
+    import z3
+    from fault_prop.stage3.step2_symexec import OBSERVED, Observation
+    from fault_prop.stage3.step3_invariants import (Canon, Relation, _relations,
+                                                    register_invariant)
+    dom = load_domain({"objects": {"a": {"size": 1, "elements": {"type": "uint8",
+                                                                  "range": [0, 3]}}},
+                       "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0},
+                      (0x08000000, 0x08000100))
+    a0 = z3.ZeroExt(24, dom.elems["a"][0])
+    y = z3.If(a0 == 0, z3.BitVecVal(0, 32), z3.If(a0 == 1, z3.BitVecVal(0x80000000, 32),
+                                                  z3.If(a0 == 2, z3.BitVecVal(5, 32),
+                                                        z3.BitVecVal(0x1234, 32))))
+    regs = {r: z3.BitVecVal(0, 32) for r in OBSERVED}
+    regs["r0"], regs["r1"] = -y, y
+    obs = [Observation(0x10, 0, regs, [])]
+    smp = [{**{r: 0 for r in OBSERVED}, "r0": 0, "r1": 0},
+           {**{r: 0 for r in OBSERVED}, "r0": 0x80000000, "r1": 0x80000000}]
+    iv = register_invariant(dom, 0x10, "r0", obs, smp)
+    _relations(dom, iv, obs, smp, 30000, set(), Canon(dom))
+    assert iv.relations == [Relation("r1", -1, 0, 0)], iv.relations
+    assert iv.relations[0].text("r0") == "r0 = -r1" and iv.tight
+
+
 def test_count_values():
     """count_values (digit DP over the 32 bits) against brute force: signed and
     unsigned windows, both, and masks with ones and zeros."""
@@ -328,6 +360,54 @@ def test_canon_groups_passes():
 
 
 # ---------------------------------------------------------------------- probes
+def test_memory_data_destinations():
+    """Memory data corruption of a load: every word goes to the registers its P-code
+    takes it to (sp included); Stage 3's slice is seeded with exactly the registers
+    the campaign's fault values reach; a word that goes to pc is not faulted
+    (control-flow corruption is not supported), and a load whose every word goes to
+    pc is refused by the campaign and has no slice."""
+    need(concrete=True)
+    from fault_prop.stage1.step1_listing import load_listing
+    from fault_prop.stage1.step2_lift import lift
+    from fault_prop.stage3.step1_load import Stage3Error
+    from fault_prop.stage3.step3_invariants import load_destinations, slice_seed
+    from fault_prop.stage3.step6_campaign import fault_values
+    src = ("pop {r4, pc}\npop {pc}\nldr.w pc, [r0]\nldr.w sp, [r0]\nldr.w r0, [r1], #4\n"
+           "ldrd r0, r1, [r2]\nldrb r0, [r1]\npop {r4, r5, lr}\nldmia r0!, {r1, r2}\n")
+    Ls = lift(load_listing(src, 0x08000000))
+    want = [
+        ("pop {r4, pc}", [("r4",), ("pc",)], ("r4",), ["read 0 (4 bytes, r4)", "read 1 (4 "
+         "bytes, pc: not faulted, control-flow corruption is not supported)"]),
+        ("pop {pc}", [("pc",)], (), None),
+        ("ldr.w pc, [r0]", [("pc",)], (), None),
+        ("ldr.w sp, [r0]", [("sp",)], ("sp",), ["read 0 (4 bytes, sp)"]),
+        ("ldr.w r0, [r1], #4", [("r0",)], ("r0",), ["read 0 (4 bytes, r0)"]),
+        ("ldrd r0, r1, [r2]", [("r0",), ("r1",)], ("r0", "r1"),
+         ["read 0 (4 bytes, r0)", "read 1 (4 bytes, r1)"]),
+        ("ldrb r0, [r1, #0]", [("r0",)], ("r0",), ["read 0 (1 byte, r0)"]),
+        ("ldmia.w sp!, {r4, r5, lr}", [("r4",), ("r5",), ("lr",)], ("r4", "r5", "lr"),
+         ["read 0 (4 bytes, r4)", "read 1 (4 bytes, r5)", "read 2 (4 bytes, lr)"]),
+        ("ldmia r0!, {r1, r2}", [("r1",), ("r2",)], ("r1", "r2"),
+         ["read 0 (4 bytes, r1)", "read 1 (4 bytes, r2)"]),
+    ]
+    assert [L.insn.text for L in Ls] == [w[0] for w in want]
+    for L, (text, dests, seeds, targets) in zip(Ls, want):
+        assert load_destinations(L) == dests, text
+        assert slice_seed("memory-data", L, {}) == ("regs", seeds), text
+        if targets is None:
+            try:
+                fault_values(L, "memory-data")
+            except Stage3Error as e:
+                assert "every word it loads goes to pc" in str(e), text
+            else:
+                raise AssertionError(f"{text}: memory-data accepted")
+        else:
+            tg, faults = fault_values(L, "memory-data")
+            assert tg == targets, (text, tg)
+            assert sorted({f.target for f in faults}) == \
+                [str(j) for j, t in enumerate(targets) if "not faulted" not in t], text
+
+
 def test_slice_per_fault_model():
     """The slice follows the campaign's fault models, not only Stage 1's: on
     model_slices, --fault-models reg-file --fault-regs r0 seeds r0 at the site (a

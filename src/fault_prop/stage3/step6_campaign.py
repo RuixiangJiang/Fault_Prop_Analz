@@ -19,6 +19,8 @@ different models are never added up:
                     so the destination and the N and Z flags the instruction sets
                     follow it; C and V as computed
     memory-data     memory data corruption: a load reads, or a store writes, wrong data
+                    (a loaded word that goes to pc is not faulted: control-flow
+                    corruption; a load whose every word does is refused)
     flag            flag corruption: one of the flags the instruction writes is flipped
 
 Values: 32 single-bit flips, all zeros and all ones of the target (a register, or the
@@ -28,7 +30,10 @@ an instruction that sets no flag, ...) is refused with the reason, as are the mo
 Stage 3 does not implement (pc / control-flow corruption, instruction replacement,
 memory address corruption, multiple faults).
 
-Runs. A fault hits the k-th execution of the fault site. For each input:
+Runs. A fault hits the k-th execution of the fault site. An input whose run never
+executes the site is a fault-free input: its whole run is checked like a golden run
+(it returns, keeps the preserved state and the caller's frame, no probe flags it) and
+it is not faulted. For each other input:
     1. run to just before the k-th execution, save the state: registers, and every
        mapped page (for a site inside an IT block: just before the IT instruction of
        that block, since Unicorn cannot stop inside a block; the faulty runs then
@@ -95,6 +100,7 @@ from ..stage1.step2_lift import Lifted
 from ..stage2.step6_monitor import it_block
 from .step1_load import CALLER_AREA, COVER_MAX, Domain, Stage3Error
 from .step2_symexec import SymResult
+from .step3_invariants import load_destinations
 from .step4_probes import Evaluator
 from .step5_concrete import Fault, Machine
 
@@ -183,16 +189,27 @@ def fault_values(L: Lifted, model: str, regs: tuple[str, ...] = ()) -> tuple[lis
         if not mem:
             raise Stage3Error(f"{where}: the instruction accesses no memory")
         kinds = {k for k, _ in mem}
+        if len(kinds) != 1:
+            raise Stage3Error(f"{where}: an instruction that both loads and stores is not "
+                              "supported")
+        kind = kinds.pop()
+        dests = load_destinations(L) if kind == "read" else []
         out, targets = [], []
-        for kind in sorted(kinds):
-            accs = [n for k, n in mem if k == kind]
-            for j, size in enumerate(accs):
-                tgt = str(j) if len(kinds) == 1 else None
-                if tgt is None:
-                    raise Stage3Error(f"{where}: an instruction that both loads and stores is "
-                                      "not supported")
-                targets.append(f"{kind} {j} ({size} bytes)")
-                out += _corrupt(model, tgt, 8 * size, access=kind)
+        for j, (_, size) in enumerate(mem):
+            nb = f"{size} byte{'s' if size != 1 else ''}"
+            if kind == "read":
+                to = dests[j] if j < len(dests) else ()
+                if "pc" in to:             # the same as Stage 3's slice (slice_seed)
+                    targets.append(f"read {j} ({nb}, pc: not faulted, control-flow "
+                                   "corruption is not supported)")
+                    continue
+                targets.append(f"read {j} ({nb}, {', '.join(to) or 'no register'})")
+            else:
+                targets.append(f"write {j} ({nb})")
+            out += _corrupt(model, str(j), 8 * size, access=kind)
+        if not out:
+            raise Stage3Error(f"{where}: every word it loads goes to pc: program counter "
+                              "(control-flow) corruption is not supported by Stage 3")
         return targets, out
     if model == "flag":
         written = [f for f, r in (("N", "NG"), ("Z", "ZR"), ("C", "CY"), ("V", "OV"))
@@ -234,8 +251,10 @@ class Campaign:
     sweep: str                     # how inputs were chosen
     anchor: int | None = None      # IT instruction the runs stop at (site in an IT block)
     runs: list[FaultRun] = field(default_factory=list)
-    golden_runs: int = 0
-    site_not_run: int = 0          # inputs whose run never executes the site
+    golden_runs: int = 0           # inputs the faults are injected in (they run the site)
+    site_not_run: int = 0          # inputs whose run never executes the site: fault-free
+                                   # runs, checked like the others, not faulted
+    golden_checked: int = 0        # fault-free runs checked (every input)
     golden_outside: list = field(default_factory=list)   # (input, probe, point) of golden runs
                                                          # a probe flags (capped; must be empty)
     golden_violated: dict = field(default_factory=dict)  # probe -> golden runs it flags (all)
@@ -288,6 +307,7 @@ class Campaign:
             effects[r.effect]["detected"] += bool(r.detected_by)
         return {"runs": len(self.runs), "inputs": self.golden_runs,
                 "inputs_without_site": self.site_not_run,
+                "golden_checked": self.golden_checked,
                 "attempted": len(att), "injected": sum(r.injected for r in att),
                 "activated": sum(r.activated for r in att),
                 "faulty": P, "correct_output": N,
@@ -400,6 +420,38 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
     camps = [Campaign(site, L_site.insn.text, model, fault["label"], targets, faults, K or 0,
                       how, None if anchor == site else anchor) for model, targets, faults in plans]
     rng = random.Random(seed)
+
+    def check_golden(t, run, uc, inp, img, records):
+        """A fault-free run of input t (every input, whether or not it runs the site):
+        it returns to the caller, keeps what the domain says is preserved and the
+        caller's frame, and no probe flags it."""
+        if run.status != "returned":
+            raise Stage3Error(f"input {t}: the fault-free run did not return to the caller "
+                              f"({run.status} at {run.final['pc']:#x})")
+        for o in dom.preserve["objects"]:               # the domain must be right about it
+            b = inp["bases"][o]
+            if bytes(uc.mem_read(b, dom.objects[o].size)) != img[b]:
+                raise Stage3Error(f"preserve.objects: {o} is changed by the fault-free run "
+                                  f"(input {t})")
+        for r in dom.preserve["registers"]:
+            if run.final[r] != inp["regs"][r] & 0xFFFFFFFF:
+                raise Stage3Error(f"preserve.registers: {r} is changed by the fault-free run "
+                                  f"(input {t})")
+        sp0 = inp["bases"]["stack"] + dom.stack_bytes
+        if bytes(uc.mem_read(sp0, CALLER_AREA)) != img[inp["bases"]["stack"]][-CALLER_AREA:]:
+            raise Stage3Error(f"the fault-free run writes the caller's frame (input {t})")
+        flagged = set()
+        for key, regs_ in records:
+            for pid in ev.detect(key, regs_):
+                if pid not in flagged:
+                    flagged.add(pid)
+                    for c in camps:
+                        c.golden_violated[pid] = c.golden_violated.get(pid, 0) + 1
+                        if len(c.golden_outside) < 20:
+                            c.golden_outside.append((t, pid, key))
+        for c in camps:
+            c.golden_checked += 1
+
     for t in range(n):
         inp = dom.sample(rng)
         operand = None
@@ -412,8 +464,9 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
         uc = m.new(inp, img)
         if not sweep or anchor != site:               # where the k-th execution starts
             probe = m.run(uc, entry, count=(site, anchor))
-            if not probe.anchors:                      # this input never runs the site
-                for c in camps:
+            if not probe.anchors:                      # this input never runs the site: a
+                check_golden(t, probe, uc, inp, img, probe.records)   # fault-free input,
+                for c in camps:                        # checked, not faulted
                     c.site_not_run += 1
                 continue
             if not sweep:
@@ -430,7 +483,6 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
         snap = {p: bytes(uc.mem_read(p, 0x1000))
                 for b, e, _ in uc.mem_regions() for p in range(b, e + 1, 0x1000)}
         dirty: set[int] = set()
-        sp0 = inp["bases"]["stack"] + dom.stack_bytes
 
         def restore():
             uc.context_restore(ctx)
@@ -450,24 +502,11 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
 
         gold = m.run(uc, anchor, fault=Fault("none"), fault_site=site, post=True,
                      budget=remaining, dirty=dirty)
-        if gold.status != "returned":
-            raise Stage3Error(f"input {t}: the fault-free run did not return to the caller "
-                              f"({gold.status} at {gold.final['pc']:#x})")
-        if not gold.fault_reached:
+        if gold.status == "returned" and not gold.fault_reached:
             raise Stage3Error(f"input {t}: execution {k} of {site:#x} not reached after the "
                               "saved state")
+        check_golden(t, gold, uc, inp, img, pre.records + gold.records)
         g_out = _outcome(m, uc, gold, inp)
-        for o in dom.preserve["objects"]:               # the domain must be right about it
-            b = inp["bases"][o]
-            if bytes(uc.mem_read(b, dom.objects[o].size)) != img[b]:
-                raise Stage3Error(f"preserve.objects: {o} is changed by the fault-free run "
-                                  f"(input {t})")
-        for r in dom.preserve["registers"]:
-            if gold.final[r] != inp["regs"][r] & 0xFFFFFFFF:
-                raise Stage3Error(f"preserve.registers: {r} is changed by the fault-free run "
-                                  f"(input {t})")
-        if bytes(uc.mem_read(sp0, CALLER_AREA)) != img[inp["bases"]["stack"]][-CALLER_AREA:]:
-            raise Stage3Error(f"the fault-free run writes the caller's frame (input {t})")
         gold_post = gold.post
         if manual:                                    # the slot-by-slot run without a
             restore()                                 # fault must be the native run
@@ -480,15 +519,6 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
             gold_post = ref.post
         for c in camps:
             c.golden_runs += 1
-        flagged = set()
-        for key, regs_ in pre.records + gold.records:
-            for pid in ev.detect(key, regs_):
-                if pid not in flagged:
-                    flagged.add(pid)
-                    for c in camps:
-                        c.golden_violated[pid] = c.golden_violated.get(pid, 0) + 1
-                        if len(c.golden_outside) < 20:
-                            c.golden_outside.append((t, pid, key))
         for c in camps:
             for i, f in enumerate(c.faults):
                 restore()
