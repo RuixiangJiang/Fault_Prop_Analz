@@ -585,7 +585,7 @@ def test_analysis_complete():
     assert d["settings"] == {"seed": 5, "sample_seed": 15, "samples": 16, "timeout_ms": 20000,
                              "campaign": False, "inputs": None, "fault_models": None,
                              "fault_regs": [], "max_steps": 200000, "planned_runs": None,
-                             "output_bits": True}
+                             "probe_mode": "combined", "output_bits": True}
     assert all(iv["relations_complete"] for iv in d["invariants"])
     old = S3.MAX_PROOFS
     try:
@@ -598,6 +598,40 @@ def test_analysis_complete():
                                "finished" for iv in d["invariants"]
                                if not iv["relations_complete"]] != []
     assert "analysis    : not complete" in report
+
+
+def test_ast_id_caches_keep_their_terms():
+    """Intervals and SymExec._mentions_stack cache by Z3 AST id, which is unique only
+    while the AST lives: a temporary term (a projected register's term, an address)
+    freed after its query could hand its id, and its cached result, to a new term
+    (the review's case: 1 << 3 cached as 8, then 1 << 8 got the same id and 8). The
+    caches keep every term they hold alive, so each new term gets its own answer."""
+    need()
+    import gc
+    from types import SimpleNamespace
+
+    import z3
+    from fault_prop.stage3.step2_symexec import SymExec
+    from fault_prop.stage3.step3_invariants import Intervals
+    iv = Intervals(SimpleNamespace(memory=[(0x20000000, 0x2000FFFF)], objects={},
+                                   registers={}))
+    base = z3.BitVec("base_stack", 32)
+    sx = SimpleNamespace(_stack_memo={}, _stack_keep={},
+                         dom=SimpleNamespace(bases={"stack": base}))
+    for i in range(64):
+        k = 3 + i % 20
+        a = z3.BitVecVal(1, 32) << z3.BitVecVal(k, 32)
+        assert iv.of(a) == (1 << k, 1 << k)
+        s1 = base + z3.BitVecVal(4 * i + 4, 32)
+        assert SymExec._mentions_stack(sx, s1)
+        del a, s1
+        gc.collect()
+        b = z3.BitVecVal(1, 32) << z3.BitVecVal(25, 32)
+        assert iv.of(b) == (1 << 25, 1 << 25), (i, iv.of(b))
+        s2 = z3.BitVec("r1", 32) + z3.BitVecVal(4 * i + 4, 32)
+        assert not SymExec._mentions_stack(sx, s2), i
+        del b, s2
+        gc.collect()
 
 
 def test_count_values():
@@ -757,8 +791,9 @@ def test_probe_templates_match_unicorn():
 
     from fault_prop.stage1.validate import REGS
     from fault_prop.stage2.step3_encode import assemble
-    from fault_prop.stage3.step3_invariants import Invariant, Relation
-    from fault_prop.stage3.step4_probes import projected_specs, specs_for
+    from fault_prop.stage3.step3_invariants import Invariant, Projection, Relation
+    from fault_prop.stage3.step4_probes import (projected_relation_spec, projected_specs,
+                                                specs_for)
     full_s, full_u = (-(1 << 31), (1 << 31) - 1), (0, MASK)
     invs = [
         Invariant(0, "r1", 1, (-1663, 4993), full_u, 1, 1),
@@ -788,18 +823,40 @@ def test_probe_templates_match_unicorn():
                                                         Relation("sp", -1, 2, 0)]),
     ]
     specs = [sp for iv in invs for sp in specs_for(iv)]
-    # output-sensitive fields (outbits.py): low field (lsl), middle field (ubfx, lsl),
-    # top field (lsr, lsl), and sp's low field through a copy
-    for reg, (lo, w), out in (
-            ("r1", (0, 29), Invariant(0, "r1", 1, (-13304, 39944), (8, 0xFFFFFFF8), 0xF, 0x8)),
-            ("r1", (22, 4), Invariant(0, "r1", 1, (0, 0x30000000), (0, 0x30000000))),
-            ("r1", (31, 1), Invariant(0, "r1", 1, (0, 0), (0, 0))),
-            ("r1", (3, 29), Invariant(0, "r1", 1, full_s, (0x100, 0xFFFFFF00), 0, 0,
-                                      bit_relations=[(9, 8, True)])),
-            ("sp", (0, 20), Invariant(0, "sp", 1, (0x100000, 0x7FFFF000), full_u, 0xFFF, 0))):
+    # output-sensitive parts (outbits.py): low field (lsl), middle field (ubfx, lsl),
+    # top field (lsr, lsl), sp's low field through a copy; exact masks with holes (and,
+    # bic, movw/movt and); relations on the kept bits, with the other register as the
+    # reference (tst, lsls, lsrs, lsl + lsrs, movw/movt + tst; plus, minus, shifted,
+    # constants of every kind, sp on either side)
+    for reg, pr, out in (
+            ("r1", Projection(0x1FFFFFFF, 0, 29),
+             Invariant(0, "r1", 1, (-13304, 39944), (8, 0xFFFFFFF8), 0xF, 0x8)),
+            ("r1", Projection(0x3C00000, 22, 4),
+             Invariant(0, "r1", 1, (0, 0x30000000), (0, 0x30000000))),
+            ("r1", Projection(0x80000000, 31, 1), Invariant(0, "r1", 1, (0, 0), (0, 0))),
+            ("r1", Projection(0xFFFFFFF8, 3, 29), Invariant(0, "r1", 1, full_s,
+                                                           (0x100, 0xFFFFFF00), 0, 0,
+                                                           bit_relations=[(9, 8, True)])),
+            ("sp", Projection(0xFFFFF, 0, 20),
+             Invariant(0, "sp", 1, (0x100000, 0x7FFFF000), full_u, 0xFFF, 0)),
+            ("r1", Projection(0x84, 2, 6, True), Invariant(0, "r1", 1, (0, 4), (0, 4))),
+            ("r1", Projection(0xFFFF00FF, 0, 32, True),
+             Invariant(0, "r1", 1, full_s, (0, 0xFFFF00FE), 0x1, 0)),
+            ("r1", Projection(0x80000001, 0, 32, True),
+             Invariant(0, "r1", 1, (0, 1), (0, 1)))):
         iv = Invariant(0, reg, 1, full_s, full_u, relations=[Relation("r2", 1, 0, 0)])
-        iv.proj, iv.out = (lo, w), out
+        iv.proj, iv.out = pr, out
         specs += projected_specs(iv)
+    for x, rel, pr in (
+            ("r1", Relation("r2", 1, 0, 0), Projection(0xFF, 0, 8)),
+            ("r1", Relation("r2", 1, 3, 1), Projection(0x1FFFFFFF, 0, 29)),
+            ("r1", Relation("r2", -1, 0, 4190208), Projection(0x80000000, 31, 1)),
+            ("r1", Relation("r2", -1, 2, MASK - 6), Projection(0xFFF00000, 20, 12)),
+            ("r1", Relation("r2", 1, 9, 0x12345), Projection(0x0FFFF000, 12, 16)),
+            ("r1", Relation("r2", 1, 0, 0x1000), Projection(0x80000001, 0, 32, True)),
+            ("r1", Relation("sp", 1, 0, 8), Projection(0xFFFF, 0, 16)),
+            ("sp", Relation("r2", -1, 2, 0), Projection(0xFFFFF, 0, 20))):
+        specs.append(projected_relation_spec(x, rel, pr))
     kinds = {sp.kind for sp in specs}
     assert kinds >= {"signed range", "signed lower", "signed upper", "unsigned range",
                      "unsigned lower", "unsigned upper", "equal", "known bits", "known bit",
@@ -809,7 +866,11 @@ def test_probe_templates_match_unicorn():
     for form in ("cmn", "movw", "movt", "subw", "addw", "sub.w", "add.w", "eor.w", "tst",
                  "lsl #", "lsr #", "mov r10, sp", "#0x1000000", "lsl.w r10, r1, #3",
                  "ubfx r10, r1, #22, #4", "lsr.w r10, r1, #31", "lsl.w r10, r10, #31",
-                 "lsr.w r10, r1, #3", "lsl.w r10, r10, #12"):
+                 "lsr.w r10, r1, #3", "lsl.w r10, r10, #12", "and.w r10, r1, #0x84",
+                 "bic.w r10, r1, #0xff00", "and.w r10, r10, r1", "tst r11, #0xff",
+                 "lsls.w r11, r11, #3", "lsrs.w r11, r11, #20", "lsrs.w r11, r11, #16",
+                 "rsb.w r11, r2, #0", "eor.w r11, r11, r1", "tst r11, r12",
+                 "mov r11, r10", "eor.w r11, r11, r10"):
         assert form in texts, form
     lifted = assemble([("", x) for ls in lines for x in ls])
     rng = random.Random(7)
@@ -840,18 +901,18 @@ def test_probe_templates_match_unicorn():
 
 
 def test_probes_benign_sets_and_checks():
-    """poly_tomsg O3 at 0x32 with --all-bits (every bit checked, as the README's
-    tables before output bits): lr in [-1663, 4993] gives the range probe addw r4, lr,
+    """poly_tomsg O3 at 0x32 with --probe-mode original (every bit checked; the
+    original set of the default mode): lr in [-1663, 4993] gives the range probe addw r4, lr,
     #0x67f; cmp r4, #0x1a00 with benign {cz, CZ} (C clear, or equal) and bhi to the
     handler; lr odd gives tst lr, #1 with benign {z} and beq; the upper bound's exact
     set is stricter than le (no overflow, by the lower bound), so it needs a lookup
     and also has a bgt form with nzV added. 93 probes, passive ones at the 12 points
     after the site, whose flags are as in the README."""
     need()
-    rc, report, d, err = _poly(["--no-campaign", "--all-bits"])
+    rc, report, d, err = _poly(["--no-campaign", "--probe-mode", "original"])
     assert rc == 0, err
     assert d["settings"]["output_bits"] is False and len(d["probes"]) == 93
-    assert "output bits : off" in report
+    assert "probe mode  : original" in report and {p["family"] for p in d["probes"]} == {"both"}
     assert all(iv["projection"] is None and iv["output_mask"] == MASK for iv in d["invariants"])
     flags = {p["point"]: p["benign_text"] for p in d["probes"]
              if p["kind"] == "flags" and p["check"] == "lookup"}
@@ -925,9 +986,10 @@ def test_output_bits_need_outputs():
     dom.pop("outputs")
     rc, report, d, err = stage3(s2, dom, ["--no-campaign"])
     assert rc == 0, err
-    assert d["settings"]["output_bits"] is False and "output bits : off" in report
+    assert d["settings"]["output_bits"] is False and "probe mode  : combined" in report
     assert any("output-sensitive bits need the outputs" in n for n in d["notes"])
     assert all(iv["output_mask"] == MASK and not iv["projection"] for iv in d["invariants"])
+    assert d["probes"] and {p["family"] for p in d["probes"]} == {"both"}   # one set
 
 
 # ---------------------------------------------------------------------- symbolic core
@@ -1765,7 +1827,10 @@ def test_poly_tomsg_invariants():
     assert proj == dict(parse_invariant(x) for x in POLY_O3_OUT), \
         "\n".join(f"{k[0]:#x} {k[1]} {v}" for k, v in proj.items())
     assert [p["output_flags"] for p in d["points"]] == [""] * 13
-    assert not [p for p in d["probes"] if p["kind"] == "flags"]
+    assert d["settings"]["probe_mode"] == "combined"   # every register is narrowed: the
+    fam = [p["family"] for p in d["probes"]]           # original 93 and 51 output-sensitive
+    assert (fam.count("original"), fam.count("projected"), fam.count("both")) == (93, 51, 0)
+    assert not [p for p in d["probes"] if p["kind"] == "flags" and p["family"] != "original"]
     assert sum(1 for x in d["dropped_probes"] if "passive" in x[1]) == 12
     P = {(p["point"], p["what"]): p for p in d["probes"]}
     p = P[(0x32, "(lr << 3) in [-13304, 39944]")]
@@ -1773,7 +1838,8 @@ def test_poly_tomsg_invariants():
     p = P[(0x32, "(lr << 3) bit 3 = 1")]
     assert p["lines"] == ["lsl.w r4, lr, #3", "tst r4, #8"] and p["check"] == "beq"
     assert p["scratch"] == ["r4"] and p["scratch_free"] and p["bytes"] == 8
-    assert not [p for p in d["probes"] if p["point"] in (0x3e, 0x42, 0x12c)]   # every value
+    assert not [p for p in d["probes"] if p["point"] in (0x3e, 0x42, 0x12c)   # every value
+                and p["family"] == "projected"]
     table = (EXAMPLES / "README.md").read_text()
     text = {p["key"]: p["text"] for p in d["points"]}
     for iv in d["invariants"]:
@@ -1799,6 +1865,17 @@ POLY_O3_OUT = [   # the fields top-aligned, by hand: lr0 = 2a + 1665 in [-1663, 
     "0x10a r3 0 2130706432 0x0 0x7f000000 0x0=0x0",
     "0x12c r3 -2147483648 2130706432 0x0 0xff000000 0x0=0x0",   # the low byte: any value
 ]
+
+
+def _family(d: dict, fam: str) -> set:
+    """Ids of the probes in a set (original or projected; 'both' is in each)."""
+    return {p["id"] for p in d["probes"] if p["family"] in (fam, "both")}
+
+
+def _flagged_by(c: dict, ids: set, label: str) -> list[tuple[int, bool]]:
+    """(faulty, flagged by one of ids) of each run of the fault value label."""
+    i = c["faults"].index(label)
+    return [(r[8], bool(ids & set(r[9]))) for r in c["runs"] if r[3] == i]
 
 
 def _readme_out_row(iv: dict, text: dict) -> str:
@@ -1843,11 +1920,16 @@ def test_poly_tomsg_campaign():
     wb = d["campaigns"][1]["summary"]
     rng_ = wb["per_probe"][str(ids[(0x32, "(lr << 3) in [-13304, 39944]")])]
     assert 0 < rng_["tp"] < wb["tp"] < wb["faulty"] and wb["fp"] > 0
-    pf = wb["per_fault"]                 # bits 29-31 of lr never reach the message: those
-    for b in (29, 30, 31):               # flips are right-output runs, and no probe flags
-        v = pf[f"lr flip bit {b}"]       # them (every bit checked: all 128 flagged)
-        assert v["faulty"] == 0 and v["fp"] == 0 and v["runs"] == 128, (b, v)
-    assert pf["lr flip bit 28"]["tp"] == pf["lr flip bit 28"]["faulty"] == 128
+    proj, orig = _family(d, "projected"), _family(d, "original")
+    c = d["campaigns"][1]                # bits 29-31 of lr never reach the message: those
+    for b in (29, 30, 31):               # flips are right-output runs, which the original
+        rows = _flagged_by(c, proj, f"lr flip bit {b}")   # set flags (the whole-register
+        assert rows == [(0, False)] * 128, b              # range) and the output-sensitive
+        assert _flagged_by(c, orig, f"lr flip bit {b}") == [(0, True)] * 128   # set does not
+    assert _flagged_by(c, proj, "lr flip bit 28") == [(1, True)] * 128
+    bf = wb["by_family"]                 # the same TP, fewer false alarms; all probes
+    assert bf["projected"]["tp"] == bf["original"]["tp"] == wb["tp"]   # together = original
+    assert bf["projected"]["fp"] < bf["original"]["fp"] == wb["fp"]
     ops = {r[2] for r in d["campaigns"][1]["runs"]}       # stratified, not the first 128
     assert len(ops) == 128 and {-1664, -1663, -1, 0, 1, 1663, 1664} <= ops
     assert max(ops) - min(ops) == 3328
@@ -1915,23 +1997,24 @@ def test_decompose():
     proj = {(iv["point"], iv["reg"]): invariant_of(iv["projection"]) for iv in d["invariants"]
             if iv["projection"]}
     assert proj == dict(parse_invariant(x) for x in DECOMPOSE_OUT), proj
-    whole = " (a relation concerns the whole register)"
-    assert {x[1]: x[2] for x in d["dropped_probes"]
-            if x[1] in ("r12 = 4190208 - r1", "r0 = r3")} == {
-        "r12 = 4190208 - r1": "only (r12 & 0x80000000) of r12 can reach the outputs" + whole,
-        "r0 = r3": "not every bit of r3 can reach the outputs" + whole}
-    assert [p["what"] for p in d["probes"] if p["kind"] == "relation"] == ["r12 = 4177920 - r1"]
-    assert not [p for p in d["probes"] if p["kind"] == "flags" or p["point"] in (0xa, 0x22)]
+    assert [(p["family"], p["what"]) for p in d["probes"] if p["kind"] == "relation"] == [
+        ("both", "r12 = 4177920 - r1"), ("original", "r12 = 4190208 - r1"),
+        ("projected", "r12 = 4190208 - r1 on (r12 & 0x80000000)"), ("both", "r0 = r3")]
+    assert not [p for p in d["probes"] if p["family"] == "projected" and (
+        p["kind"] == "flags" or p["point"] == 0xa)]
     _check_campaigns("decompose", d)
+    proj = _family(d, "projected")
     for c in d["campaigns"]:
-        assert c["summary"]["faulty"] > 0 and c["summary"]["tpr"] == 1.0, c["model"]
-    by = {c["model"]: c["summary"] for c in d["campaigns"]}
-    assert by["skip"]["fp"] == 0 and by["reg-writeback"]["fpr"] < 0.01, \
-        (by["skip"]["fp"], by["reg-writeback"]["fpr"])
-    for m in ("reg-writeback", "computation"):
-        for b in range(26, 32):
-            v = by[m]["per_fault"][f"r3 flip bit {b}"]
-            assert v["faulty"] == 0 and v["fp"] == 0 and v["runs"] == 256, (m, b, v)
+        sm = c["summary"]
+        assert sm["faulty"] > 0 and sm["tpr"] == 1.0, c["model"]
+        assert sm["by_family"]["projected"]["tpr"] == sm["by_family"]["original"]["tpr"] == 1.0
+    by = {c["model"]: c["summary"]["by_family"] for c in d["campaigns"]}
+    assert by["skip"]["projected"]["fp"] == 0 < by["skip"]["original"]["fp"], by["skip"]
+    assert by["reg-writeback"]["projected"]["fpr"] < 0.01 < by["reg-writeback"]["original"]["fpr"]
+    for c in d["campaigns"]:
+        if c["model"] in ("reg-writeback", "computation"):
+            for b in range(26, 32):
+                assert _flagged_by(c, proj, f"r3 flip bit {b}") == [(0, False)] * 256, (c, b)
     table = (DECOMPOSE / "README.md").read_text()
     text = {p["key"]: p["text"] for p in d["points"]}
     for iv in d["invariants"]:

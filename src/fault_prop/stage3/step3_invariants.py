@@ -64,12 +64,13 @@ SymExec.fresh() made, SymResult.unknowns; the domain's byte_names), not by name.
 values: the number of 32-bit values inside both intervals with the known bits; its
 log2 is the register's free bits, and 32 minus that is the slack a probe can use.
 
-Output-sensitive field. When only a narrower field of the register can reach the
-outputs (Point.out_bits, outbits.py: bits lo .. lo + w - 1, the span of the mask), the
-same search runs on the field moved to the top of the register (project: (x >> lo)
-<< (32 - w), so its signed and unsigned order are the field's own; the bits below
-are zero by construction and count as implied) and gives Invariant.out; no register
-relations for it. Step 4 builds the probes from that one.
+Output-sensitive part. When only part of the register can reach the outputs
+(Point.out_bits, outbits.py), the same search runs on its projection (Projection: a
+contiguous field moved to the top of the register, (x >> lo) << (32 - w), so its
+signed and unsigned order are the field's own; for a mask with holes x & mask; the
+bits the projection clears are zero by construction and count as implied) and gives
+Invariant.out; no register relations for it (step 4 checks the register's relations
+on the kept bits). Step 4 builds the output-sensitive probes from it.
 """
 from __future__ import annotations
 
@@ -103,31 +104,65 @@ def signed(v: int) -> int:
     return v - (1 << 32) if v & SIGN else v
 
 
-def out_field(mask: int) -> tuple[int, int] | None:
-    """(lowest bit, width) of the bit field spanning mask, or None if that is the whole
-    register (or mask is empty)."""
-    if not mask:
+@dataclass(frozen=True)
+class Projection:
+    """The part of a register that can reach the outputs (outbits.py's mask), as a
+    value a probe can check:
+
+      field   the mask is contiguous, bits lo .. lo + width - 1: the field moved to
+              the top, (x >> lo) << (32 - width), so its signed and unsigned order are
+              the field's own; the bits below it are 0
+      exact   the mask has holes: x & mask, every other bit 0 (a span would keep the
+              holes' bits, which cannot reach the outputs)
+    """
+    mask: int
+    lo: int
+    width: int
+    exact: bool = False
+
+    @property
+    def keep(self) -> int:
+        """The register's bits the projection keeps."""
+        return self.mask if self.exact else ((1 << self.width) - 1) << self.lo
+
+    @property
+    def bits(self) -> int:
+        return bin(self.keep).count("1")
+
+    @property
+    def zeros(self) -> int:
+        """Bits of the projected value that are 0 by construction."""
+        return ~self.mask & MASK if self.exact else (1 << (32 - self.width)) - 1
+
+    def value(self, v: int) -> int:
+        if self.exact:
+            return v & self.mask
+        return ((v & MASK) >> self.lo) << (32 - self.width) & MASK
+
+    def term(self, t):
+        return t & self.mask if self.exact else z3.LShR(t, self.lo) << (32 - self.width)
+
+    def text(self, reg: str) -> str:
+        if self.exact or self.lo + self.width == 32:
+            return f"({reg} & {self.keep:#x})"
+        if self.lo == 0:
+            return f"({reg} << {32 - self.width})"
+        return f"(({reg} >> {self.lo}) << {32 - self.width})"
+
+
+def projection_of(mask: int, reg: str = "") -> Projection | None:
+    """The projection for a register's output-sensitive mask; None when there is
+    nothing to narrow (the whole register, or no bit at all). A mask with holes is
+    taken exactly (x & mask), except for sp, which and cannot read (its span then)."""
+    if not mask or mask == MASK:
         return None
     lo, hi = (mask & -mask).bit_length() - 1, mask.bit_length() - 1
-    return None if (lo, hi) == (0, 31) else (lo, hi - lo + 1)
-
-
-def project(v: int, lo: int, w: int) -> int:
-    """Bits lo .. lo + w - 1 of v moved to the top (bits 32 - w .. 31), zeros below:
-    in signed and unsigned order the field keeps its own order."""
-    return ((v & MASK) >> lo) << (32 - w) & MASK
-
-
-def project_term(t, lo: int, w: int):
-    return z3.LShR(t, lo) << (32 - w)
-
-
-def project_text(reg: str, lo: int, w: int) -> str:
-    if lo == 0:
-        return f"({reg} << {32 - w})"
-    if lo + w == 32:
-        return f"({reg} & {(MASK << lo) & MASK:#x})"
-    return f"(({reg} >> {lo}) << {32 - w})"
+    span = ((1 << (hi - lo + 1)) - 1) << lo
+    if mask != span and reg != "sp":
+        return Projection(mask, lo, hi - lo + 1, True)
+    if span == MASK:
+        return None
+    return Projection(span, lo, hi - lo + 1)
 
 
 # ---------------------------------------------------------------------- candidates
@@ -599,7 +634,11 @@ class Intervals:
     difference of two independent intervals)."""
 
     def __init__(self, dom: Domain):
+        # keyed by Z3 AST id: an id is unique only while its AST lives, so every term
+        # cached is kept alive here (a projected term built for one register and
+        # dropped could otherwise hand its id, and its interval, to another)
         self.memo: dict[int, tuple] = {}
+        self.keep: dict[int, object] = {}
         self.var: dict[str, tuple[int, int]] = {}
         mlo, mhi = min(r[0] for r in dom.memory), max(r[1] for r in dom.memory)
         for o, spec in dom.objects.items():
@@ -633,6 +672,7 @@ class Intervals:
             stack.pop()
             memo[k] = self._node(n, [memo[c.get_id()] for c in kids]) if z3.is_bv(n) \
                 else (None, None)
+            self.keep[k] = n
         return memo[t.get_id()]
 
     def _aff_iv(self, aff):
@@ -886,12 +926,11 @@ class Invariant:
     samples: int = 0               # (input, pass) samples at the point
     queries: int = 0
     out_mask: int = MASK           # its bits that can reach the outputs (outbits.py)
-    proj: tuple[int, int] | None = None   # (lowest bit, width) of the field those bits
-                                   # span, if narrower than the register
-    out: "Invariant | None" = None   # the invariant of that field, top-aligned (project)
+    proj: Projection | None = None   # how a probe narrows the register to them
+    out: "Invariant | None" = None   # the invariant of the projected value
 
     def proj_expr(self) -> str | None:
-        return None if self.proj is None else project_text(self.reg, *self.proj)
+        return None if self.proj is None else self.proj.text(self.reg)
 
     @property
     def free_bits(self) -> float:
@@ -1215,16 +1254,15 @@ def invariants(dom: Domain, sym: SymResult, points: dict[int, Point], samples: i
             inv.diversification_complete = decided
             inv.unknown_inputs = _unknown_vars(obs, reg, sym.unknowns)
             inv.out_mask = p.bits(reg)
-            inv.proj = out_field(inv.out_mask)
-            if inv.proj is not None:                  # only a field reaches the outputs:
-                lo, w = inv.proj                      # its own invariant, top-aligned
-                pobs = [Observation(o.key, o.index, {**o.regs, reg: project_term(
-                    o.regs[reg], lo, w)}, o.path) for o in obs]
-                pspl = [{**d, reg: project(d[reg], lo, w)} for d in psmp]
+            inv.proj = pr = projection_of(inv.out_mask, reg)
+            if pr is not None:                        # only part of it reaches the
+                pobs = [Observation(o.key, o.index, {**o.regs, reg: pr.term(o.regs[reg])},
+                                    o.path) for o in obs]          # outputs: its own
+                pspl = [{**d, reg: pr.value(d[reg])} for d in psmp]   # invariant
                 pinv = register_invariant(dom, p.key, reg, pobs, pspl, timeout_ms, ivs, canon)
-                pinv.implied_mask |= (1 << (32 - w)) - 1     # zero by construction
-                pinv.known_mask |= (1 << (32 - w)) - 1
-                pinv.known_value &= ~((1 << (32 - w)) - 1) & MASK
+                pinv.implied_mask |= pr.zeros             # zero by construction
+                pinv.known_mask |= pr.zeros
+                pinv.known_value &= ~pr.zeros & MASK
                 pinv.diversification_complete = decided
                 pinv.unknown_inputs = inv.unknown_inputs
                 pinv.out_mask, inv.out = inv.out_mask, pinv

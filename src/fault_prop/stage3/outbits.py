@@ -49,9 +49,10 @@ Sound by construction: a bit outside D_out[a][r] cannot reach an output, a store
 an address or a branch on any path from a, so a fault confined to such bits right
 after a leaves the outputs right (unless it also corrupts something else).
 
-Step 3 checks only these bits (the register's invariant over the projection onto
-them), step 4 builds the probes from that, and a passive probe observes only the
-flags in D_out. --all-bits switches this off.
+Step 3 proves the invariant of the projection onto these bits (step3_invariants.
+Projection: a contiguous field, or x & mask for a mask with holes), step 4 builds the
+output-sensitive (projected) probes from it, and their passive probes observe only
+the flags in D_out (--probe-mode: original, projected, or combined: both sets).
 """
 from __future__ import annotations
 

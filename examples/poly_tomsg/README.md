@@ -57,11 +57,13 @@ of its slices (skip and write-back: the rest of coefficient 8k+1's computation, 
 the `orr`s that collect the message byte) are the 13 candidate points; the 7 `strb`
 of the slice write only memory and are listed as unobserved. One path, 2597
 instructions, 32 passes through each point. Renamed, the 32 passes of a point are
-one computation on one coefficient, so the solver works on one representative: 709
-queries for the invariants (of the registers and of their output-sensitive fields),
-278 for the benign sets of 51 probes (16 s). The 12 points after the site set flags,
-but nothing reads those flags (the loop's `cmp` sets its own), so none of them is a
-passive probe. Every invariant is tight and follows from the code by hand
+one computation on one coefficient, so the solver works on one representative:
+710 queries for the invariants (of the registers and of their output-sensitive
+parts), 689 for the benign sets of 144 probes (27 s): the original set of 93
+(whole registers and every flag; the 12 points after the site set flags, so each has
+a passive probe) and the output-sensitive set of 51. Nothing reads the chain's flags
+(the loop's `cmp` sets its own), so the output-sensitive set has no passive probe.
+Every invariant is tight and follows from the code by hand
 (`tests/stage3/test_stage3.py`, `POLY_O3`): with a in [-1664, 1664],
 `lr = 2a + 1665` lies in [-1663, 4993] and is odd, and the chain multiplies it by 63,
 16127 and 80635 without overflow. Its signed range holds 0 but no value is 0 (lr is
@@ -117,9 +119,11 @@ lr0 << 3 = 8 lr0 does not overflow, so the site's field is lr's range times 8, o
 byte takes every value: those get no probe (the bit relations of `0x42` and `0x12c`
 concern bits the message does not read).
 
-**Probes** at the site (all 51 are in the report and the JSON; `--all-bits` gives the
-93 that check every bit, `lr in [-1663, 4993]` as `addw r4, lr, #0x67f` ; `cmp r4,
-#0x1a00` and so on):
+**Probes** at the site (all 144 are in the report and the JSON, each with its set).
+The original set checks lr whole: `lr in [-1663, 4993]` as `addw r4, lr, #0x67f` ;
+`cmp r4, #0x1a00` (bhi), `lr >= -1663`, `lr <= 4993` (lookup and bgt forms),
+`lr >= 0x1` unsigned (`cmp lr, #1`), `lr bit 0 = 1` (`tst lr, #1`, beq). The
+output-sensitive set checks bits 0-28:
 
 | probe | instructions | flags | benign | check |
 |---|---|---|---|---|
@@ -145,14 +149,16 @@ flagged by any probe; every faulty run returned with a wrong `msg` (no crash,
 hang, exit error or side effect). Only the output decides: a run whose `msg` is
 right counts as fault-free, and flagging it is a false alarm.
 
-| model | runs | faulty | right output | TP | FN | FP | TN | TPR | FPR | precision | accuracy |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| instruction skip | 4096 | 2051 | 2045 | 2051 | 0 | 2045 | 0 | **100.00 %** | 100.00 % | 50.07 % | 50.07 % |
-| register write-back corruption | 139,264 | 47,768 | 91,496 | 42,072 | 5696 | 37,632 | 53,864 | **88.08 %** | 41.13 % | 52.79 % | 68.89 % |
+| model | probe set | runs | faulty | right output | TP | FN | FP | TN | TPR | FPR | precision | accuracy |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| instruction skip | original | 4096 | 2051 | 2045 | 2051 | 0 | 2045 | 0 | **100.00 %** | 100.00 % | 50.07 % | 50.07 % |
+| instruction skip | output-sensitive | 4096 | 2051 | 2045 | 2051 | 0 | 2045 | 0 | **100.00 %** | 100.00 % | 50.07 % | 50.07 % |
+| register write-back corruption | original | 139,264 | 47,768 | 91,496 | 42,072 | 5696 | 49,920 | 41,576 | **88.08 %** | 54.56 % | 45.73 % | 60.06 % |
+| register write-back corruption | output-sensitive | 139,264 | 47,768 | 91,496 | 42,072 | 5696 | 37,632 | 53,864 | **88.08 %** | 41.13 % | 52.79 % | 68.89 % |
 
-With `--all-bits` (every bit checked, 93 probes) the write-back FP is 49,920 (FPR
-54.56 %, precision 45.73 %) at the same TP: the 12,288 flips of bits 29-31, which the
-message never reads, are no longer false alarms. `addw` sets no flags, so computation
+All 144 probes together detect what the original set detects. The output-sensitive
+set detects the same faulty runs with 12,288 fewer false alarms: the flips of bits
+29-31, which the message never reads. `addw` sets no flags, so computation
 corruption gives the same runs as write-back corruption. Every write-back run was
 activated but one (`lr = 0xffffffff` when it already is, a = -833).
 
@@ -161,7 +167,8 @@ change the message bit (`2a` and `2a + 1665` round to the same bit), hence the F
 100 %. Bit 0 does reach the message (for other values), so the output-sensitive bits
 cannot tell those apart.
 
-Register write-back corruption, per fault value (4096 runs each):
+Register write-back corruption, per fault value (4096 runs each; TP and FP of the
+output-sensitive set, the same as the original set's but for bits 29-31):
 
 | fault value | faulty | TP | FP |
 |---|---|---|---|
@@ -170,7 +177,7 @@ Register write-back corruption, per fault value (4096 runs each):
 | flip bit 8-10 | 317-961 | 0 | 149-784 |
 | flip bit 11, 12 | 1399, 3625 | 458, 2531 | 1107, 471 |
 | flip bit 13-28 | 245-4096 each | all | 0-3851 |
-| flip bit 29-31 | 0 | 0 | 0 (4096 each with `--all-bits`) |
+| flip bit 29-31 | 0 | 0 | 0 (original set: 4096 each) |
 | set 0 | 2047 | 2047 | 2049 |
 | set 0xffffffff | 2049 | 0 | 0 |
 
@@ -179,13 +186,14 @@ The 5696 undetected faulty runs are flips of bits 1-12 that keep `lr` odd and in
 also gives at this point. No probe downstream sees more: the chain after the site
 only multiplies `lr` by constants, so its invariants are those of `lr`. Telling
 these runs apart needs a relation between `lr` and the coefficient, which the
-`addw` overwrites. The false alarms left are corruptions the rounding absorbs for the
-value at hand: flipping bit 0 (`lr` even, 4096 runs) never changes
-`t = (lr * 80635 >> 28) & 1`, nor does `lr = 0` for half the values, nor many flips of
-bits 8-28; those bits do reach the message for other values. Bits 29-31 never do,
-and are no longer checked.
+`addw` overwrites. The output-sensitive set's false alarms are corruptions the
+rounding absorbs for the value at hand: flipping bit 0 (`lr` even, 4096 runs) never
+changes `t = (lr * 80635 >> 28) & 1`, nor does `lr = 0` for half the values, nor many
+flips of bits 8-28; those bits do reach the message for other values. Bits 29-31 never
+do, and only the original set checks them.
 
-Each probe as the only check, the best ones for write-back corruption:
+Each output-sensitive probe as the only check, the best ones for write-back
+corruption (the original `lr in [-1663, 4993]` alone: TP 40,025, FP 43,776):
 
 | probe | check | TP | FN | FP | TN | TPR | FPR | precision |
 |---|---|---|---|---|---|---|---|---|

@@ -32,14 +32,19 @@ the flag values it shows in every fault-free run with a valid input. Template li
 sp cannot be an operand of tst, eor or a shifted register (UNPREDICTABLE), so a probe
 that reads sp starts with mov v, sp and reads the copy.
 
-Output-sensitive bits (outbits.py, Point.out_bits / out_flags): a register none of
-whose bits can reach the outputs gets no probe; one whose output-sensitive bits span
-a narrower field is checked on that field, moved top-aligned into a scratch register
-v first (lsl.w v, x, #(32 - w) for a field from bit 0; lsr.w v, x, #lo ; lsl.w v, v,
-#lo for one up to bit 31; ubfx v, x, #lo, #w ; lsl.w v, v, #(32 - w) otherwise), with
-the templates on the field's invariant (Invariant.out); a field that takes every
-value gets none. A register relation is probed only if every bit of both registers
-counts. A passive probe observes only the flags that can reach the outputs, and none
+Two sets (--probe-mode; Probe.family): the original probes check whole registers
+and every flag; the projected (output-sensitive) ones only what can reach the
+outputs (outbits.py, Point.out_bits / out_flags); combined builds both, a probe that
+is the same in both once (family both). Projected: a register none of whose bits
+count gets no probe of its own; one with fewer is checked on its projection, put
+into a scratch register v first (lsl.w v, x, #(32 - w) for a field from bit 0; lsr.w
+v, x, #lo ; lsl.w v, v, #lo for one up to bit 31; ubfx v, x, #lo, #w ; lsl.w v, v,
+#(32 - w) otherwise; and.w / bic.w / movw, movt, and.w for a mask with holes), with
+the templates on its invariant (Invariant.out); a projected value that takes every
+value gets none. A register relation x = c +- (y << k) checks x with y as the
+reference, whatever y's own bits: as is when every bit of x counts, else on the kept
+bits of x (projected_relation_spec: z into t, eor with x, test of the kept bits). A
+passive probe observes only the flags that can reach the outputs, and there is none
 where no flag can.
 
 A probe is built only for what the invariant does not already give through another
@@ -97,8 +102,8 @@ from ..stage1.step2_lift import FLAG_REGS
 from ..stage2.step3_encode import assemble
 from .step1_load import Domain, Stage3Error
 from .step2_symexec import Observation, SymExec, SymResult, _State
-from .step3_invariants import (MASK, Canon, Invariant, Invariants, Point, count_values,
-                               project, project_text)
+from .step3_invariants import (MASK, Canon, Invariant, Invariants, Point, Projection,
+                               Relation, count_values)
 
 INT_MIN, INT_MAX = -(1 << 31), (1 << 31) - 1
 FLAG_ORDER = "NZCV"
@@ -355,11 +360,20 @@ def _via_copy(sp: Spec) -> Spec:
                 sp.intent)
 
 
-def project_lines(x: str, lo: int, w: int) -> list[str]:
-    """Lines putting the field of x (bits lo .. lo + w - 1) top-aligned into {v}."""
+def project_lines(x: str, pr: Projection) -> list[str]:
+    """Lines putting the projected value of x (Projection.value) into {v}."""
     pre, src = [], x
-    if x == "sp":                      # sp cannot be a shifted operand
+    if x == "sp":                      # sp cannot be a shifted or and operand
         pre, src = ["mov {v}, sp"], "{v}"
+    if pr.exact:                       # x & mask (never sp: projection_of)
+        m = pr.mask
+        if thumb_imm(m):
+            return pre + [f"and.w {{v}}, {src}, {_h(m)}"]
+        if thumb_imm(~m & MASK):
+            return pre + [f"bic.w {{v}}, {src}, {_h(~m & MASK)}"]
+        return pre + [f"movw {{v}}, {_h(m & 0xFFFF)}"] + \
+            ([f"movt {{v}}, {_h(m >> 16)}"] if m >> 16 else []) + [f"and.w {{v}}, {{v}}, {src}"]
+    lo, w = pr.lo, pr.width
     if lo == 0:
         return pre + [f"lsl.w {{v}}, {src}, #{32 - w}"]
     if lo + w == 32:
@@ -368,18 +382,75 @@ def project_lines(x: str, lo: int, w: int) -> list[str]:
 
 
 def projected_specs(inv: Invariant) -> list[Spec]:
-    """Probes for the output-sensitive field of a register (inv.proj, its invariant
-    inv.out): the field is put top-aligned into a scratch register, then the
-    templates check it like a register. No register relations (they concern the
-    whole register)."""
-    lo, w = inv.proj
-    x = inv.reg
-    name = project_text(x, lo, w)
+    """Probes for the output-sensitive part of a register (inv.proj, the invariant of
+    the projected value inv.out): the projected value is put into a scratch register,
+    then the templates check it like a register. Relations: projected_relation_spec."""
+    pr, x = inv.proj, inv.reg
+    name = pr.text(x)
     base = Invariant(**{**inv.out.__dict__, "reg": "{v}", "relations": []})
-    pre = project_lines(x, lo, w)
+    pre = project_lines(x, pr)
     return [Spec(sp.kind, x, sp.what.replace("{v}", name), pre + sp.lines, sp.observe, (x,),
-                 lambda v, f=sp.fn: f(project(v, lo, w)), None, sp.intent)
+                 lambda v, f=sp.fn: f(pr.value(v)), None, sp.intent)
             for sp in specs_for(base)]
+
+
+def _add_const(r: str, c: int, tmp: str) -> list[str]:
+    """Lines adding c to r (mod 2^32)."""
+    c &= MASK
+    n = -c & MASK
+    if c == 0:
+        return []
+    if thumb_imm(c):
+        return [f"add.w {r}, {r}, {_h(c)}"]
+    if thumb_imm(n):
+        return [f"sub.w {r}, {r}, {_h(n)}"]
+    if c <= 4095:
+        return [f"addw {r}, {r}, {_h(c)}"]
+    if n <= 4095:
+        return [f"subw {r}, {r}, {_h(n)}"]
+    return [f"movw {tmp}, {_h(c & 0xFFFF)}"] + ([f"movt {tmp}, {_h(c >> 16)}"] if c >> 16
+                                                else []) + [f"add.w {r}, {r}, {tmp}"]
+
+
+def _zero_test(r: str, m: int, tmp: str) -> list[str]:
+    """Lines setting Z iff r & m == 0 (r may be overwritten)."""
+    if thumb_imm(m):
+        return [f"tst {r}, {_h(m)}"]
+    lo, hi = (m & -m).bit_length() - 1, m.bit_length() - 1
+    w = hi - lo + 1
+    if m == ((1 << w) - 1) << lo:                     # a field
+        if lo == 0:
+            return [f"lsls.w {r}, {r}, #{32 - w}"]
+        if hi == 31:
+            return [f"lsrs.w {r}, {r}, #{lo}"]
+        return [f"lsl.w {r}, {r}, #{31 - hi}", f"lsrs.w {r}, {r}, #{32 - w}"]
+    return [f"movw {tmp}, {_h(m & 0xFFFF)}"] + ([f"movt {tmp}, {_h(m >> 16)}"] if m >> 16
+                                                else []) + [f"tst {r}, {tmp}"]
+
+
+def projected_relation_spec(x: str, r: Relation, pr: Projection) -> Spec:
+    """x = c + sign (y << k) on the bits of x the projection keeps: z = c + sign (y <<
+    k) into t, then t ^ x on those bits must be 0 (Z). y is the reference, whether or
+    not its own bits can reach the outputs; a borrow cannot leak into the kept bits
+    (xor, not subtraction)."""
+    y, k, c, sg, m = r.other, r.shift, r.const, r.sign, pr.keep
+    if sg > 0:
+        lines = [f"lsl.w {{t}}, {y}, #{k}"] if k else [f"mov {{t}}, {y}"]
+    else:
+        lines = [f"rsb.w {{t}}, {y}, #0"] + ([f"lsl.w {{t}}, {{t}}, #{k}"] if k else [])
+    lines += _add_const("{t}", c, "{u}") + [f"eor.w {{t}}, {{t}}, {x}"] + \
+        _zero_test("{t}", m, "{u}")
+
+    def fn(a, b):
+        z = (c + sg * ((b << k) & MASK)) & MASK
+        return (((z ^ a) & m) == 0) << 2
+    return _via_copy(Spec("relation", x, f"{r.text(x)} on {pr.text(x)}", lines, "Z", (x, y),
+                          fn, other=y))
+
+
+FAMILIES = ("original", "projected", "both")
+MODES = {"original": ("original", "both"), "projected": ("projected", "both"),
+         "combined": FAMILIES}
 
 
 def passive_spec(pt: Point, observe: str = "NZCV") -> Spec:
@@ -413,6 +484,9 @@ class Probe:
     executions: int = 0            # passes of the point over all paths
     possible_complete: bool = True     # 'possible' was enumerated to the end; else it
                                        # is every observed value (an over-approximation)
+    family: str = "both"           # original: checks bits (or flags) that cannot reach
+                                   # the outputs too; projected: only those that can;
+                                   # both: the same probe in either set
 
     @property
     def mask(self) -> int:
@@ -544,52 +618,61 @@ def _sound_branch(benign: set[int], possible: set[int], observe: str,
 
 
 def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Invariants,
-                 tool_dir: str | None = None, timeout_ms: int = 30000, seed: int = 31
-                 ) -> Probes:
+                 tool_dir: str | None = None, timeout_ms: int = 30000, seed: int = 31,
+                 probe_mode: str = "combined") -> Probes:
     t0 = time.time()
     by_key: dict[int, list[Observation]] = {}
     for o in sym.observations:
         by_key.setdefault(o.key, []).append(o)
-    raw: list[tuple[Point, Spec]] = []
+    raw: list[tuple[Point, Spec, str]] = []
     dropped: list[tuple[int, str, str]] = []
+    if probe_mode not in MODES:
+        raise Stage3Error(f"probe mode {probe_mode!r}: one of {', '.join(MODES)}")
+    want = MODES[probe_mode]
+
+    def add(pt, sp, fam):
+        if fam in want:
+            raw.append((pt, sp, fam))
     for key, pt in points.items():
         if pt.flags and by_key.get(key):
-            if pt.flags_out:
-                raw.append((pt, passive_spec(pt, pt.flags_out)))
+            out = pt.flags_out
+            if out == "NZCV":
+                add(pt, passive_spec(pt), "both")
             else:
-                dropped.append((key, f"NZCV after {pt.text} (passive)",
-                                "no flag can reach the outputs after it"))
+                add(pt, passive_spec(pt), "original")
+                if out:
+                    add(pt, passive_spec(pt, out), "projected")
+                elif probe_mode != "original":
+                    dropped.append((key, f"NZCV after {pt.text} (passive, output-sensitive)",
+                                    "no flag can reach the outputs after it"))
         for reg in pt.regs:
             iv = inv.by_reg.get((key, reg))
             if iv is None:
                 continue
+            same = iv.out_mask and iv.proj is None     # nothing to narrow: one set
+            for sp in specs_for(iv):
+                add(pt, sp, "both" if same else "original")
+            if same or probe_mode == "original":
+                continue
             if not iv.out_mask:
-                dropped.append((key, f"{reg} (every probe)",
+                dropped.append((key, f"{reg} (output-sensitive probes)",
                                 "no bit of it can reach the outputs after the point"))
                 continue
-            if iv.proj is not None:
-                if iv.out.values >= 1 << iv.proj[1] and not iv.out.bit_relations:
-                    dropped.append((key, f"{iv.proj_expr()} (every probe)",
-                                    "the field takes every value: nothing to check"))
-                else:
-                    raw.extend((pt, sp) for sp in projected_specs(iv))
-                for r in iv.relations:
-                    dropped.append((key, r.text(reg), f"only {iv.proj_expr()} of {reg} can "
-                                    "reach the outputs (a relation concerns the whole "
-                                    "register)"))
-                continue
-            for sp in specs_for(iv):
-                if sp.other is not None and pt.bits(sp.other) != MASK:
-                    dropped.append((key, sp.what, f"not every bit of {sp.other} can reach "
-                                    "the outputs (a relation concerns the whole register)"))
-                    continue
-                raw.append((pt, sp))
+            pr = iv.proj
+            if iv.out.values >= 1 << pr.bits and not iv.out.bit_relations:
+                dropped.append((key, f"{iv.proj_expr()} (output-sensitive probes)",
+                                "the projected value takes every value: nothing to check"))
+            else:
+                for sp in projected_specs(iv):
+                    add(pt, sp, "projected")
+            for r in iv.relations:                     # the other register is the
+                add(pt, projected_relation_spec(reg, r, pr), "projected")   # reference
     if not raw:
         return Probes([], dropped, time.time() - t0)
     # scratch registers: dead ones after the point first
     lines_all: list[list[str]] = []
     scratch_of: list[tuple[list[str], bool]] = []
-    for pt, sp in raw:
+    for pt, sp, _fam in raw:
         n = sp.scratch
         free = [r for r in pt.free_regs if r not in sp.reads]
         pick = free[:n]
@@ -610,7 +693,7 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
     probes: list[Probe] = []
     q = 0
     pos = 0
-    for (pt, sp), lines, (pick, ok) in zip(raw, lines_all, scratch_of):
+    for (pt, sp, fam), lines, (pick, ok) in zip(raw, lines_all, scratch_of):
         lifted = lifted_all[pos:pos + len(lines)]
         pos += len(lines)
         mask = sum(BIT[f] for f in sp.observe)
@@ -677,7 +760,7 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
         br = _branch(benign, possible, sp.observe)
         probes.append(Probe(0, pt.key, sp.kind, sp.reg, sp.other, sp.what, lines, sp.observe,
                             sp.reads, sp.fn, benign, possible, br, size, pick, ok, writes,
-                            live, pt.executions, possible_ok))
+                            live, pt.executions, possible_ok, fam))
         if br is None:                         # also the branch-only form, if one is sound
             cc = _sound_branch(benign, possible, sp.observe, sp.intent)
             if cc is not None:
@@ -685,7 +768,7 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
                 probes.append(Probe(0, pt.key, sp.kind, sp.reg, sp.other,
                                     f"{sp.what} (b{INVERSE[cc]} form)", lines, sp.observe,
                                     sp.reads, sp.fn, H, possible, INVERSE[cc], size, pick, ok,
-                                    writes, live, pt.executions, possible_ok))
+                                    writes, live, pt.executions, possible_ok, fam))
     for i, p in enumerate(probes):
         p.pid = i + 1
     return Probes(probes, dropped, time.time() - t0, q)

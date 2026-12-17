@@ -169,7 +169,8 @@ confirmed or searched by the solver), known bits, bit relations and relations to
 other registers (proposed by sampled valid inputs, proved by the solver). A backward
 bit-level analysis from the outputs gives, at every point, the bits of each register
 and the flags that can still change the outcome; a register is checked only on the
-field of those bits (`--all-bits`: every bit). Each invariant gives active probes from a template library
+field of those bits; by default Stage 3 builds both sets, the original probes and the
+output-sensitive ones, and reports each set's rates (`--probe-mode`). Each invariant gives active probes from a template library
 (`cmp`, `tst`, `eor`, `sub`), each assembled; where an instruction writes flags that
 can reach the outputs, the program's own flags there are a passive probe. The benign flag set of every probe
 is enumerated by the solver until no other value is satisfiable, so no fault-free

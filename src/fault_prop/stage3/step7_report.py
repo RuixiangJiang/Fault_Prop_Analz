@@ -63,7 +63,16 @@ from dataclasses import dataclass, field
 from .step1_load import Domain, Stage2Input
 from .step2_symexec import SymResult
 from .step3_invariants import MASK, Invariants, Point, Unobserved
-from .step4_probes import Probes, flags_text
+from .step4_probes import FAMILIES, Probes, flags_text
+
+SET = {"original": "orig", "projected": "proj", "both": "both"}
+
+
+def family_sets(pr: Probes) -> dict[str, list[int]]:
+    """The probe ids of each set: original (every bit and flag) and projected (only
+    what can reach the outputs); a probe in both sets is in each."""
+    return {"original": [p.pid for p in pr.probes if p.family in ("original", "both")],
+            "projected": [p.pid for p in pr.probes if p.family in ("projected", "both")]}
 from .faults import EFFECTS, FAULTY, Campaign
 
 
@@ -190,15 +199,22 @@ def print_report(r: Stage3Result) -> None:
     print(f"  probes      : {len(pr.probes)} probes, {pr.queries} solver queries for their "
           f"benign sets, {pr.seconds:.1f} s" + (f"; {len(pr.dropped)} not kept" if pr.dropped
                                                  else ""))
+    mode = r.settings.get("probe_mode", "combined")
+    fams = {f: sum(1 for p in pr.probes if p.family == f) for f in FAMILIES}
     if r.settings.get("output_bits"):
         narrowed = [iv for iv in inv.by_reg.values() if iv.proj is not None]
+        exact = [iv for iv in narrowed if iv.proj.exact]
         none_ = [iv for iv in inv.by_reg.values() if not iv.out_mask]
-        print(f"  output bits : probes check only what can reach the outputs; "
-              f"{len(narrowed)} registers narrowed to a field, {len(none_)} with no such bit, "
-              f"passive probes at {sum(1 for p in r.points.values() if p.flags and p.flags_out)}"
+        print(f"  output bits : {len(narrowed)} registers narrowed to what can reach the "
+              f"outputs ({len(exact)} by an exact mask), {len(none_)} with no such bit; "
+              f"flags that can at {sum(1 for p in r.points.values() if p.flags and p.flags_out)}"
               f" of {sum(1 for p in r.points.values() if p.flags)} flag-writing points")
-    else:
-        print("  output bits : off: every bit of every register and every flag is checked")
+    print(f"  probe mode  : {mode}: " + {
+        "original": "every bit of every register and every flag",
+        "projected": "only the bits and flags that can reach the outputs",
+        "combined": f"{fams['original']} original (they also check bits or flags that "
+                    f"cannot reach the outputs), {fams['projected']} output-sensitive, "
+                    f"{fams['both']} in both sets"}[mode])
     inc = r.incomplete
     print("  analysis    : " + ("complete (every solver query decided)" if not inc else
                                 f"not complete, {len(inc)} part(s): " + "; ".join(inc[:4])
@@ -241,13 +257,14 @@ def print_report(r: Stage3Result) -> None:
     print("Probes (flags: observed, benign: their values in fault-free runs, upper case = "
           "set; check: branch to the fault handler, or a lookup of the benign mask; "
           "kind flags: the program's own N:Z:C:V, no instruction)")
-    print(f"  {'id':>3}  {'point':<10}  {'checks':<34} {'instructions':<46} {'flags':<5} "
-          f"{'benign':<12} {'check':<6} {'bytes':>5}  scratch")
+    print(f"  {'id':>3}  {'point':<10}  {'set':<4}  {'checks':<34} {'instructions':<46} "
+          f"{'flags':<5} {'benign':<12} {'check':<6} {'bytes':>5}  scratch")
     for p in pr.probes:
         ins = "; ".join(p.lines) or "(none: the program's flags)"
         sc = ",".join(p.scratch) + ("" if p.scratch_free else " (not free)") if p.scratch else "-"
         lf = f"  saves {''.join(p.live_flags)}" if p.live_flags else ""
-        print(f"  {p.pid:>3}  {p.key:#010x}  {p.what:<34} {ins:<46} {p.observe:<5} "
+        print(f"  {p.pid:>3}  {p.key:#010x}  {SET[p.family]:<4}  {p.what:<34} {ins:<46} "
+              f"{p.observe:<5} "
               f"{','.join(flags_text(v, p.observe) for v in sorted(p.benign)):<12} "
               f"{check_text(p):<6} {p.size:>5}  {sc}{lf}")
     for key, what, why in pr.dropped[:20]:
@@ -295,6 +312,11 @@ def print_report(r: Stage3Result) -> None:
         print(f"  FPR         : {_pct(sm['fpr'])} ({sm['fp']} of {sm['correct_output']} "
               "runs with the right output flagged)")
         print(f"  precision   : {_pct(sm['precision'])}; accuracy {_pct(sm['accuracy'])}")
+        if mode == "combined":
+            for f, ids in family_sets(pr).items():
+                x = c.rates(ids)
+                print(f"  {f:<12}: TPR {_pct(x['tpr'])}, FPR {_pct(x['fpr'])} (TP "
+                      f"{x['tp']}, FP {x['fp']}; the {len(ids)} probes of that set alone)")
         if sm["detected_not_activated"]:
             print(f"  ERROR       : {sm['detected_not_activated']} runs detected without an "
                   "activated fault")
@@ -325,7 +347,8 @@ def to_json(path: str, r: Stage3Result) -> None:
     pts = [{"key": p.key, "key_hex": f"{p.key:#010x}", "text": p.text, "insns": p.insns,
             "regs": p.regs, "flags": p.flags, "it": p.it, "faults": p.faults, "site": p.site,
             "executions": p.executions, "free_regs": p.free_regs, "live_flags": p.live_flags,
-            "output_bits": {x: p.bits(x) for x in p.regs}, "output_flags": p.flags_out}
+            "output_bits": dict(p.out_bits) if p.out_bits else {x: MASK for x in p.regs},
+            "output_flags": p.flags_out}
            for p in r.points.values()]
 
     def inv_json(k, reg, iv):
@@ -343,7 +366,8 @@ def to_json(path: str, r: Stage3Result) -> None:
                 "unknown_inputs": iv.unknown_inputs, "samples": iv.samples,
                 "output_mask": iv.out_mask,
                 "projection": None if iv.out is None else {
-                    "lo": iv.proj[0], "width": iv.proj[1], "expr": iv.proj_expr(),
+                    "mode": "exact" if iv.proj.exact else "field", "mask": iv.proj.keep,
+                    "lo": iv.proj.lo, "width": iv.proj.width, "expr": iv.proj_expr(),
                     **inv_json(k, iv.proj_expr(), iv.out)}}
     invs = [inv_json(k, reg, iv) for (k, reg), iv in r.invariants.by_reg.items()]
     probes = [{"id": p.pid, "point": p.key, "kind": p.kind, "reg": p.reg, "other": p.other,
@@ -354,12 +378,16 @@ def to_json(path: str, r: Stage3Result) -> None:
                "check": check_text(p), "bytes": p.size, "instructions": len(p.lines),
                "scratch": p.scratch, "scratch_free": p.scratch_free,
                "writes_flags": p.writes_flags, "live_flags": p.live_flags,
-               "executions": p.executions, "possible_complete": p.possible_complete}
+               "executions": p.executions, "possible_complete": p.possible_complete,
+               "family": p.family}
               for p in r.probes.probes]
+    sets = family_sets(r.probes) if r.settings.get("probe_mode") == "combined" else {}
     camps = []
     for c in r.campaigns:
         sm = dict(c.summary())                    # a copy: the summary is kept
         sm["per_probe"] = {str(a): v for a, v in sm["per_probe"].items()}
+        if sets:                                  # combined: each set as the only one
+            sm["by_family"] = {f: c.rates(ids) for f, ids in sets.items()}
         camps.append({
             "site": c.site, "site_text": c.site_text, "fault": c.label, "model": c.model,
             "model_name": c.name, "targets": c.targets, "anchor": c.anchor,

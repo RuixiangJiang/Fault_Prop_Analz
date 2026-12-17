@@ -236,7 +236,8 @@ class SymExec:
         self.watch = set(watch)
         self.watched: dict[int, list[dict]] = {a: [] for a in self.watch}   # inputs per execution
         self.loaded: set[str] = set()            # objects some load reads
-        self._stack_memo: dict[int, bool] = {}
+        self._stack_memo: dict[int, bool] = {}   # by AST id: the ASTs are kept alive
+        self._stack_keep: dict[int, object] = {}  # (an id is unique only while its AST is)
 
     # ---------------------------------------------------------------- helpers
     def fresh(self, bits: int, what: str):
@@ -587,6 +588,7 @@ class SymExec:
             stack.pop()
             memo[k] = (z3.eq(n, self.dom.bases["stack"]) if not kids
                        else any(memo[c.get_id()] for c in kids))
+            self._stack_keep[k] = n
         return memo[t.get_id()]
 
     def nzcv(self, st: _State):

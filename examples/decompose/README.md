@@ -32,11 +32,12 @@ python -m fault_prop.stage3 s2.json --domain examples/decompose/domain.json \
 
 One path of 16 instructions; 10 candidate points (the site and the 9
 register-writing instructions of its slice; the `str` of `a0` at `0x30` writes only
-memory and is listed as unobserved), 548 solver queries for the invariants (of the
-registers and of their output-sensitive fields), 244 for the benign sets of 44
-probes (2 s). 9 of the points set flags, but nothing reads them before the next
-flag-setting instruction, so none is a passive probe (`--all-bits`: 75 probes, 18
-of them passive). Every invariant is tight (no solver timeout), and each follows from the code by hand
+memory and is listed as unobserved), 532 solver queries for the invariants (of the
+registers and of their output-sensitive parts), 410 for the benign sets of 86 probes
+(3 s): the original set of 75 (whole registers and every flag; 18 of them passive, at
+the 9 points whose instruction sets flags) and the output-sensitive set of 46, 35
+probes being in both. Nothing reads those flags before the next flag-setting
+instruction, so the output-sensitive set has no passive probe. Every invariant is tight (no solver timeout), and each follows from the code by hand
 and matches a brute force over every `a` in [0, Q-1] (`tests/stage3/test_stage3.py`,
 `DECOMPOSE_O3`):
 
@@ -81,43 +82,49 @@ into the 32-bit `r1`, so only its bits 0-22; `r12` only matters through its sign
 `r3 = 1025 m` (m = (a + 127) >> 7) is below 2^26, so its field is the whole value,
 times 64; in signed order it wraps at 2^25: the largest value below is 1025 x 32736,
 the smallest above 1025 x 32737. Bits 22-25 of the sum are `a1` and take all 16
-values, and the sign of `r12` both: no probe there. The relations at `0x22` (through
-r12's sign) and `0x32` (r3 is dead after `movs r0, r3`) are not probed; the one at
-`0x1a` is (both registers count in full).
+values, and the sign of `r12` both: no interval or bit probe there. Every relation is
+a check of its register with the other one as the reference: `r12 = 4177920 - r1` at
+`0x1a` and `r0 = r3` at `0x32` (r3 is dead after `movs r0, r3`, but r0 counts in full)
+are in both sets; `r12 = 4190208 - r1` at `0x22` is in the original set as is and in
+the output-sensitive set on r12's sign alone (`rsb`, add the constant, `eor` with r12,
+`tst #0x80000000`).
 
 **Campaign**: 1000 random inputs (a uniform in [0, Q-1]), one fault per run at
 the site; every run reached and injected, no fault-free run flagged, every faulty
 run returned with a wrong output (no crash, hang or exit error). The flags at
 entry are random (the domain allows any).
 
-| model | runs | faulty | right output | TP | FN | FP | TN | TPR | FPR | precision | accuracy |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| register write-back corruption | 34,000 | 6856 | 27,144 | 6856 | 0 | 72 | 27,072 | **100.00 %** | 0.27 % | 98.96 % | 99.79 % |
-| instruction skip | 1000 | 928 | 72 | 928 | 0 | 0 | 72 | **100.00 %** | 0.00 % | 100.00 % | 100.00 % |
-| computation corruption | 34,000 | 6856 | 27,144 | 6856 | 0 | 72 | 27,072 | **100.00 %** | 0.27 % | 98.96 % | 99.79 % |
+| model | probe set | runs | faulty | right output | TP | FN | FP | TN | TPR | FPR | precision | accuracy |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| register write-back corruption | original | 34,000 | 6856 | 27,144 | 6856 | 0 | 6072 | 21,072 | **100.00 %** | 22.37 % | 53.03 % | 82.14 % |
+| register write-back corruption | output-sensitive | 34,000 | 6856 | 27,144 | 6856 | 0 | 72 | 27,072 | **100.00 %** | 0.27 % | 98.96 % | 99.79 % |
+| instruction skip | original | 1000 | 928 | 72 | 928 | 0 | 37 | 35 | **100.00 %** | 51.39 % | 96.17 % | 96.30 % |
+| instruction skip | output-sensitive | 1000 | 928 | 72 | 928 | 0 | 0 | 72 | **100.00 %** | 0.00 % | 100.00 % | 100.00 % |
+| computation corruption | original | 34,000 | 6856 | 27,144 | 6856 | 0 | 6072 | 21,072 | **100.00 %** | 22.37 % | 53.03 % | 82.14 % |
+| computation corruption | output-sensitive | 34,000 | 6856 | 27,144 | 6856 | 0 | 72 | 27,072 | **100.00 %** | 0.27 % | 98.96 % | 99.79 % |
 
-With `--all-bits` (every bit and flag checked, 75 probes) the FPRs are 22.37 %, 51.39 %
-and 22.37 % (FP 6072, 37, 6072) at the same TPR.
+All 86 probes together detect what the original set detects (the output-sensitive
+set adds no detected run here).
 
 `adds.w` at the site writes N, Z, C and V, but computation corruption sets only N
 and Z from the wrong result and nothing reads them before the next flag-setting
 instruction, so it gives exactly the write-back runs.
 
-A skipped `adds.w` leaves the flags of the caller. With every flag checked, the
-passive probe at the site (`nzcv` or `nZcv` in every fault-free run) flags a skip
-whenever those differ, 37 of the 72 skips that leave the output right; but the next
-`adds.w` overwrites them before anything reads them, so by default there is no such
+A skipped `adds.w` leaves the flags of the caller. The original set's passive probe at
+the site (`nzcv` or `nZcv` in every fault-free run) flags a skip whenever those
+differ, 37 of the 72 skips that leave the output right; but the next `adds.w`
+overwrites them before anything reads them, so the output-sensitive set has no such
 probe and no skip false alarm.
 
 One probe alone reaches the whole TPR with no false alarm: the range of the output
-`a0` at `0x2e` (`r1 in [-261888, 261888]`, probe 37: `sub`, then an unsigned
-compare, `bhi` to the handler) detects 6856 of 6856 faulty write-back runs and 928
-of 928 faulty skips, and flags none of the runs with the right output. The unsigned
-range of `r12` at `0x1a` (`[0x3bc100, 0xffc3deff]`, probe 24) catches every faulty
-skip too, with no false alarm. With every bit checked, 6072 write-back false alarms
-came from probes on intermediate values: a corrupted `a1 * 1025` out of its range in
+`a0` at `0x2e` (`r1 in [-261888, 261888]`, probe 76, in both sets: `sub`, then an
+unsigned compare, `bhi` to the handler) detects 6856 of 6856 faulty write-back runs
+and 928 of 928 faulty skips, and flags none of the runs with the right output. The
+unsigned range of `r12` at `0x1a` (`[0x3bc100, 0xffc3deff]`, probe 48) catches every
+faulty skip too, with no false alarm. The original set's 6072 write-back false alarms
+come from probes on intermediate values: a corrupted `a1 * 1025` out of its range in
 bits 26-31, which the `ubfx` then drops (and the passive probe at `0x0a`, 1072 of
 them). Checking only bits 0-25 leaves 72: `r3 = 0xffffffff`, whose field is out of
-range (probe 4, `(r3 << 6) <= 0xfffff000` unsigned), but for those inputs bits 22-25
+range (probe 10, `(r3 << 6) <= 0xfffff000` unsigned), but for those inputs bits 22-25
 of the sum still give the right `a1`. Stage 4's cheapest choice here is still that
 one probe (22 bytes as built; two scratch registers).
