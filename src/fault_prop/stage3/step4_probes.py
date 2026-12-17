@@ -32,6 +32,16 @@ the flag values it shows in every fault-free run with a valid input. Template li
 sp cannot be an operand of tst, eor or a shifted register (UNPREDICTABLE), so a probe
 that reads sp starts with mov v, sp and reads the copy.
 
+Output-sensitive bits (outbits.py, Point.out_bits / out_flags): a register none of
+whose bits can reach the outputs gets no probe; one whose output-sensitive bits span
+a narrower field is checked on that field, moved top-aligned into a scratch register
+v first (lsl.w v, x, #(32 - w) for a field from bit 0; lsr.w v, x, #lo ; lsl.w v, v,
+#lo for one up to bit 31; ubfx v, x, #lo, #w ; lsl.w v, v, #(32 - w) otherwise), with
+the templates on the field's invariant (Invariant.out); a field that takes every
+value gets none. A register relation is probed only if every bit of both registers
+counts. A passive probe observes only the flags that can reach the outputs, and none
+where no flag can.
+
 A probe is built only for what the invariant does not already give through another
 probe of the same register: bounds only for a side that is not the end of the
 32-bit range, the unsigned interval only if it excludes values the signed one
@@ -87,7 +97,8 @@ from ..stage1.step2_lift import FLAG_REGS
 from ..stage2.step3_encode import assemble
 from .step1_load import Domain, Stage3Error
 from .step2_symexec import Observation, SymExec, SymResult, _State
-from .step3_invariants import MASK, Canon, Invariant, Invariants, Point, count_values
+from .step3_invariants import (MASK, Canon, Invariant, Invariants, Point, count_values,
+                               project, project_text)
 
 INT_MIN, INT_MAX = -(1 << 31), (1 << 31) - 1
 FLAG_ORDER = "NZCV"
@@ -344,9 +355,37 @@ def _via_copy(sp: Spec) -> Spec:
                 sp.intent)
 
 
-def passive_spec(pt: Point) -> Spec:
-    """The program's own flags right after the point: no instruction, N:Z:C:V read."""
-    return Spec("flags", "nzcv", f"NZCV after {pt.text}", [], "NZCV", ("nzcv",),
+def project_lines(x: str, lo: int, w: int) -> list[str]:
+    """Lines putting the field of x (bits lo .. lo + w - 1) top-aligned into {v}."""
+    pre, src = [], x
+    if x == "sp":                      # sp cannot be a shifted operand
+        pre, src = ["mov {v}, sp"], "{v}"
+    if lo == 0:
+        return pre + [f"lsl.w {{v}}, {src}, #{32 - w}"]
+    if lo + w == 32:
+        return pre + [f"lsr.w {{v}}, {src}, #{lo}", f"lsl.w {{v}}, {{v}}, #{lo}"]
+    return pre + [f"ubfx {{v}}, {src}, #{lo}, #{w}", f"lsl.w {{v}}, {{v}}, #{32 - w}"]
+
+
+def projected_specs(inv: Invariant) -> list[Spec]:
+    """Probes for the output-sensitive field of a register (inv.proj, its invariant
+    inv.out): the field is put top-aligned into a scratch register, then the
+    templates check it like a register. No register relations (they concern the
+    whole register)."""
+    lo, w = inv.proj
+    x = inv.reg
+    name = project_text(x, lo, w)
+    base = Invariant(**{**inv.out.__dict__, "reg": "{v}", "relations": []})
+    pre = project_lines(x, lo, w)
+    return [Spec(sp.kind, x, sp.what.replace("{v}", name), pre + sp.lines, sp.observe, (x,),
+                 lambda v, f=sp.fn: f(project(v, lo, w)), None, sp.intent)
+            for sp in specs_for(base)]
+
+
+def passive_spec(pt: Point, observe: str = "NZCV") -> Spec:
+    """The program's own flags right after the point (those in observe): no
+    instruction, N:Z:C:V read."""
+    return Spec("flags", "nzcv", f"{observe} after {pt.text}", [], observe, ("nzcv",),
                 lambda v: v & 0xF)
 
 
@@ -512,14 +551,39 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
     for o in sym.observations:
         by_key.setdefault(o.key, []).append(o)
     raw: list[tuple[Point, Spec]] = []
+    dropped: list[tuple[int, str, str]] = []
     for key, pt in points.items():
         if pt.flags and by_key.get(key):
-            raw.append((pt, passive_spec(pt)))
+            if pt.flags_out:
+                raw.append((pt, passive_spec(pt, pt.flags_out)))
+            else:
+                dropped.append((key, f"NZCV after {pt.text} (passive)",
+                                "no flag can reach the outputs after it"))
         for reg in pt.regs:
             iv = inv.by_reg.get((key, reg))
-            if iv is not None:
-                raw.extend((pt, sp) for sp in specs_for(iv))
-    dropped: list[tuple[int, str, str]] = []
+            if iv is None:
+                continue
+            if not iv.out_mask:
+                dropped.append((key, f"{reg} (every probe)",
+                                "no bit of it can reach the outputs after the point"))
+                continue
+            if iv.proj is not None:
+                if iv.out.values >= 1 << iv.proj[1] and not iv.out.bit_relations:
+                    dropped.append((key, f"{iv.proj_expr()} (every probe)",
+                                    "the field takes every value: nothing to check"))
+                else:
+                    raw.extend((pt, sp) for sp in projected_specs(iv))
+                for r in iv.relations:
+                    dropped.append((key, r.text(reg), f"only {iv.proj_expr()} of {reg} can "
+                                    "reach the outputs (a relation concerns the whole "
+                                    "register)"))
+                continue
+            for sp in specs_for(iv):
+                if sp.other is not None and pt.bits(sp.other) != MASK:
+                    dropped.append((key, sp.what, f"not every bit of {sp.other} can reach "
+                                    "the outputs (a relation concerns the whole register)"))
+                    continue
+                raw.append((pt, sp))
     if not raw:
         return Probes([], dropped, time.time() - t0)
     # scratch registers: dead ones after the point first
@@ -582,7 +646,7 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
             if not possible_ok:                  # not finished: every observed value, so
                 possible = {v & mask for v in range(16)}  # the branch choice stays sound
         else:
-            possible = set(range(16))
+            possible = {v & mask for v in range(16)}
         # benign set over the union of the point's passes
         passes = canon.passes(by_key.get(pt.key, []), list(sp.reads))
         s = z3.Solver()

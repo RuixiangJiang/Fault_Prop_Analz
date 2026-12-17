@@ -14,6 +14,7 @@ import sys
 
 from ..stage1.step2_lift import lift
 from .faults import check_model, default_models, fault_values
+from .outbits import mark_points
 from .step1_load import MAX_RUNS, Stage3Error, load_domain, load_stage2
 from .step2_symexec import SymExec
 from .step3_invariants import TIMEOUT_MS, candidate_points, invariants
@@ -25,7 +26,7 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
             inputs: int | None = None, seed: int = 11, progress=None,
             models: list[str] | None = None, fault_regs: tuple[str, ...] = (),
             max_steps: int = 200000, samples: int = 32, timeout_ms: int = TIMEOUT_MS,
-            tool_dir: str | None = None) -> Stage3Result:
+            tool_dir: str | None = None, all_bits: bool = False) -> Stage3Result:
     s2 = load_stage2(s2_path)
     lifted = lift(s2.patched)
     code = (min(i.addr for i in s2.patched), max(i.end for i in s2.patched))
@@ -52,6 +53,8 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
     points, unobserved, pnotes = candidate_points(                          # step 3a
         s2, lifted, dom, (lambda f: models) if models else None, tuple(fault_regs), entry)
     notes += pnotes
+    if not all_bits:                         # only the bits that can reach the outputs
+        notes += mark_points(points, lifted, dom)[1]
     it_last = {k for k, p in points.items() if p.it is not None}
     sx = SymExec(lifted, dom, set(points), it_last, watch=sites,            # step 2
                  timeout_ms=timeout_ms)
@@ -89,7 +92,8 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
     settings = {"seed": seed, "sample_seed": seed + 10, "samples": samples,
                 "timeout_ms": timeout_ms, "campaign": campaign, "inputs": inputs,
                 "fault_models": models, "fault_regs": list(fault_regs),
-                "max_steps": max_steps, "planned_runs": planned}
+                "max_steps": max_steps, "planned_runs": planned,
+                "output_bits": not all_bits and dom.has_outputs}
     return Stage3Result(s2, dom, domain_path if isinstance(domain_path, str) else "(inline)",
                         entry, sym, points, inv, probes, camps, notes, unobserved, settings)
 
@@ -149,6 +153,10 @@ def main(argv=None) -> int:
     ap.add_argument("--tool-dir", metavar="DIR",
                     help="directory containing arm-none-eabi-as/ld/objdump (the probes are "
                          "assembled with GNU as)")
+    ap.add_argument("--all-bits", action="store_true",
+                    help="check every bit of every candidate register and every flag "
+                         "(default: only the bits and flags that can still reach the "
+                         "function's outputs; see the README)")
     ap.add_argument("--seed", type=int, default=11)
     a = ap.parse_args(argv)
 
@@ -161,7 +169,7 @@ def main(argv=None) -> int:
                     [x.strip() for x in a.fault_models.split(",") if x.strip()]
                     if a.fault_models else None,
                     tuple(x.strip() for x in (a.fault_regs or "").split(",") if x.strip()),
-                    a.max_steps, a.samples, a.timeout, a.tool_dir)
+                    a.max_steps, a.samples, a.timeout, a.tool_dir, a.all_bits)
     except Stage3Error as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

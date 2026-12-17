@@ -1,5 +1,6 @@
-@ after an external call r0 is unknown: r3 = r0 + 1 has no range, but the relation to r0 holds whatever the callee returns. The call gets the faulted r1, so Stage 1 lets the callee corrupt the saved lr: pop {r4, pc} may go anywhere, and the push is in the slice too; its sp (stack base + 16 - 8, the base 8-aligned inside the memory with 80 bytes above it) is a candidate
+@ after an external call r0 is unknown: r3 = r0 + 1 has no range, but the relation to r0 holds whatever the callee returns. The call gets the faulted r1, so Stage 1 lets the callee corrupt the saved lr: pop {r4, pc} may go anywhere, and the push is in the slice too; its sp (stack base + 16 - 8, the base 8-aligned inside the memory with 80 bytes above it) is a candidate (--all-bits: r0 is not an output, so by default the relation, which also checks r0, is not probed)
 @ stage1: --fault 0x08000002 --noalias
+@ stage3: --all-bits
 @ domain: {"objects": {"buf": {"size": 8, "align": 4, "elements": {"type": "uint32", "range": [0, 9]}}}, "registers": {"r0": "buf"}, "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 16, "outputs": {"registers": ["r3"]}, "preserve": {"objects": ["buf"]}}
 @ invariant: 0x08000002 r1 0 9 0x0 0x9 0x0=0x0
 @ invariant: 0x08000004 r2 1 10 0x1 0xa 0x0=0x0 | r2 = r1 + 1

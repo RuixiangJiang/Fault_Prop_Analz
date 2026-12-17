@@ -57,10 +57,11 @@ of its slices (skip and write-back: the rest of coefficient 8k+1's computation, 
 the `orr`s that collect the message byte) are the 13 candidate points; the 7 `strb`
 of the slice write only memory and are listed as unobserved. One path, 2597
 instructions, 32 passes through each point. Renamed, the 32 passes of a point are
-one computation on one coefficient, so the solver works on one representative: 119
-queries for the invariants, 411 for the benign sets of 93 probes (19 s). The 12
-points after the site set flags, so each also has a passive probe: the program's own
-N:Z:C:V there. Every invariant is tight and follows from the code by hand
+one computation on one coefficient, so the solver works on one representative: 709
+queries for the invariants (of the registers and of their output-sensitive fields),
+278 for the benign sets of 51 probes (16 s). The 12 points after the site set flags,
+but nothing reads those flags (the loop's `cmp` sets its own), so none of them is a
+passive probe. Every invariant is tight and follows from the code by hand
 (`tests/stage3/test_stage3.py`, `POLY_O3`): with a in [-1664, 1664],
 `lr = 2a + 1665` lies in [-1663, 4993] and is odd, and the chain multiplies it by 63,
 16127 and 80635 without overflow. Its signed range holds 0 but no value is 0 (lr is
@@ -87,22 +88,52 @@ constants.
 After `lsr #27`, lr is 0, 1, 2 (a >= 0) or 31 (a < 0): bits 2-4 are equal. The last
 `orr` adds 0, 1 or 15 shifted by 7: bits 8-10 are equal.
 
-**Probes** at the site (all 93 are in the report and the JSON):
+**Output-sensitive bits.** The message bit is `t = (80635 lr0 >> 28) & 1`, bit 28 of
+the product: `lsr #27` and `and #2` keep only that bit, and the product's low 29 bits
+need only the low 29 bits of its factors (carries go up). So right after the site
+only bits 0-28 of lr can change the message, after `adds.w ... lsl #2` only bit 28,
+after the `orr`s the byte `strb` writes; no flag of the chain is read. Each register
+is checked on that field alone, moved to the top of a scratch register; the field's
+own invariant, by hand (`POLY_O3_OUT`):
+
+| point | reg | output bits | field | signed | unsigned | known bits | relations |
+|---|---|---|---|---|---|---|---|
+| `0x0032` | lr | 0x1fffffff | `(lr << 3)` | [-13304, 39944] | [0x8, 0xfffffff8] | bits 0x8 = 0x8 | - |
+| `0x0036` | r4 | 0x1fffff | `(r4 << 11)` | [-214566912, 644216832] | [0x1f800, 0xfffe0800] | bits 0x800 = 0x800 | - |
+| `0x003a` | lr | 0x1fffffff | `(lr << 3)` | [-214553608, 644176888] | [0x1f7f8, 0xfffe0808] | bits 0x8 = 0x8 | - |
+| `0x003e` | lr | 0x10000000 | `((lr >> 28) << 31)` | [-2147483648, 0] | [0x0, 0x80000000] | - | - |
+| `0x0042` | lr | 0x2 | `((lr >> 1) << 31)` | [-2147483648, 0] | [0x0, 0x80000000] | - | - |
+| `0x0046` | lr | 0xff | `(lr << 24)` | [0, 33554432] | [0x0, 0x2000000] | bits 0x1000000 = 0x0 | - |
+| `0x004a` | r3 | 0xff | `(r3 << 24)` | [0, 50331648] | [0x0, 0x3000000] | - | - |
+| `0x0070` | r3 | 0xff | `(r3 << 24)` | [0, 117440512] | [0x0, 0x7000000] | - | - |
+| `0x0096` | r3 | 0xff | `(r3 << 24)` | [0, 251658240] | [0x0, 0xf000000] | - | - |
+| `0x00bc` | r3 | 0xff | `(r3 << 24)` | [0, 520093696] | [0x0, 0x1f000000] | - | - |
+| `0x00e4` | r3 | 0xff | `(r3 << 24)` | [0, 1056964608] | [0x0, 0x3f000000] | - | - |
+| `0x010a` | r3 | 0xff | `(r3 << 24)` | [0, 2130706432] | [0x0, 0x7f000000] | - | - |
+| `0x012c` | r3 | 0xff | `(r3 << 24)` | [-2147483648, 2130706432] | [0x0, 0xff000000] | - | - |
+
+lr0 << 3 = 8 lr0 does not overflow, so the site's field is lr's range times 8, odd
+(bit 3). The single bits at `0x3e` and `0x42` take both values, and at `0x12c` the
+byte takes every value: those get no probe (the bit relations of `0x42` and `0x12c`
+concern bits the message does not read).
+
+**Probes** at the site (all 51 are in the report and the JSON; `--all-bits` gives the
+93 that check every bit, `lr in [-1663, 4993]` as `addw r4, lr, #0x67f` ; `cmp r4,
+#0x1a00` and so on):
 
 | probe | instructions | flags | benign | check |
 |---|---|---|---|---|
-| `lr in [-1663, 4993]` | `addw r4, lr, #0x67f` ; `cmp r4, #0x1a00` | C Z | `cz` `CZ` | `bhi` |
-| `lr >= -1663` | `movw r4, #0xf981` ; `movt r4, #0xffff` ; `cmp lr, r4` | N V | `nv` | `bmi` |
-| `lr <= 4993` | `movw r4, #0x1381` ; `cmp lr, r4` | N Z V | `nZv` `Nzv` | lookup |
-| `lr <= 4993` (bgt form) | the same | N Z V | `nzV` `nZv` `Nzv` | `bgt` |
-| `lr >= 0x1` unsigned | `cmp lr, #1` | C | `C` | `bcc` |
-| `lr bit 0 = 1` | `tst lr, #1` | Z | `z` | `beq` |
+| `(lr << 3) in [-13304, 39944]` | `lsl.w r12, lr, #3` ; `movw r4, #0xcc08` ; `movt r4, #0xffff` ; `sub.w r4, r12, r4` ; `cmp r4, #0xd000` | C Z | `cz` `CZ` | `bhi` |
+| `(lr << 3) >= -13304` | `lsl.w r12, lr, #3` ; `movw r4, #0xcc08` ; `movt r4, #0xffff` ; `cmp r12, r4` | N V | `nv` | `bmi` |
+| `(lr << 3) <= 39944` | `lsl.w r12, lr, #3` ; `movw r4, #0x9c08` ; `cmp r12, r4` | N Z V | `nZv` `Nzv` | lookup |
+| `(lr << 3) <= 39944` (bgt form) | the same | N Z V | `nzV` `nZv` `Nzv` | `bgt` |
+| `(lr << 3) >= 0x8` unsigned | `lsl.w r4, lr, #3` ; `cmp r4, #8` | C | `C` | `bcc` |
+| `(lr << 3) bit 3 = 1` | `lsl.w r4, lr, #3` ; `tst r4, #8` | Z | `z` | `beq` |
 
-`addw` sets no flags, so the site has no passive probe. After `rsbs r4, lr, lr, lsl
-#6` (`0x36`) the program's flags are `nzCv` or `Nzcv` in every fault-free run (r4 is
-never 0), a passive probe with a lookup and its `beq` form.
-
-r4 is dead after `0x32`, so every scratch register there is free.
+`addw` sets no flags, so the site has no passive probe anyway. r4 is dead after
+`0x32`; r12 (the loop's end pointer) is not, so a probe with two scratch registers
+must save it (Stage 4's cost). The field costs one `lsl.w`, and the range's constants
+times 8 need `movw`/`movt` (20 bytes instead of 8).
 
 **Campaign**: each input faults one execution k of `0x32`, whose coefficient
 `a[8k+1]` takes the value v; the other coefficients are random. The 32 executions x
@@ -117,15 +148,18 @@ right counts as fault-free, and flagging it is a false alarm.
 | model | runs | faulty | right output | TP | FN | FP | TN | TPR | FPR | precision | accuracy |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | instruction skip | 4096 | 2051 | 2045 | 2051 | 0 | 2045 | 0 | **100.00 %** | 100.00 % | 50.07 % | 50.07 % |
-| register write-back corruption | 139,264 | 47,768 | 91,496 | 42,072 | 5696 | 49,920 | 41,576 | **88.08 %** | 54.56 % | 45.73 % | 60.06 % |
+| register write-back corruption | 139,264 | 47,768 | 91,496 | 42,072 | 5696 | 37,632 | 53,864 | **88.08 %** | 41.13 % | 52.79 % | 68.89 % |
 
-`addw` sets no flags, so computation corruption gives the same runs as write-back
-corruption. Every write-back run was activated but one (`lr = 0xffffffff` when it
-already is, a = -833).
+With `--all-bits` (every bit checked, 93 probes) the write-back FP is 49,920 (FPR
+54.56 %, precision 45.73 %) at the same TP: the 12,288 flips of bits 29-31, which the
+message never reads, are no longer false alarms. `addw` sets no flags, so computation
+corruption gives the same runs as write-back corruption. Every write-back run was
+activated but one (`lr = 0xffffffff` when it already is, a = -833).
 
-A skip leaves `lr = 2a`: even, so `tst lr, #1` flags every skip; half of them do
-not change the message bit (`2a` and `2a + 1665` round to the same bit), hence the
-FPR of 100 %.
+A skip leaves `lr = 2a`: even, so the parity flags every skip; half of them do not
+change the message bit (`2a` and `2a + 1665` round to the same bit), hence the FPR of
+100 %. Bit 0 does reach the message (for other values), so the output-sensitive bits
+cannot tell those apart.
 
 Register write-back corruption, per fault value (4096 runs each):
 
@@ -136,7 +170,7 @@ Register write-back corruption, per fault value (4096 runs each):
 | flip bit 8-10 | 317-961 | 0 | 149-784 |
 | flip bit 11, 12 | 1399, 3625 | 458, 2531 | 1107, 471 |
 | flip bit 13-28 | 245-4096 each | all | 0-3851 |
-| flip bit 29-31 | 0 | 0 | 4096 each |
+| flip bit 29-31 | 0 | 0 | 0 (4096 each with `--all-bits`) |
 | set 0 | 2047 | 2047 | 2049 |
 | set 0xffffffff | 2049 | 0 | 0 |
 
@@ -145,25 +179,28 @@ The 5696 undetected faulty runs are flips of bits 1-12 that keep `lr` odd and in
 also gives at this point. No probe downstream sees more: the chain after the site
 only multiplies `lr` by constants, so its invariants are those of `lr`. Telling
 these runs apart needs a relation between `lr` and the coefficient, which the
-`addw` overwrites. The false alarms are corruptions the message bit does not depend
-on: flipping bit 0 (`lr` even, 4096 runs) and bits 29-31 (out of range, 12,288 runs)
-never changes `t = (lr * 80635 >> 28) & 1`.
+`addw` overwrites. The false alarms left are corruptions the rounding absorbs for the
+value at hand: flipping bit 0 (`lr` even, 4096 runs) never changes
+`t = (lr * 80635 >> 28) & 1`, nor does `lr = 0` for half the values, nor many flips of
+bits 8-28; those bits do reach the message for other values. Bits 29-31 never do,
+and are no longer checked.
 
 Each probe as the only check, the best ones for write-back corruption:
 
 | probe | check | TP | FN | FP | TN | TPR | FPR | precision |
 |---|---|---|---|---|---|---|---|---|
-| `0x32 lr in [-1663, 4993]` | `bhi` | 40,025 | 7743 | 43,776 | 47,720 | 83.79 % | 47.84 % | 47.76 % |
-| `0x36 r4 in [-104769, 314559]` | `bhi` | 40,025 | 7743 | 43,776 | 47,720 | 83.79 % | 47.84 % | 47.76 % |
-| `0x3a lr in [-26819201, 80522111]` | `bhi` | 32,009 | 15,759 | 38,746 | 52,750 | 67.01 % | 42.35 % | 45.24 % |
-| `0x32 lr <= 4993` (bgt form) | `bgt` | 28,660 | 19,108 | 31,016 | 60,480 | 60.00 % | 33.90 % | 48.03 % |
-| `0x42 lr bit 3 = bit 2, bit 4 = bit 3` | `bne` | 25,366 | 22,402 | 33,174 | 58,322 | 53.10 % | 36.26 % | 43.33 % |
-| `0x3a` the program's N:Z:C:V (passive) | lookup | 13,867 | 33,901 | 20,200 | 71,296 | 29.03 % | 22.08 % | 40.71 % |
-| `0x32 lr >= 0x1` unsigned | `bcc` | 2047 | 45,721 | 2050 | 89,446 | 4.29 % | 2.24 % | 49.96 % |
-| `0x32 lr bit 0 = 1` | `beq` | 2047 | 45,721 | 6145 | 85,351 | 4.29 % | 6.72 % | 24.99 % |
+| `0x32 (lr << 3) in [-13304, 39944]` | `bhi` | 40,025 | 7743 | 31,488 | 60,008 | 83.79 % | 34.41 % | 55.97 % |
+| `0x32 (lr << 3) <= 39944` | lookup | 29,680 | 18,088 | 23,845 | 67,651 | 62.13 % | 26.06 % | 55.45 % |
+| `0x32 (lr << 3) <= 39944` (bgt form) | `bgt` | 26,606 | 21,162 | 23,845 | 67,651 | 55.70 % | 26.06 % | 52.74 % |
+| `0x3a (lr << 3) in [-214553608, 644176888]` | `bhi` | 24,350 | 23,418 | 9805 | 81,691 | 50.98 % | 10.72 % | 71.29 % |
+| `0x3a (lr << 3) >= -214553608` | `bmi` | 19,626 | 28,142 | 6107 | 85,389 | 41.09 % | 6.67 % | 76.27 % |
+| `0x36 (r4 << 11) in [-214566912, 644216832]` | `bhi` | 15,883 | 31,885 | 8271 | 83,225 | 33.25 % | 9.04 % | 65.76 % |
+| `0x32 (lr << 3) >= 0x8` unsigned | `bcc` | 2047 | 45,721 | 2050 | 89,446 | 4.29 % | 2.24 % | 49.96 % |
+| `0x32 (lr << 3) bit 3 = 1` | `beq` | 2047 | 45,721 | 6145 | 85,351 | 4.29 % | 6.72 % | 24.99 % |
 
 The range at the site and the parity together reach the full 88.08 %: they are the
-whole detection here. The passive probes and the unsigned ranges add no detected
-run: a corrupted `lr` that changes the flags of the chain is already out of the
-site's range or even, and the only value the unsigned range at the site excludes
-beyond the signed one is `lr = 0`, which is even.
+whole detection here; the unsigned range adds no detected run (the only value it
+excludes beyond the signed one is `lr = 0`, which is even). Downstream the fields are
+narrower than lr's (r4 keeps bits 0-20 of 63 lr0, the product its low 29 bits), so
+their ranges see fewer of the site's corruptions, but with fewer false alarms: a
+flip that leaves their field in range changes the message bit less often.

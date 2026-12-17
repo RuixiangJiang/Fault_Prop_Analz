@@ -16,8 +16,9 @@ Pipeline:
    its slice, proved for every valid input (ranges, known bits, bit and register
    relations), the probes they give (short flag-setting checks: `cmp`, `tst`, ...,
    and the program's own flags) with the complete set of flag values each shows in
-   fault-free runs, and which probes detect which faulty runs (the best TPR, every
-   probe checked).
+   fault-free runs, each checking only the bits and flags that can still reach the
+   outputs, and which probes detect which faulty runs (the best TPR, every probe
+   checked).
 4. Stage 4: the cheapest set of probes that keeps that TPR.
 
 ## Layout
@@ -52,6 +53,7 @@ src/fault_prop/            the package
         step5_concrete.py  Unicorn runs, fault injection, registers at the probe points
         step6_campaign.py  fault campaign per model: effects, detecting probes, TPR, FPR
         step7_report.py    report, JSON (detection matrix for Stage 4)
+        outbits.py         output-sensitive bits: backward bit-level analysis from the outputs
         faults.py          fault models and values, runs and rates (no Unicorn)
         plan.py            the campaign's plan: inputs, executions, size (no Unicorn)
         cli.py             python -m fault_prop.stage3
@@ -164,9 +166,12 @@ is executed symbolically (Z3) over the domain, every path and every pass, and th
 solver proves invariants of every register the candidate instructions write:
 signed and unsigned intervals (interval arithmetic, exact for linear code,
 confirmed or searched by the solver), known bits, bit relations and relations to
-other registers (proposed by sampled valid inputs, proved by the solver). Each invariant gives active probes from a template library
-(`cmp`, `tst`, `eor`, `sub`), each assembled; where an instruction writes flags, the
-program's own N:Z:C:V there is a passive probe. The benign flag set of every probe
+other registers (proposed by sampled valid inputs, proved by the solver). A backward
+bit-level analysis from the outputs gives, at every point, the bits of each register
+and the flags that can still change the outcome; a register is checked only on the
+field of those bits (`--all-bits`: every bit). Each invariant gives active probes from a template library
+(`cmp`, `tst`, `eor`, `sub`), each assembled; where an instruction writes flags that
+can reach the outputs, the program's own flags there are a passive probe. The benign flag set of every probe
 is enumerated by the solver until no other value is satisfiable, so no fault-free
 run with a valid input can trip it. The fault campaign injects one named fault model at
 a time (instruction skip, register write-back, register, computation, memory data

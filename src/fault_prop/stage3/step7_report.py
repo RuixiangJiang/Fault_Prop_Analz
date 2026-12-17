@@ -62,7 +62,7 @@ from dataclasses import dataclass, field
 
 from .step1_load import Domain, Stage2Input
 from .step2_symexec import SymResult
-from .step3_invariants import Invariants, Point, Unobserved
+from .step3_invariants import MASK, Invariants, Point, Unobserved
 from .step4_probes import Probes, flags_text
 from .faults import EFFECTS, FAULTY, Campaign
 
@@ -103,6 +103,7 @@ class Stage3Result:
         """Every kind of solver search, and whether all of it was decided (no query
         'unknown', no limit reached)."""
         ivs = list(self.invariants.by_reg.values())
+        ivs += [iv.out for iv in ivs if iv.out is not None]
         return {
             "bounds": all(iv.bounds_complete for iv in ivs),
             "bits": all(iv.bits_complete for iv in ivs),
@@ -118,7 +119,9 @@ class Stage3Result:
         relation proof limit): what is kept is sound, but an invariant may be wider,
         a relation or a probe missing, a branch form less exact."""
         out = []
-        for (k, reg), iv in self.invariants.by_reg.items():
+        every = [(k, reg, iv) for (k, reg), iv in self.invariants.by_reg.items()]
+        every += [(k, iv.proj_expr(), iv.out) for k, _r, iv in every if iv.out is not None]
+        for k, reg, iv in every:
             if not iv.bounds_complete:
                 out.append(f"{k:#x} {reg}: interval not tight (a solver query timed out)")
             if not iv.bits_complete:
@@ -187,6 +190,15 @@ def print_report(r: Stage3Result) -> None:
     print(f"  probes      : {len(pr.probes)} probes, {pr.queries} solver queries for their "
           f"benign sets, {pr.seconds:.1f} s" + (f"; {len(pr.dropped)} not kept" if pr.dropped
                                                  else ""))
+    if r.settings.get("output_bits"):
+        narrowed = [iv for iv in inv.by_reg.values() if iv.proj is not None]
+        none_ = [iv for iv in inv.by_reg.values() if not iv.out_mask]
+        print(f"  output bits : probes check only what can reach the outputs; "
+              f"{len(narrowed)} registers narrowed to a field, {len(none_)} with no such bit, "
+              f"passive probes at {sum(1 for p in r.points.values() if p.flags and p.flags_out)}"
+              f" of {sum(1 for p in r.points.values() if p.flags)} flag-writing points")
+    else:
+        print("  output bits : off: every bit of every register and every flag is checked")
     inc = r.incomplete
     print("  analysis    : " + ("complete (every solver query decided)" if not inc else
                                 f"not complete, {len(inc)} part(s): " + "; ".join(inc[:4])
@@ -206,6 +218,20 @@ def print_report(r: Stage3Result) -> None:
         print(f"  {key:#010x}  {r.points[key].text:<{w}}  {reg:<3} {iv.executions:>5}  "
               f"{_ival(iv.signed, False):<26} {_ival(iv.unsigned, True):<26} {_known(iv):<12} "
               f"{iv.free_bits:>5.1f}  {'; '.join(rel) or '-'}{tag}")
+        if iv.out_mask == MASK:
+            continue
+        if not iv.out_mask:
+            print(f"  {'':<10}  {'-> no bit of ' + reg + ' reaches the outputs':<{w}}")
+        elif iv.out is None:
+            print(f"  {'':<10}  {f'-> output bits {iv.out_mask:#x}: checked whole':<{w}}")
+        else:
+            o = iv.out
+            rel = [f"bit {i} {'=' if eq else '!='} bit {j}" for i, j, eq in o.bit_relations]
+            print(f"  {'':<10}  {f'-> output bits {iv.out_mask:#x}':<{w}}  "
+                  f"{iv.proj_expr()}\n  {'':<10}  {'':<{w}}  {'':<3} {'':>5}  "
+                  f"{_ival(o.signed, False):<26} {_ival(o.unsigned, True):<26} "
+                  f"{_known(o):<12} {o.free_bits:>5.1f}  {'; '.join(rel) or '-'}"
+                  + ("" if o.tight else "  (not tight)"))
     if r.unobserved:
         print()
         print("Site and slice instructions no probe can follow")
@@ -298,21 +324,28 @@ def to_json(path: str, r: Stage3Result) -> None:
     dom = r.domain
     pts = [{"key": p.key, "key_hex": f"{p.key:#010x}", "text": p.text, "insns": p.insns,
             "regs": p.regs, "flags": p.flags, "it": p.it, "faults": p.faults, "site": p.site,
-            "executions": p.executions, "free_regs": p.free_regs, "live_flags": p.live_flags}
+            "executions": p.executions, "free_regs": p.free_regs, "live_flags": p.live_flags,
+            "output_bits": {x: p.bits(x) for x in p.regs}, "output_flags": p.flags_out}
            for p in r.points.values()]
-    invs = [{"point": k, "reg": reg, "executions": iv.executions, "signed": list(iv.signed),
-             "unsigned": list(iv.unsigned), "known_mask": iv.known_mask,
-             "known_value": iv.known_value, "implied_mask": iv.implied_mask,
-             "bit_relations": [list(x) for x in iv.bit_relations],
-             "relations": [{"other": x.other, "sign": x.sign, "shift": x.shift,
-                            "const": x.const, "text": x.text(reg)} for x in iv.relations],
-             "values": iv.values, "free_bits": round(iv.free_bits, 3),
-             "slack": round(iv.slack, 3), "tight": iv.tight,
-             "bounds_complete": iv.bounds_complete, "bits_complete": iv.bits_complete,
-             "relations_complete": iv.relations_complete,
-             "diversification_complete": iv.diversification_complete,
-             "unknown_inputs": iv.unknown_inputs, "samples": iv.samples}
-            for (k, reg), iv in r.invariants.by_reg.items()]
+
+    def inv_json(k, reg, iv):
+        return {"point": k, "reg": reg, "executions": iv.executions, "signed": list(iv.signed),
+                "unsigned": list(iv.unsigned), "known_mask": iv.known_mask,
+                "known_value": iv.known_value, "implied_mask": iv.implied_mask,
+                "bit_relations": [list(x) for x in iv.bit_relations],
+                "relations": [{"other": x.other, "sign": x.sign, "shift": x.shift,
+                               "const": x.const, "text": x.text(reg)} for x in iv.relations],
+                "values": iv.values, "free_bits": round(iv.free_bits, 3),
+                "slack": round(iv.slack, 3), "tight": iv.tight,
+                "bounds_complete": iv.bounds_complete, "bits_complete": iv.bits_complete,
+                "relations_complete": iv.relations_complete,
+                "diversification_complete": iv.diversification_complete,
+                "unknown_inputs": iv.unknown_inputs, "samples": iv.samples,
+                "output_mask": iv.out_mask,
+                "projection": None if iv.out is None else {
+                    "lo": iv.proj[0], "width": iv.proj[1], "expr": iv.proj_expr(),
+                    **inv_json(k, iv.proj_expr(), iv.out)}}
+    invs = [inv_json(k, reg, iv) for (k, reg), iv in r.invariants.by_reg.items()]
     probes = [{"id": p.pid, "point": p.key, "kind": p.kind, "reg": p.reg, "other": p.other,
                "what": p.what, "lines": p.lines, "observe": p.observe, "reads": list(p.reads),
                "benign": sorted(p.benign),

@@ -63,6 +63,13 @@ SymExec.fresh() made, SymResult.unknowns; the domain's byte_names), not by name.
 
 values: the number of 32-bit values inside both intervals with the known bits; its
 log2 is the register's free bits, and 32 minus that is the slack a probe can use.
+
+Output-sensitive field. When only a narrower field of the register can reach the
+outputs (Point.out_bits, outbits.py: bits lo .. lo + w - 1, the span of the mask), the
+same search runs on the field moved to the top of the register (project: (x >> lo)
+<< (32 - w), so its signed and unsigned order are the field's own; the bits below
+are zero by construction and count as implied) and gives Invariant.out; no register
+relations for it. Step 4 builds the probes from that one.
 """
 from __future__ import annotations
 
@@ -96,6 +103,33 @@ def signed(v: int) -> int:
     return v - (1 << 32) if v & SIGN else v
 
 
+def out_field(mask: int) -> tuple[int, int] | None:
+    """(lowest bit, width) of the bit field spanning mask, or None if that is the whole
+    register (or mask is empty)."""
+    if not mask:
+        return None
+    lo, hi = (mask & -mask).bit_length() - 1, mask.bit_length() - 1
+    return None if (lo, hi) == (0, 31) else (lo, hi - lo + 1)
+
+
+def project(v: int, lo: int, w: int) -> int:
+    """Bits lo .. lo + w - 1 of v moved to the top (bits 32 - w .. 31), zeros below:
+    in signed and unsigned order the field keeps its own order."""
+    return ((v & MASK) >> lo) << (32 - w) & MASK
+
+
+def project_term(t, lo: int, w: int):
+    return z3.LShR(t, lo) << (32 - w)
+
+
+def project_text(reg: str, lo: int, w: int) -> str:
+    if lo == 0:
+        return f"({reg} << {32 - w})"
+    if lo + w == 32:
+        return f"({reg} & {(MASK << lo) & MASK:#x})"
+    return f"(({reg} >> {lo}) << {32 - w})"
+
+
 # ---------------------------------------------------------------------- candidates
 @dataclass
 class Point:
@@ -113,6 +147,17 @@ class Point:
     free_regs: list[str] = field(default_factory=list)  # dead right after the point
     live_flags: list[str] = field(default_factory=list) # N Z C V live right after it
     executions: int = 0            # passes over all paths (step 2)
+    out_bits: dict[str, int] = field(default_factory=dict)   # register -> the bits that
+                                   # can still reach the outputs after it (outbits.py);
+                                   # empty: not analysed, every bit counts
+    out_flags: str | None = None   # the flags that can (None: not analysed, all four)
+
+    def bits(self, reg: str) -> int:
+        return self.out_bits.get(reg, MASK) if self.out_bits else MASK
+
+    @property
+    def flags_out(self) -> str:
+        return "NZCV" if self.out_flags is None else self.out_flags
 
 
 FAULTABLE = [f"r{i}" for i in range(13)] + ["lr"]
@@ -840,6 +885,13 @@ class Invariant:
     values: int = 1 << 32
     samples: int = 0               # (input, pass) samples at the point
     queries: int = 0
+    out_mask: int = MASK           # its bits that can reach the outputs (outbits.py)
+    proj: tuple[int, int] | None = None   # (lowest bit, width) of the field those bits
+                                   # span, if narrower than the register
+    out: "Invariant | None" = None   # the invariant of that field, top-aligned (project)
+
+    def proj_expr(self) -> str | None:
+        return None if self.proj is None else project_text(self.reg, *self.proj)
 
     @property
     def free_bits(self) -> float:
@@ -1162,6 +1214,24 @@ def invariants(dom: Domain, sym: SymResult, points: dict[int, Point], samples: i
             _relations(dom, inv, obs, psmp, timeout_ms, skip, canon, const)
             inv.diversification_complete = decided
             inv.unknown_inputs = _unknown_vars(obs, reg, sym.unknowns)
+            inv.out_mask = p.bits(reg)
+            inv.proj = out_field(inv.out_mask)
+            if inv.proj is not None:                  # only a field reaches the outputs:
+                lo, w = inv.proj                      # its own invariant, top-aligned
+                pobs = [Observation(o.key, o.index, {**o.regs, reg: project_term(
+                    o.regs[reg], lo, w)}, o.path) for o in obs]
+                pspl = [{**d, reg: project(d[reg], lo, w)} for d in psmp]
+                pinv = register_invariant(dom, p.key, reg, pobs, pspl, timeout_ms, ivs, canon)
+                pinv.implied_mask |= (1 << (32 - w)) - 1     # zero by construction
+                pinv.known_mask |= (1 << (32 - w)) - 1
+                pinv.known_value &= ~((1 << (32 - w)) - 1) & MASK
+                pinv.diversification_complete = decided
+                pinv.unknown_inputs = inv.unknown_inputs
+                pinv.out_mask, inv.out = inv.out_mask, pinv
+                q += pinv.queries
+                if not pinv.tight:
+                    notes.append(f"{p.key:#x} {inv.proj_expr()}: the solver timed out on "
+                                 "some query; the invariant is sound but not tight")
             if not inv.tight:
                 notes.append(f"{p.key:#x} {reg}: the solver timed out on some query; the "
                              "invariant is sound but not tight")

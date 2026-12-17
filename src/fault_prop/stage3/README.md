@@ -9,7 +9,11 @@ probes**: short flag-setting instruction sequences (`cmp`, `tst`, `eor`, `sub`).
 Where the program's own instruction sets flags, those flags are a **passive probe**
 (no instruction). Every probe has a **benign set**, the flag values it shows in
 every fault-free run with a valid input; a run is detected when a probe shows flags
-outside its set. Stage 3 then runs a fault
+outside its set. Probes check only what can still change the outcome: a backward
+bit-level analysis from the function's outputs gives, at every point, the bits of
+each register and the flags that can reach them (**output-sensitive bits**); a
+register whose output-sensitive bits form a narrower field is checked on that field
+alone, and a passive probe observes only those flags. Stage 3 then runs a fault
 campaign, one named fault model at a time, and records per faulty run which probes
 detect it.
 
@@ -26,12 +30,13 @@ matrix and the cost data of every probe.
 | --- | --- | --- |
 | 1 | `step1_load` | reads the Stage-2 JSON (refused if its verification failed) and the input domain, checking every field |
 | 2 | `step2_symexec` | executes the P-code of the program symbolically (Z3 bit-vectors) from the entry, over the domain, and records the terms of r0-r12, lr, sp and N:Z:C:V at every pass through a probe point, with the path condition |
-| 3 | `step3_invariants` | candidate points (fault site and slice, per fault model); per candidate register: intervals, known bits, bit relations and register relations, proved over every pass |
-| 4 | `step4_probes` | the template library: active probes per invariant, assembled (GNU as) and lifted, and a passive probe per flag-writing point; benign set of each by solver enumeration; run-time check; cost data |
+| 3 | `step3_invariants` | candidate points (fault site and slice, per fault model); per candidate register: intervals, known bits, bit relations and register relations, proved over every pass; the same for its output-sensitive field, if narrower |
+| 4 | `step4_probes` | the template library: active probes per invariant (of the output-sensitive field, if narrower), assembled (GNU as) and lifted, and a passive probe per flag-writing point whose flags can reach the outputs; benign set of each by solver enumeration; run-time check; cost data |
 | 5 | `step5_concrete` | Unicorn runs; fault injection (also inside IT blocks); registers and flags recorded at the probe points |
 | 6 | `step6_campaign` | fault campaign per fault model: golden run, faulty runs; reached, injected, activated; effect class; detecting probes; rates |
 | 7 | `step7_report` | report and JSON |
 | - | `faults` | the fault models, their validation and fault values, and the campaign's result types; needs no Unicorn, so the analysis alone (`--no-campaign`) runs without it, and the fault models are checked in both modes |
+| - | `outbits` | output-sensitive bits: a backward bit-level data-flow analysis of the P-code from the outputs; per point, the bits of every register and the flags that can still change the outcome |
 | - | `plan` | the campaign's plan and its coverage: the (execution, value) pairs of a sweep, the execution a random input faults, the size limits; pure functions, no Unicorn |
 
 ### Candidate points
@@ -58,8 +63,9 @@ instruction of a slice that does not branch and writes a register a probe can re
 corrupted registers count as written (a `nop` site with `--fault-regs r0` is a point
 for r0). Its registers
 get invariants and active probes; if it writes a flag, the program's own N:Z:C:V
-right after it is a passive probe: after `cmp r0, #0` with r0 always 0 it is always
-`nZCv`, and a fault that only flips Z shows there and nowhere else. The probe point
+right after it is a passive probe (its flags that can reach the outputs, see
+Output-sensitive bits): after `cmp r0, #0` with r0 always 0 and read by `bne` it is
+always Z, and a fault that only flips Z shows there and nowhere else. The probe point
 is right after the instruction. A probe cannot go inside an IT block (it would
 become part of the block), so for an instruction in an IT block the point is right
 after the block: the registers and flags there, whether or not each slot ran. Points
@@ -189,9 +195,77 @@ dropped. `analysis_complete` (JSON) is the conjunction of all of them,
 `values` counts the 32-bit values inside both intervals with the known bits; its
 log2 is the register's free bits, and 32 minus that is the slack a probe can use.
 
+### Output-sensitive bits
+
+Only the output decides whether a run is faulty (see Runs, effects and rates): a
+fault whose effect stays in bits the outputs never read leaves the output right, and
+a probe that checks those bits can only raise a false alarm. `outbits.py` computes,
+for every instruction, the bits of each register right after it (and the flags) that
+may still change the outcome, by a backward bit-level data-flow analysis of the raw
+P-code from the outputs, iterated to a fixpoint over loops:
+
+- **Seeds.** At a return, the domain's output registers (all 32 bits) and the return
+  target; every bit a store writes (`strb`: the low 8 bits) and its address; every
+  load address; every branch condition and indirect target (a corrupted address or
+  decision can crash, hang or take the other path, which counts as a fault). A call,
+  an indirect jump that is not a return, or a jump out of the program demands every
+  register and flag (the code there is unknown). Memory is not tracked: every stored
+  bit is demanded, so a value spilled and reloaded is never missed.
+- **Transfer** from the demand d on an operation's result to its operands:
+
+| P-code | Demanded of the operand |
+| --- | --- |
+| `COPY`, `INT_NEGATE`, `INT_XOR` | d |
+| `INT_AND x, #c` | d & c (masked bits are dropped) |
+| `INT_OR x, #c` | d & ~c (bits forced to 1 are dropped) |
+| `INT_LEFT x, #s` / `INT_RIGHT x, #s` | d >> s / d << s (bits shifted out are dropped) |
+| `INT_SRIGHT x, #s` | d << s, and the sign bit if d reads a copy of it (`asr #31`: the sign alone) |
+| `SUBPIECE x, #k` | d << 8k (`strb`: the low byte) |
+| `INT_ZEXT`, `INT_SEXT` | the low part (and the sign bit if the extension is read) |
+| `INT_ADD`, `INT_SUB`, `INT_MULT`, `INT_2COMP` | every bit up to the highest bit of d (carries and borrows only move up; a product's low bits need only the operands' low bits) |
+| `INT_SLESS x, #0` (the N flag) | the sign bit |
+| other compares, `INT_CARRY`, `INT_SCARRY`, `INT_SBORROW`, division, ... | every bit, if the result is demanded |
+| a shift by a register | the amount in full; x on the side the shift reads from |
+
+  Constants computed inside an instruction are folded first (SLEIGH builds `ubfx`'s
+  shift amounts in temporaries: `ubfx r3, r3, #22, #4` demands bits 22-25). An
+  instruction under an IT condition may not run, so the demand after it also passes
+  through unchanged.
+- **Sound by construction**: a bit outside the mask cannot reach an output, a store,
+  an address or a branch on any path, so a fault confined to it leaves the output
+  right. The campaign checks it on the data: at poly_tomsg's site the write-back
+  flips of lr's bits 29-31, outside the mask, never change the message; at
+  decompose's, the flips of r3's bits 26-31.
+
+How the probes use it, at a point:
+
+- A register none of whose bits can reach the outputs gets no probe.
+- A register whose output-sensitive bits span a narrower field (bits lo to hi; a mask
+  with holes is taken as the whole field) is checked on that field alone, moved to
+  the top of a scratch register so that its signed and unsigned order are the
+  field's own: `lsl.w v, x, #(31 - hi)` for a field from bit 0, `lsr.w v, x, #lo` ;
+  `lsl.w v, v, #lo` for one up to bit 31, `ubfx v, x, #lo, #w` ; `lsl.w v, v, #(32 - w)`
+  otherwise (`mov v, sp` first for sp). Step 3 proves the field's own invariant
+  (intervals, known bits, bit relations, on the projected terms; the bits below the
+  field are zero by construction), and the templates check it like a register: at
+  poly_tomsg's site only bits 0-28 of lr reach the message, and lr in [-1663, 4993],
+  odd, becomes `(lr << 3)` in [-13304, 39944] with bit 3 set: `lsl.w` plus the same
+  range and parity checks. A field that takes every value gets no probe.
+- A register relation is probed only if every bit of both registers can reach the
+  outputs (it concerns the whole registers; a fault in bits of either that cannot
+  would be a false alarm).
+- A passive probe observes only the flags that can reach the outputs (after `cmp r0,
+  #0` read by `bne`: Z alone), and is not built where none can.
+
+The report and the JSON keep the invariant of the whole register too (`output_mask`
+and `projection` next to it). `--all-bits` checks every bit of every register and
+every flag, as before; without the domain's `outputs` every bit counts (with a note).
+
 ### Probes
 
-Template library (x: the candidate register; t, u: scratch registers):
+Template library (x: the candidate register; t, u: scratch registers; a register
+narrowed to its output-sensitive field is first moved into a scratch register v, see
+above, and the templates check v):
 
 | Invariant | Probe | Observes |
 | --- | --- | --- |
@@ -209,7 +283,7 @@ Template library (x: the candidate register; t, u: scratch registers):
 | x = -(y << k) | `cmn x, y, lsl #k` | Z |
 | x = c ± (y << k) | `sub`/`add t, x, y, lsl #k` ; `cmp t, #c` | Z |
 
-| the program's flags (passive) | none | N Z C V |
+| the program's flags (passive) | none | N Z C V (those that can reach the outputs) |
 
 A range, signed or unsigned, is an arc of the 32-bit circle: `x - lo` moves it to
 `[0, hi - lo]`, one unsigned compare. In a bit-relation probe, bit j of t is
@@ -462,6 +536,7 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
 | `--samples N` | valid inputs drawn to propose relations (default 32) |
 | `--timeout MS` | solver time per query, for every solver of Stage 3 (default 30000): the domain check, the symbolic execution (an undecided branch or frame-pointer query stops the analysis), the samples, the invariants and the benign sets (a timeout there widens what it concerns, soundly, and makes the analysis not complete) |
 | `--tool-dir DIR` | directory of arm-none-eabi-as/ld/objdump (the probes are assembled) |
+| `--all-bits` | check every bit of every candidate register and every flag (default: only the bits and flags that can still reach the function's outputs, see Output-sensitive bits) |
 | `--seed N` | random seed |
 
 ### Domain file
@@ -523,9 +598,11 @@ undetected); one that is too narrow gives false alarms on valid inputs.
 ### Report
 
 The symbolic run (paths, instructions, passes through the points, how each path
-ended); the invariants of every candidate register (signed and unsigned interval,
-known bits the intervals do not imply, free bits, relations; "not tight" after a
-solver timeout); every probe (the invariant it checks, its instructions, observed
+ended); whether probes check only output-sensitive bits (how many registers were
+narrowed, how many flag-writing points keep a passive probe); the invariants of every
+candidate register (signed and unsigned interval, known bits the intervals do not
+imply, free bits, relations; "not tight" after a solver timeout), and under a register
+whose output-sensitive bits are fewer, its mask and the invariant of its field; every probe (the invariant it checks, its instructions, observed
 flags, benign set, check, bytes, scratch registers, flags it must save); and per
 fault site and model: targets, inputs, fault values, reached / injected / activated
 runs, fault-free runs checked and flagged by a probe (must be 0; a run several
@@ -540,12 +617,12 @@ precision, unique TP).
 | Key | Content |
 | --- | --- |
 | `domain` | the parsed domain (with `outputs`, `preserve` and `call_stack_args`) and its file |
-| `settings` | what the result depends on: `seed` (the campaign's), `sample_seed`, `samples`, `timeout_ms`, `campaign`, `inputs`, `fault_models`, `fault_regs`, `max_steps`, `planned_runs` (faulty runs of all campaigns, checked before they run) |
+| `settings` | what the result depends on: `seed` (the campaign's), `sample_seed`, `samples`, `timeout_ms`, `campaign`, `inputs`, `fault_models`, `fault_regs`, `max_steps`, `planned_runs` (faulty runs of all campaigns, checked before they run), `output_bits` (probes check only output-sensitive bits: not `--all-bits`, and the domain has outputs) |
 | `entry` | the entry address |
-| `points` | per probe point: `key` (the instruction it follows), `text`, `insns` (candidate instructions it covers), `regs`, `flags` (a passive probe), `it` (IT instruction, for a point after a block), `faults` ("fault model"), `site`, `executions`, `free_regs`, `live_flags` |
-| `invariants` | per point and register: `signed`, `unsigned`, `known_mask`, `known_value`, `implied_mask` (known bits the intervals imply), `bit_relations` (`[i, j, equal]`), `relations` (`other`, `sign`, `shift`, `const`, `text`: x = const + sign (other << shift)), `values`, `free_bits`, `slack`, `tight`, `bounds_complete`, `bits_complete`, `relations_complete`, `diversification_complete`, `unknown_inputs` (depends on an external call's result or an unknown load, by provenance; each register's terms are walked on their own), `samples` |
+| `points` | per probe point: `key` (the instruction it follows), `text`, `insns` (candidate instructions it covers), `regs`, `flags` (a passive probe), `it` (IT instruction, for a point after a block), `faults` ("fault model"), `site`, `executions`, `free_regs`, `live_flags`, `output_bits` (per candidate register, the mask of its bits that can reach the outputs), `output_flags` |
+| `invariants` | per point and register: `signed`, `unsigned`, `known_mask`, `known_value`, `implied_mask` (known bits the intervals imply), `bit_relations` (`[i, j, equal]`), `relations` (`other`, `sign`, `shift`, `const`, `text`: x = const + sign (other << shift)), `values`, `free_bits`, `slack`, `tight`, `bounds_complete`, `bits_complete`, `relations_complete`, `diversification_complete`, `unknown_inputs` (depends on an external call's result or an unknown load, by provenance; each register's terms are walked on their own), `samples`, `output_mask`, `projection` (null, or the output-sensitive field: `lo`, `width`, `expr` and its invariant with the same keys) |
 | `probes` | per probe: `id`, `point`, `kind` (`flags`: passive), `reg`, `other`, `what` (the invariant), `lines` (instructions), `observe`, `reads`, `benign` (N:Z:C:V values, unobserved bits 0), `benign_text`, `benign_mask` (16-bit: bit v set iff v is benign whatever the unobserved bits), `possible`, `check` (`b<cond>` or `lookup`), `bytes`, `instructions`, `scratch`, `scratch_free`, `writes_flags`, `live_flags`, `executions`, `possible_complete` |
-| `dropped_probes` | probes not kept, with the reason |
+| `dropped_probes` | probes not kept, with the reason (also: registers, relations and passive probes left out because they cannot reach the outputs) |
 | `unobserved` | site and slice instructions no probe can follow: `addr`, `text`, `reason`, `faults` |
 | `symbolic` | paths, instructions, passes, branch, invariant and probe queries, time, notes, ends |
 | `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, `coverage` (`mode` full / sampled: `executions`, `executions_covered`, `per_execution_min`, `per_execution_max`, `values`, `values_covered`, `pairs`, `pairs_covered`; random: `executions_observed`, `executions_covered`, `per_execution_min`, `per_execution_max` over all observed executions), `golden_runs` (inputs faulted),
@@ -569,32 +646,38 @@ program Stage 3 cannot handle completely).
 
 **poly_tomsg -O3**, fault `0x32` (`addw lr, lr, #1665`, the +1665 of coefficient
 8k+1), Barrett-reduced input, output `msg`, `a` preserved
-(`examples/poly_tomsg/`): 13 candidate points (12 with a passive probe), 32 passes
-each, 7 `strb` unobserved; 119 solver queries for the invariants, 411 for the benign
-sets of 93 probes, 19 s. Campaign over 4096 (execution, value) pairs of the 32 x 3329
-(every value, every execution 128 times), no fault-free run flagged:
+(`examples/poly_tomsg/`): 13 candidate points, 32 passes each, 7 `strb` unobserved;
+only bits 0-28 of lr at the site reach the message, so every register is narrowed to
+its output-sensitive field and no flag of the chain is read (no passive probe); 709
+solver queries for the invariants, 278 for the benign sets of 51 probes, 16 s.
+Campaign over 4096 (execution, value) pairs of the 32 x 3329 (every value, every
+execution 128 times), no fault-free run flagged:
 
 | Model | Runs | Faulty | TP | FN | FP | TN | TPR | FPR |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | instruction skip | 4096 | 2051 | 2051 | 0 | 2045 | 0 | **100.00 %** | 100.00 % |
-| register write-back corruption | 139,264 | 47,768 | 42,072 | 5696 | 49,920 | 41,576 | **88.08 %** | 54.56 % |
+| register write-back corruption | 139,264 | 47,768 | 42,072 | 5696 | 37,632 | 53,864 | **88.08 %** | 41.13 % |
 
-Two probes at the site make all of it: the range `lr in [-1663, 4993]` and the
-parity `lr bit 0 = 1` (a skip leaves `lr = 2a`, even). The undetected faulty runs
-keep `lr` odd and in range, as a valid coefficient could; the probes downstream see
-nothing more, because the code after the site only multiplies `lr` by constants
-(the passive probes and the unsigned ranges, which exclude `lr = 0`, add no
-detected run).
+With every bit checked (`--all-bits`, 93 probes) the write-back FPR is 54.56 % at the
+same TPR: the 12,288 flips of lr's bits 29-31 never change the message, and only the
+whole-register range saw them. Two probes at the site make all the detection: the
+range `(lr << 3) in [-13304, 39944]` and the parity `(lr << 3) bit 3 = 1` (a skip
+leaves `lr = 2a`, even). The undetected faulty runs keep `lr` odd and in range, as a
+valid coefficient could; the remaining false alarms are corruptions the rounding
+absorbs (flip of bit 0, `lr = 0`, many flips of bits 8-28), which change bits the
+message does depend on, for other values.
 
 **decompose -O3** (ML-DSA, `examples/decompose/`), fault `0x6` (`a1 * 1025`), a in
-[0, Q-1]: 10 candidate points (9 with a passive probe), 75 probes, 2.3 s. The
-solver finds the routine's contract (a1 in [0, 15], a0 in [-GAMMA2, GAMMA2], the
-correction mask 0 or Q). Campaign over 1000 random inputs: TPR 100.00 % for
-write-back corruption (FPR 22.37 %), skip (FPR 51.39 %) and computation corruption
-(FPR 22.37 %), and the range of the output a0 alone detects every faulty run with no
-false alarm. All skip false alarms come from the passive probe at the site: a
-skipped `adds.w` leaves the caller's random flags, which differ from the benign
-`nzcv`/`nZcv` in 37 of the 72 skips that leave the output right.
+[0, Q-1]: 10 candidate points, 44 probes, 2 s; 4 registers narrowed to their
+output-sensitive field (`a1 * 1025` to bits 0-25, its sum to bits 22-25, `-1023 a1`
+to bits 0-22, r12 to its sign), no flag read (no passive probe). The solver finds the
+routine's contract (a1 in [0, 15], a0 in [-GAMMA2, GAMMA2], the correction mask 0 or
+Q). Campaign over 1000 random inputs: TPR 100.00 % for write-back corruption (FPR
+0.27 %, 22.37 % with `--all-bits`), skip (FPR 0 %, was 51.39 %: the caller's stale
+flags a skip leaves are read by nothing) and computation corruption (FPR 0.27 %); the
+range of the output a0 alone detects every faulty run with no false alarm. The 72
+false alarms left are `r3 = 0xffffffff` at the site: the field is out of range, but
+for those inputs the sum's bits 22-25 still give the right a1.
 
 ## 5. Limitations
 
@@ -634,10 +717,13 @@ skipped `adds.w` leaves the caller's random flags, which differ from the benign
 - **Not implemented:** pc / control-flow corruption, instruction replacement,
   memory address corruption, several faults in one run, faults at an execution
   skipped by its IT condition (only executed instructions are faulted).
-- **Dead flags.** A passive probe checks the flags whether or not the program reads
-  them later, so a fault that changes only dead flags (or a skip that leaves stale
-  ones) is flagged although the output is right: a false alarm under the
-  output-only labelling, which Stage 4 can avoid by not choosing that probe.
+- **Output-sensitive bits are per bit, not per value.** A corruption in bits the
+  output depends on is checked even when, for the value at hand, the rounding or a
+  later mask absorbs it (poly_tomsg's flip of lr's bit 0): such false alarms remain.
+  The analysis is static and conservative: every stored bit counts, a call or an
+  unknown jump demands everything, a mask with holes is taken as its whole field,
+  and a register relation is probed only when both registers count in full (a
+  relation over two fields is not built).
 - **Inserted probes are not run.** The campaign evaluates probes on recorded
   registers; the cost of inserting them (scratch registers, saving live flags, the
   branch or lookup) and their effect on the glitch are left to Stage 4 and the
