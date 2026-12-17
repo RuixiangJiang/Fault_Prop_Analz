@@ -162,6 +162,8 @@ class Domain:
     placement: dict = field(default_factory=dict)    # object -> base of one valid input
     _reg: dict = field(default_factory=dict)
     _bytes: dict = field(default_factory=dict)
+    byte_names: set = field(default_factory=set)   # the bytes of objects without elements
+                                                   # (unconstrained), by provenance
 
     # ------------------------------------------------------------------ symbolic
     def build(self) -> "Domain":
@@ -218,6 +220,7 @@ class Domain:
                 self._bytes[key] = z3.Extract(8 * k + 7, 8 * k, e) if o.width > 1 else e
             else:
                 self._bytes[key] = z3.BitVec(f"{obj}.byte{off}", 8)
+                self.byte_names.add(f"{obj}.byte{off}")
         return self._bytes[key]
 
     def reg_init(self, name: str, bits: int):

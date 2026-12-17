@@ -14,7 +14,7 @@ import sys
 
 from ..stage1.step2_lift import lift
 from .faults import check_model, default_models, fault_values
-from .step1_load import Stage3Error, load_domain, load_stage2
+from .step1_load import MAX_RUNS, Stage3Error, load_domain, load_stage2
 from .step2_symexec import SymExec
 from .step3_invariants import TIMEOUT_MS, candidate_points, invariants
 from .step4_probes import build_probes
@@ -59,13 +59,26 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
     inv = invariants(dom, sym, points, samples, seed + 10, timeout_ms)      # step 3
     probes = build_probes(dom, sym, points, inv, tool_dir, timeout_ms)      # step 4
     camps = []
+    planned = None
     if campaign:
         try:
             from .step4_probes import Evaluator
             from .step5_concrete import Machine
-            from .step6_campaign import campaign as run_campaign
+            from .step6_campaign import campaign as run_campaign, campaign_size
         except ImportError as e:
             raise Stage3Error(f"the campaign needs unicorn (pip install unicorn): {e}")
+        # every campaign is kept until the end (and written to the JSON), so the size of
+        # all of them together is checked before the first one runs
+        sizes = [(f, *campaign_size(dom, sym, lifted, f, models or default_models(f),
+                                    inputs, tuple(fault_regs))) for f in s2.faults]
+        planned = sum(n * per for _, n, per in sizes)
+        if planned > MAX_RUNS:
+            raise Stage3Error(
+                f"the campaigns of the {len(sizes)} fault sites would make {planned} faulty "
+                f"runs together (at most {MAX_RUNS}; every run is kept for the detection "
+                "matrix): " + "; ".join(f"{f['addr']:#x}: {n} inputs x {per}"
+                                        for f, n, per in sizes)
+                + "; lower --inputs, use fewer fault models or fewer sites")
         reads = probes.reads()                     # only points with a probe are recorded
         m = Machine(s2.patched, dom, reads, it_last & set(reads), max_steps=max_steps)  # 5
         ev = Evaluator(probes)
@@ -76,7 +89,7 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
     settings = {"seed": seed, "sample_seed": seed + 10, "samples": samples,
                 "timeout_ms": timeout_ms, "campaign": campaign, "inputs": inputs,
                 "fault_models": models, "fault_regs": list(fault_regs),
-                "max_steps": max_steps}
+                "max_steps": max_steps, "planned_runs": planned}
     return Stage3Result(s2, dom, domain_path if isinstance(domain_path, str) else "(inline)",
                         entry, sym, points, inv, probes, camps, notes, unobserved, settings)
 

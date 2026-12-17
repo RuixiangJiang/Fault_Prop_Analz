@@ -221,16 +221,54 @@ class Campaign:
                                                   # value) pairs the inputs fault
     probe_ids: list = field(default_factory=list)  # every probe: per_probe has a row for
                                                    # each, also one that flags no run
+    _summary: tuple | None = field(default=None, repr=False, compare=False)
 
     @property
     def name(self) -> str:
         return MODELS[self.model]
 
     def summary(self) -> dict:
-        att = [r for r in self.runs if r.reached]
-        pos = [r for r in att if r.faulty]
-        neg = [r for r in att if not r.faulty]
-        P, N = len(pos), len(neg)
+        """Counts and rates, in one pass over the runs (no copies of them: a campaign
+        may hold millions); kept until the runs change."""
+        key = (id(self.runs), len(self.runs), self.golden_runs, self.site_not_run,
+               self.golden_checked, self.golden_flagged_runs, len(self.probe_ids))
+        if self._summary is not None and self._summary[0] == key:
+            return self._summary[1]
+        nf = len(self.faults)
+        f_runs, f_act, f_faulty, f_tp, f_fp = ([0] * nf for _ in range(5))
+        p_tp: dict[int, int] = {}
+        p_fp: dict[int, int] = {}
+        p_unique: dict[int, int] = {}
+        effects = {e: {"runs": 0, "detected": 0, "faulty": e in FAULTY} for e in EFFECTS}
+        att = inj = act = P = N = tp = fp = dna = 0
+        for r in self.runs:
+            if not r.reached:
+                continue
+            att += 1
+            inj += bool(r.injected)
+            act += bool(r.activated)
+            bad = r.effect in FAULTY
+            det = bool(r.detected_by)
+            P += bad
+            N += not bad
+            tp += det and bad
+            fp += det and not bad
+            dna += det and not r.activated
+            i = r.fault
+            f_runs[i] += 1
+            f_act[i] += bool(r.activated)
+            f_faulty[i] += bad
+            f_tp[i] += det and bad
+            f_fp[i] += det and not bad
+            effects[r.effect]["runs"] += 1
+            effects[r.effect]["detected"] += det
+            for a in r.detected_by:
+                if bad:
+                    p_tp[a] = p_tp.get(a, 0) + 1
+                    if len(r.detected_by) == 1:
+                        p_unique[a] = p_unique.get(a, 0) + 1
+                else:
+                    p_fp[a] = p_fp.get(a, 0) + 1
 
         def rate(a, b):
             return a / b if b else None
@@ -241,41 +279,19 @@ class Campaign:
                     "tpr": rate(tp, P), "fpr": rate(fp, N),
                     "precision": rate(tp, tp + fp), "accuracy": rate(tp + tn, P + N)}
 
-        per_fault = {}
-        for i, f in enumerate(self.faults):
-            rs = [r for r in att if r.fault == i]
-            per_fault[f.label()] = {
-                "runs": len(rs), "activated": sum(r.activated for r in rs),
-                "faulty": sum(r.faulty for r in rs),
-                "tp": sum(bool(r.detected_by) and r.faulty for r in rs),
-                "fp": sum(bool(r.detected_by) and not r.faulty for r in rs)}
-        p_tp: dict[int, int] = {}
-        p_fp: dict[int, int] = {}
-        p_unique: dict[int, int] = {}
-        for r in att:
-            for a in r.detected_by:
-                if r.faulty:
-                    p_tp[a] = p_tp.get(a, 0) + 1
-                    if len(r.detected_by) == 1:
-                        p_unique[a] = p_unique.get(a, 0) + 1
-                else:
-                    p_fp[a] = p_fp.get(a, 0) + 1
+        per_fault = {f.label(): {"runs": f_runs[i], "activated": f_act[i],
+                                 "faulty": f_faulty[i], "tp": f_tp[i], "fp": f_fp[i]}
+                     for i, f in enumerate(self.faults)}
         per_probe = {a: {**matrix(p_tp.get(a, 0), p_fp.get(a, 0)),
                          "unique_tp": p_unique.get(a, 0)}
                      for a in sorted(set(self.probe_ids) | set(p_tp) | set(p_fp))}
-        effects = {e: {"runs": 0, "detected": 0, "faulty": e in FAULTY} for e in EFFECTS}
-        for r in att:
-            effects[r.effect]["runs"] += 1
-            effects[r.effect]["detected"] += bool(r.detected_by)
-        return {"runs": len(self.runs), "inputs": self.golden_runs,
-                "inputs_without_site": self.site_not_run,
-                "golden_checked": self.golden_checked,
-                "golden_flagged_runs": self.golden_flagged_runs,
-                "attempted": len(att), "injected": sum(r.injected for r in att),
-                "activated": sum(r.activated for r in att),
-                "faulty": P, "correct_output": N,
-                **matrix(sum(1 for r in pos if r.detected_by),
-                         sum(1 for r in neg if r.detected_by)),
-                "detected_not_activated": sum(1 for r in att
-                                              if r.detected_by and not r.activated),
-                "effects": effects, "per_fault": per_fault, "per_probe": per_probe}
+        out = {"runs": len(self.runs), "inputs": self.golden_runs,
+               "inputs_without_site": self.site_not_run,
+               "golden_checked": self.golden_checked,
+               "golden_flagged_runs": self.golden_flagged_runs,
+               "attempted": att, "injected": inj, "activated": act,
+               "faulty": P, "correct_output": N, **matrix(tp, fp),
+               "detected_not_activated": dna,
+               "effects": effects, "per_fault": per_fault, "per_probe": per_probe}
+        self._summary = (key, out)
+        return out

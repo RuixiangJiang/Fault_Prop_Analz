@@ -94,7 +94,9 @@ executions are assigned independently at random (disjoint diagonals of the grid,
 relabelled at random), each execution floor or ceil n / K times - all of them once
 n >= K - and each value floor or ceil n / values times. A value is never tied to one
 execution (t mod K with sorted values tested each execution only on one residue
-class). Campaign.coverage reports the executions, values and pairs tested. However
+class). Random inputs (no element to sweep) each fault the execution faulted least
+often so far among those the input's run has, ties at random (pick_execution).
+Campaign.coverage reports the executions, values and pairs tested. However
 --inputs gives the size, a campaign has at most MAX_INPUTS inputs and MAX_RUNS
 faulty runs (check_size): every run is kept for the detection matrix.
 Otherwise the inputs are random (uniform, boundary values one time in eight).
@@ -161,6 +163,51 @@ def sweep_plan(values: list[int], total: int, K: int, n: int, rng: random.Random
         d, j = divmod(t, L)
         out.append((ks[(j + diags[d]) % K], vals[j % m]))
     return out
+
+
+def _inputs_count(dom: Domain, sym: SymResult, site: int, inputs) -> tuple[int, list | None, int | None]:
+    """(inputs n, swept elements or None, executions K) of the campaign at site."""
+    sweep = swept_elements(dom, sym, site)
+    K = len(sym.watched.get(site, [])) if sym.paths == 1 else None
+    if sweep:
+        total = dom.objects[sweep[0][0]].n_values
+        n = total * K if inputs == "all" else min(total * K, COVER_MAX if inputs is None
+                                                  else inputs)
+        return n, sweep, K
+    if inputs == "all":
+        raise Stage3Error(f"--inputs all: the executions of {site:#x} do not each read one "
+                          "input element, so there is no grid to sweep (give a number)")
+    return inputs or 1000, None, K
+
+
+def campaign_size(dom: Domain, sym: SymResult, lifted: list[Lifted], fault: dict,
+                  models: list[str], inputs=None, regs: tuple[str, ...] = ()) -> tuple[int, int]:
+    """(inputs, fault values per input) of the campaign at one fault site: its faulty
+    runs are the product. For the total over all sites before any campaign runs."""
+    L_site = next(L for L in lifted if L.insn.addr == fault["addr"])
+    regs = tuple(regs) or tuple(fault.get("seed_regs", ()))
+    per = sum(len(fault_values(L_site, m, regs)[1]) for m in models)
+    return _inputs_count(dom, sym, fault["addr"], inputs)[0], per
+
+
+def pick_execution(available: int, counts: dict[int, int], rng: random.Random) -> int:
+    """For a random input whose run executes the site `available` times: the execution
+    to fault, the one faulted least often so far among 0 .. available-1 (ties broken
+    at random). With a fixed count this is a random round-robin (32 executions, 8
+    inputs: 8 different executions, not 0-7); with a count that varies, an execution
+    only some inputs reach is taken whenever such an input comes and it is behind."""
+    least = min(counts.get(k, 0) for k in range(available))
+    return rng.choice([k for k in range(available) if counts.get(k, 0) == least])
+
+
+def random_coverage(counts: dict[int, int], observed: int) -> dict:
+    """Coverage of a random campaign: executions observed (the most any input's run
+    had), executions faulted, and the inputs per execution over all observed ones
+    (an execution never faulted counts 0)."""
+    per = [counts.get(k, 0) for k in range(observed)]
+    return {"mode": "random", "executions_observed": observed,
+            "executions_covered": sum(1 for c in per if c),
+            "per_execution_min": min(per, default=0), "per_execution_max": max(per, default=0)}
 
 
 def sweep_coverage(plan: list[tuple[int, int]], total: int, K: int) -> dict:
@@ -258,15 +305,12 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
                                   f"whose slot {a:#x} ({m.addrs[a].text}) depends on its "
                                   "address: the slot-by-slot run that injects a fault inside "
                                   "a block cannot execute it elsewhere")
-    sweep = swept_elements(dom, sym, site)
-    K = len(sym.watched.get(site, [])) if sym.paths == 1 else None
+    n, sweep, K = _inputs_count(dom, sym, site, inputs)
     plan = coverage = None
     if sweep:
         obj = sweep[0][0]
         spec = dom.objects[obj]
         total = spec.n_values
-        n = total * K if inputs == "all" else min(total * K, COVER_MAX if inputs is None
-                                                  else inputs)
         check_size(n, sum(len(f) for _, _, f in plans),
                    f"fault site {site:#x}, {K} executions x {total} values of {obj}")
         vals = spec.sample_values(min(n, total), random.Random(seed + 1))
@@ -281,18 +325,17 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
                   + " assigned independently at random")
                + ", other elements random")
     else:
-        if inputs == "all":
-            raise Stage3Error(f"--inputs all: the executions of {site:#x} do not each read one "
-                              "input element, so there is no grid to sweep (give a number)")
-        n = inputs or 1000
         check_size(n, sum(len(f) for _, _, f in plans), f"fault site {site:#x}")
-        how = f"{n} random inputs, execution k = t mod (executions in the run)"
+        how = (f"{n} random inputs, each faulting the execution of the site faulted least "
+               "often so far among those its run has (ties at random)")
     camps = [Campaign(site, L_site.insn.text, model, fault["label"], targets, faults, K or 0,
                       how, None if anchor == site else anchor) for model, targets, faults in plans]
     for c in camps:
         c.probe_ids = list(ev.ids)
         c.coverage = dict(coverage) if coverage else {}
     per_k: dict[int, int] = {}                       # random inputs: executions faulted
+    observed = 0                                     # ... and the most a run executes it
+    pick_rng = random.Random(seed + 3)               # (its own: the inputs stay the same)
     rng = random.Random(seed)
 
     def check_golden(t, run, uc, inp, img, records):
@@ -344,7 +387,8 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
                     c.site_not_run += 1
                 continue
             if not sweep:
-                k = t % len(probe.anchors)
+                observed = max(observed, len(probe.anchors))
+                k = pick_execution(len(probe.anchors), per_k, pick_rng)
                 per_k[k] = per_k.get(k, 0) + 1
             stop_k = probe.anchors[k] - 1 if anchor != site else k
             uc = m.new(inp, img)
@@ -412,7 +456,5 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
     for c in camps:
         c.seconds = (time.time() - t0) / len(camps)
         if not c.coverage:                            # random inputs: what was faulted
-            c.coverage = {"mode": "random", "executions_covered": len(per_k),
-                          "per_execution_min": min(per_k.values(), default=0),
-                          "per_execution_max": max(per_k.values(), default=0)}
+            c.coverage = random_coverage(per_k, observed)
     return camps

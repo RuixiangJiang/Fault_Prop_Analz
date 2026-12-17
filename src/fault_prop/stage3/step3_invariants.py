@@ -58,7 +58,8 @@ and no such search.
 
 Canon renames object elements and unconstrained values in separate namespaces
 (~obj:<name>[i] with the object's range, ~unknown[i]), so an object's name never
-constrains an unknown value.
+constrains an unknown value; unknown values are known by provenance (the names
+SymExec.fresh() made, SymResult.unknowns; the domain's byte_names), not by name.
 
 values: the number of 32-bit values inside both intervals with the known bits; its
 log2 is the register's free bits, and 32 minus that is the slack a probe can use.
@@ -306,11 +307,17 @@ def _leaves(terms, memo: dict) -> dict:
     return out
 
 
-def is_unknown_name(name: str) -> bool:
-    """A value step 2 made up (an external call's result, a load outside the objects):
-    'unknown<n>_<what>'. An object's element is '<object>[i]', so an object called
-    unknown... is not one."""
-    return name.startswith("unknown") and "[" not in name
+_UNKNOWN = re.compile(r"unknown\d+_\w+")
+
+
+def is_unknown_name(name: str, unknowns: frozenset | None = None) -> bool:
+    """A value step 2 made up (an external call's result, a load outside the objects).
+    By provenance when the names SymExec.fresh() made are known (unknowns), else by
+    its exact form 'unknown<n>_<what>' - an object's element '<object>[i]' or byte
+    '<object>.byte<k>' never has it, whatever the object is called (unknownBuffer)."""
+    if unknowns is not None:
+        return name in unknowns
+    return _UNKNOWN.fullmatch(name) is not None
 
 
 def _value(dom: Domain, inp: dict, name: str, bits: int, rng: random.Random) -> int:
@@ -376,8 +383,9 @@ class Canon:
     same values as the pass; passes equal after renaming (a loop over an array) are
     one group, and the solver needs one representative per group."""
 
-    def __init__(self, dom: Domain):
+    def __init__(self, dom: Domain, unknowns: frozenset | None = None):
         self.dom = dom
+        self.unknowns = unknowns                  # SymResult.unknowns (provenance)
         self.obj_of: dict[str, str] = {str(e): o for o, es in dom.elems.items() for e in es}
         self.vars: dict[tuple, object] = {}
         self.constraints: list = []
@@ -427,7 +435,7 @@ class Canon:
                 obj = self.obj_of.get(name)
                 if obj is not None:
                     ns = ("object", obj)
-                elif is_unknown_name(name) or ".byte" in name:
+                elif is_unknown_name(name, self.unknowns) or name in self.dom.byte_names:
                     ns = ("unknown",)
                 else:
                     continue
@@ -846,12 +854,12 @@ class Invariant:
         return (self.values == 1 << 32 and not self.bit_relations and not self.relations)
 
 
-def _unknown_vars(obs: list[Observation], reg: str) -> bool:
+def _unknown_vars(obs: list[Observation], reg: str, unknowns: frozenset | None = None) -> bool:
     """Whether the register's terms or the paths involve an unknown value. Each call
     walks with its own visited set: a node seen for another register must be seen
     again (r0 = unknown1, r1 = unknown1 + 1: both involve unknown1)."""
     terms = [o.regs[reg] for o in obs] + [c for o in obs for c in o.path]
-    return any(is_unknown_name(n) for n in _leaves(terms, {}))
+    return any(is_unknown_name(n, unknowns) for n in _leaves(terms, {}))
 
 
 def _bounds(u: _Union, X, xs: list[int], terms: list, ivs: Intervals) -> tuple[tuple, tuple, bool]:
@@ -1133,7 +1141,7 @@ def invariants(dom: Domain, sym: SymResult, points: dict[int, Point], samples: i
     out: dict[tuple[int, str], Invariant] = {}
     notes = []
     ivs = Intervals(dom)
-    canon = Canon(dom)
+    canon = Canon(dom, sym.unknowns)
     q = 0
     for p in points.values():
         obs = by_key.get(p.key, [])
@@ -1153,7 +1161,7 @@ def invariants(dom: Domain, sym: SymResult, points: dict[int, Point], samples: i
             inv = register_invariant(dom, p.key, reg, obs, psmp, timeout_ms, ivs, canon)
             _relations(dom, inv, obs, psmp, timeout_ms, skip, canon, const)
             inv.diversification_complete = decided
-            inv.unknown_inputs = _unknown_vars(obs, reg)
+            inv.unknown_inputs = _unknown_vars(obs, reg, sym.unknowns)
             if not inv.tight:
                 notes.append(f"{p.key:#x} {reg}: the solver timed out on some query; the "
                              "invariant is sound but not tight")

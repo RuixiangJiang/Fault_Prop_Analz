@@ -78,6 +78,8 @@ class SymResult:
     loaded: set = field(default_factory=set)      # objects that some load reads
     queries: int = 0                              # branch feasibility checks
     fresh: int = 0                                # unknown values created
+    unknowns: frozenset | None = None             # their names (by provenance: fresh());
+                                                  # None: not known, judged by the name
 
 
 def _bv(v: int, bits: int):
@@ -230,6 +232,7 @@ class SymExec:
         self.solver.add(*domain.constraints)
         self.notes: list[str] = []
         self._fresh = 0
+        self.unknown_names: set[str] = set()
         self.watch = set(watch)
         self.watched: dict[int, list[dict]] = {a: [] for a in self.watch}   # inputs per execution
         self.loaded: set[str] = set()            # objects some load reads
@@ -237,8 +240,13 @@ class SymExec:
 
     # ---------------------------------------------------------------- helpers
     def fresh(self, bits: int, what: str):
+        """An unknown value (an external call's result, a load outside the objects, ...);
+        its name is recorded, so later steps tell unknowns by where they came from, not
+        by what an object happens to be called."""
         self._fresh += 1
-        return z3.BitVec(f"unknown{self._fresh}_{what}", bits)
+        name = f"unknown{self._fresh}_{what}"
+        self.unknown_names.add(name)
+        return z3.BitVec(name, bits)
 
     def _note(self, text: str) -> None:
         if text not in self.notes:
@@ -631,7 +639,7 @@ class SymExec:
                 st.pc = self._target(L, out[1])
             steps += st.steps
         return SymResult(occ, paths, steps, self.notes, ends, self.watched, self.loaded,
-                         self.queries, self._fresh)
+                         self.queries, self._fresh, frozenset(self.unknown_names))
 
     def _target(self, L: Lifted, a: int) -> int:
         """The next pc must be an instruction of the listing: code elsewhere is not

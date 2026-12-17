@@ -169,7 +169,10 @@ In the solver's terms, the elements of a domain object and the unconstrained val
 (an external call's result, a load outside the objects, bytes of an object without
 elements) are renamed in separate namespaces (`~obj:<name>[i]` with the object's
 range, `~unknown[i]`), so an object may have any name, `free` or `unknown` included,
-without constraining an unknown value.
+without constraining an unknown value. Which values are unknown is known by
+provenance, not by name: step 2 records the names it makes for them, and the domain
+the byte variables of objects without elements (an object called `unknownBuffer`
+has bytes `unknownBuffer.byte<k>`, which are not unknown inputs).
 
 **Completeness.** A solver `unknown` (the per-query `--timeout`) gives up only what
 it concerns, soundly, and each kind of search records whether it finished:
@@ -322,7 +325,14 @@ matches Stage 1's: `data` → `reg-writeback`, `skip` → `skip`, `regs` → `re
   every value at least once, every execution 128 times; with `--inputs 128`, 128
   values spread over [-1664, 1664] with its boundaries, 4 per execution.
   Otherwise, `--inputs N` random inputs (default 1000; elements uniform, a boundary
-  value one time in eight). An input whose run never executes the site is a
+  value one time in eight), each faulting the execution of the site faulted least
+  often so far among those its run has, ties broken at random (a random
+  round-robin when every run executes the site equally often: 32 executions and 8
+  inputs fault 8 different executions anywhere in 0-31; when the count varies, an
+  execution only some inputs reach is taken whenever such an input comes and it is
+  behind). The coverage then gives the executions observed (the most any run had),
+  those faulted, and the inputs per execution over all observed ones, a never
+  faulted one counting 0. An input whose run never executes the site is a
   fault-free input: its run is checked like every golden run (it returns, keeps the
   preserved state and the caller's frame, no probe flags it), counted, and not
   faulted. No range is ever listed whole: a uint32 range is sampled.
@@ -437,7 +447,7 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
 | `--no-campaign` | invariants and probes only (no Unicorn runs; Unicorn need not be installed); the fault models are still checked against the fault sites |
 | `--fault-models M,...` | fault models of the campaign (default: the one matching Stage 1's); each at most once |
 | `--fault-regs R,...` | registers of `reg-file` (default: Stage 1's `--regs`); each at most once (a repeated register would run its faults twice and count them once) |
-| `--inputs N\|all` | campaign inputs: for a swept element, (execution, value) pairs (default: the full grid if it has at most 4096 pairs, else 4096 sampled pairs; `all`: the full grid); else random inputs (default 1000). However it is given: at most 2^22 inputs and 2^22 faulty runs (inputs x the fault values of all models; every run is kept for the detection matrix) |
+| `--inputs N\|all` | campaign inputs: for a swept element, (execution, value) pairs (default: the full grid if it has at most 4096 pairs, else 4096 sampled pairs; `all`: the full grid); else random inputs (default 1000). However it is given: at most 2^22 inputs per campaign, and at most 2^22 faulty runs (inputs x the fault values of all models) per site and over all fault sites together, checked before the first campaign runs: every run is kept for the detection matrix (about 160 bytes each); the JSON writes the runs in batches |
 | `--max-steps N` | instructions a concrete run may take before it counts as a hang (default 200000) |
 | `--samples N` | valid inputs drawn to propose relations (default 32) |
 | `--timeout MS` | solver time per query, for every solver of Stage 3 (default 30000): the domain check, the symbolic execution (an undecided branch or frame-pointer query stops the analysis), the samples, the invariants and the benign sets (a timeout there widens what it concerns, soundly, and makes the analysis not complete) |
@@ -520,15 +530,15 @@ precision, unique TP).
 | Key | Content |
 | --- | --- |
 | `domain` | the parsed domain (with `outputs`, `preserve` and `call_stack_args`) and its file |
-| `settings` | what the result depends on: `seed` (the campaign's), `sample_seed`, `samples`, `timeout_ms`, `campaign`, `inputs`, `fault_models`, `fault_regs`, `max_steps` |
+| `settings` | what the result depends on: `seed` (the campaign's), `sample_seed`, `samples`, `timeout_ms`, `campaign`, `inputs`, `fault_models`, `fault_regs`, `max_steps`, `planned_runs` (faulty runs of all campaigns, checked before they run) |
 | `entry` | the entry address |
 | `points` | per probe point: `key` (the instruction it follows), `text`, `insns` (candidate instructions it covers), `regs`, `flags` (a passive probe), `it` (IT instruction, for a point after a block), `faults` ("fault model"), `site`, `executions`, `free_regs`, `live_flags` |
-| `invariants` | per point and register: `signed`, `unsigned`, `known_mask`, `known_value`, `implied_mask` (known bits the intervals imply), `bit_relations` (`[i, j, equal]`), `relations` (`other`, `sign`, `shift`, `const`, `text`: x = const + sign (other << shift)), `values`, `free_bits`, `slack`, `tight`, `bounds_complete`, `bits_complete`, `relations_complete`, `diversification_complete`, `unknown_inputs` (depends on an external call's result or an unknown load; each register's terms are walked on their own), `samples` |
+| `invariants` | per point and register: `signed`, `unsigned`, `known_mask`, `known_value`, `implied_mask` (known bits the intervals imply), `bit_relations` (`[i, j, equal]`), `relations` (`other`, `sign`, `shift`, `const`, `text`: x = const + sign (other << shift)), `values`, `free_bits`, `slack`, `tight`, `bounds_complete`, `bits_complete`, `relations_complete`, `diversification_complete`, `unknown_inputs` (depends on an external call's result or an unknown load, by provenance; each register's terms are walked on their own), `samples` |
 | `probes` | per probe: `id`, `point`, `kind` (`flags`: passive), `reg`, `other`, `what` (the invariant), `lines` (instructions), `observe`, `reads`, `benign` (N:Z:C:V values, unobserved bits 0), `benign_text`, `benign_mask` (16-bit: bit v set iff v is benign whatever the unobserved bits), `possible`, `check` (`b<cond>` or `lookup`), `bytes`, `instructions`, `scratch`, `scratch_free`, `writes_flags`, `live_flags`, `executions`, `possible_complete` |
 | `dropped_probes` | probes not kept, with the reason |
 | `unobserved` | site and slice instructions no probe can follow: `addr`, `text`, `reason`, `faults` |
 | `symbolic` | paths, instructions, passes, branch, invariant and probe queries, time, notes, ends |
-| `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, `coverage` (`mode` full / sampled / random, `executions`, `executions_covered`, `per_execution_min`, `per_execution_max`, `values`, `values_covered`, `pairs`, `pairs_covered`), `golden_runs` (inputs faulted),
+| `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, `coverage` (`mode` full / sampled: `executions`, `executions_covered`, `per_execution_min`, `per_execution_max`, `values`, `values_covered`, `pairs`, `pairs_covered`; random: `executions_observed`, `executions_covered`, `per_execution_min`, `per_execution_max` over all observed executions), `golden_runs` (inputs faulted),
 `inputs_without_site` (fault-free inputs, not faulted), `golden_checked` (fault-free
 runs checked: every input), `golden_flagged_runs` (fault-free runs some probe flags,
 each counted once), golden runs a probe flagged (`golden_outside` examples, `golden_violated` all; must be empty), `faulty_effects`, `summary` (attempted, injected, activated, faulty, correct_output, `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `effects`, per fault value, per probe (every probe, also one that flags no run): `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `unique_tp`), `runs`: one row per faulty run `[t, k, operand, fault, reached, injected, activated, effect, faulty, detected_by]` |

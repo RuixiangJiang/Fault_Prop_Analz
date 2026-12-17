@@ -510,6 +510,20 @@ def test_completeness_propagated():
         S3._diversify, S4._enumerate = div, enum
 
 
+def test_unknown_names():
+    """Unknown values are told by provenance (the names SymExec.fresh() made, in
+    SymResult.unknowns); without it, only the exact form unknown<n>_<what> counts,
+    so an object's element or byte is never one, whatever the object is called."""
+    need()
+    from fault_prop.stage3.step3_invariants import is_unknown_name
+    assert is_unknown_name("unknown3_r0") and is_unknown_name("unknown12_load")
+    for name in ("unknownBuffer.byte0", "unknown[0]", "unknownBuffer[1]", "unknown3_x[0]",
+                 "unknown3_x.byte2", "unknown", "base_unknown3_r0"):
+        assert not is_unknown_name(name), name
+    assert is_unknown_name("whatever", frozenset({"whatever"}))
+    assert not is_unknown_name("unknown3_r0", frozenset())
+
+
 def test_flag_only_point_not_diversified():
     """A point whose instruction writes only flags (cmp r0, #0 in flag_cmp.s) has no
     register to analyse, so no search for second values runs there: a timeout of that
@@ -570,7 +584,7 @@ def test_analysis_complete():
     assert rc == 0 and d["ok"] and d["analysis_complete"] and d["incomplete"] == [], err
     assert d["settings"] == {"seed": 5, "sample_seed": 15, "samples": 16, "timeout_ms": 20000,
                              "campaign": False, "inputs": None, "fault_models": None,
-                             "fault_regs": [], "max_steps": 200000}
+                             "fault_regs": [], "max_steps": 200000, "planned_runs": None}
     assert all(iv["relations_complete"] for iv in d["invariants"])
     old = S3.MAX_PROOFS
     try:
@@ -1243,6 +1257,72 @@ def test_sweep_plan():
                 assert max(per) - min(per) <= 1 and max(used) - min(used) <= 1, (m, K, n)
                 assert sum(1 for c in per if c) == min(n, K), (m, K, n)
                 assert len(used) == min(n, m), (m, K, n)
+
+
+def test_campaign_memory_bounds():
+    """Every campaign is kept until the end, so the faulty runs of all fault sites
+    together are checked before the first one runs: effects.s has three sites (204,
+    408 and 6 runs with 6 inputs), each under a limit of 500, together over it. The
+    JSON writes the runs in batches (no list of all rows next to the campaign's own)
+    and is the same JSON as before; the summary is one pass, kept until the runs
+    change."""
+    need(concrete=True)
+    import fault_prop.stage3.step1_load as S1
+    import fault_prop.stage3.step6_campaign as S6
+    import fault_prop.stage3.step7_report as S7
+    s = SNIPPETS["effects"]
+    rc2, _, s2, _ = pipeline(s.path, s.stage1)
+    args = ["--inputs", "6", "--max-steps", "3000"]
+    old = S1.MAX_RUNS, S6.MAX_RUNS
+    try:
+        S1.MAX_RUNS = S6.MAX_RUNS = 500
+        import fault_prop.stage3.cli as C
+        C.MAX_RUNS = 500
+        rc, _, d, err = stage3(s2, s.domain, args)
+    finally:
+        S1.MAX_RUNS, S6.MAX_RUNS = old
+        C.MAX_RUNS = old[0]
+    assert rc == 2 and "the campaigns of the 3 fault sites would make 618 faulty runs" in err, err
+    calls = []
+    orig = S7._write_runs
+    try:
+        S7._write_runs = lambda fh, runs, batch=8192: (calls.append(len(runs)),
+                                                        orig(fh, runs, batch=7))
+        rc, _, d, err = stage3(s2, s.domain, args)
+    finally:
+        S7._write_runs = orig
+    assert rc == 0 and d["settings"]["planned_runs"] == 618, err
+    assert calls == [len(c["runs"]) for c in d["campaigns"]] == [204, 408, 6]
+    assert all(len(r) == 10 and isinstance(r[9], list) for c in d["campaigns"]
+               for r in c["runs"])
+
+
+def test_random_campaign_executions():
+    """Random inputs fault the execution faulted least often so far among those the
+    input's run has, ties at random (k = t mod executions always took 0-7 for 8
+    inputs and a 32-iteration loop). random_executions.s with 64 inputs: every one of
+    the 32 executions exactly twice. With counts that vary (a run executes the site 10
+    or 3 times), the executions only the long runs reach are taken whenever such a run
+    comes; coverage counts every observed execution, a never faulted one as 0."""
+    need(concrete=True)
+    from fault_prop.stage3.step6_campaign import pick_execution, random_coverage
+    s = SNIPPETS["random_executions"]
+    rc2, _, s2, _ = pipeline(s.path, s.stage1)
+    rc, _, d, err = stage3(s2, s.domain, ["--inputs", "64"])
+    assert rc == 0, err
+    c = d["campaigns"][0]
+    assert c["coverage"] == {"mode": "random", "executions_observed": 32,
+                             "executions_covered": 32, "per_execution_min": 2,
+                             "per_execution_max": 2}, c["coverage"]
+    rng, counts = random.Random(4), {}
+    for t in range(26):                                   # 13 long runs, 13 short ones
+        k = pick_execution(10 if t % 2 else 3, counts, rng)
+        counts[k] = counts.get(k, 0) + 1
+    assert set(counts) == set(range(10)), counts       # 0-2 also get every short run
+    assert all(counts[k] in (1, 2) for k in range(3, 10)), counts
+    assert random_coverage({0: 2, 5: 1}, 8) == {
+        "mode": "random", "executions_observed": 8, "executions_covered": 2,
+        "per_execution_min": 0, "per_execution_max": 2}
 
 
 def test_campaign_size_limit():

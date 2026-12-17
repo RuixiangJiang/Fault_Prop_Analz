@@ -52,10 +52,12 @@ JSON (--json)
                   flags, benign flags), else the parts that did not (what is kept is
                   sound; ok may still be true)
     notes         the analysis notes
+The runs of a campaign are written in batches (to_json), not built as one list.
 """
 from __future__ import annotations
 
 import json
+import uuid
 from dataclasses import dataclass, field
 
 from .step1_load import Domain, Stage2Input
@@ -245,9 +247,9 @@ def print_report(r: Stage3Result) -> None:
                   f"inputs each), values {cv['values_covered']}/{cv['values']}, (execution, "
                   f"value) pairs {cv['pairs_covered']}/{cv['pairs']}")
         elif cv:
-            print(f"  coverage    : random inputs; {cv['executions_covered']} different "
-                  f"executions faulted ({cv['per_execution_min']}-{cv['per_execution_max']} "
-                  "inputs each)")
+            print(f"  coverage    : random inputs; executions {cv['executions_covered']}/"
+                  f"{cv['executions_observed']} faulted ({cv['per_execution_min']}-"
+                  f"{cv['per_execution_max']} inputs each, of all observed)")
         print(f"  fault values: {len(c.faults)} ({', '.join(f.label() for f in c.faults[:3])}"
               + (", ..." if len(c.faults) > 3 else "") + f"), one execution each, "
               f"{c.golden_runs} inputs")
@@ -292,6 +294,7 @@ def print_report(r: Stage3Result) -> None:
 
 
 def to_json(path: str, r: Stage3Result) -> None:
+    token = f"runs-{uuid.uuid4().hex}-"          # placeholder of each campaign's runs
     dom = r.domain
     pts = [{"key": p.key, "key_hex": f"{p.key:#010x}", "text": p.text, "insns": p.insns,
             "regs": p.regs, "flags": p.flags, "it": p.it, "faults": p.faults, "site": p.site,
@@ -322,7 +325,7 @@ def to_json(path: str, r: Stage3Result) -> None:
               for p in r.probes.probes]
     camps = []
     for c in r.campaigns:
-        sm = c.summary()
+        sm = dict(c.summary())                    # a copy: the summary is kept
         sm["per_probe"] = {str(a): v for a, v in sm["per_probe"].items()}
         camps.append({
             "site": c.site, "site_text": c.site_text, "fault": c.label, "model": c.model,
@@ -337,9 +340,7 @@ def to_json(path: str, r: Stage3Result) -> None:
             "effects": list(EFFECTS), "faulty_effects": list(FAULTY),
             "run_fields": ["t", "k", "operand", "fault", "reached", "injected", "activated",
                            "effect", "faulty", "detected_by"],
-            "runs": [[x.t, x.k, x.operand, x.fault, int(x.reached), int(x.injected),
-                      int(x.activated), x.effect, int(x.faulty), x.detected_by]
-                     for x in c.runs]})
+            "runs": f"{token}{len(camps)}"})      # written in batches, see below
     out = {
         "stage": 3,
         "source": r.s2.path,
@@ -377,5 +378,23 @@ def to_json(path: str, r: Stage3Result) -> None:
         "incomplete": r.incomplete,
         "notes": r.notes,
     }
+    # the runs (millions of rows for a large campaign) are written in batches, so no list
+    # of all of them is built next to the campaign's own
+    text = json.dumps(out)
     with open(path, "w") as fh:
-        json.dump(out, fh)
+        for n, c in enumerate(r.campaigns):
+            mark = json.dumps(f"{token}{n}")
+            head, text = text.split(mark, 1)
+            fh.write(head)
+            _write_runs(fh, c.runs)
+        fh.write(text)
+
+
+def _write_runs(fh, runs, batch: int = 8192) -> None:
+    fh.write("[")
+    for i in range(0, len(runs), batch):
+        rows = [[x.t, x.k, x.operand, x.fault, int(x.reached), int(x.injected),
+                 int(x.activated), x.effect, int(x.faulty), list(x.detected_by)]
+                for x in runs[i:i + batch]]
+        fh.write(("," if i else "") + json.dumps(rows)[1:-1])
+    fh.write("]")
