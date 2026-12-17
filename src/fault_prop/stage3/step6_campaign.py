@@ -83,11 +83,17 @@ golden run) and is counted as an error.
 
 Inputs. Step 2 records, for every execution of the fault site, the terms of the
 registers it reads. If each execution reads exactly one input element (poly_tomsg at
-0x32: lr = 2 * a[8k+1]), the campaign sweeps that element: its whole range if it has
-at most --inputs values (default 4096), else a stratified sample - the boundary
-values (both ends and their neighbours, 0, +-1, the middle, powers of two and those
-minus one) and one random value from each equal-width stratum of the rest. Input t
-faults execution k = t mod K with sample value number t, the other elements random.
+0x32: lr = 2 * a[8k+1]), the campaign sweeps that element: input t faults execution
+k_t of the site, whose element takes the value v_t, the other elements random. The
+pairs (k_t, v_t) come from sweep_plan: every execution with every value (the full
+grid of K x values) if --inputs allows it (--inputs all asks for it), else n distinct
+pairs in which the values (the whole range, or a stratified sample: the boundary
+values - both ends and their neighbours, 0, +-1, the middle, powers of two and those
+minus one - and one random value from each equal-width stratum of the rest) and the
+executions are assigned independently at random, each execution about n / K times
+and each value about n / values times. A value is never tied to one execution
+(t mod K with sorted values tested each execution only on one residue class).
+Campaign.coverage reports the executions, values and pairs tested.
 Otherwise the inputs are random (uniform, boundary values one time in eight).
 """
 from __future__ import annotations
@@ -112,6 +118,53 @@ __all__ = ["EFFECTS", "FAULTY", "GPR", "MODELS", "NOT_IMPLEMENTED", "Campaign", 
            "swept_elements"]
 
 _ELEM = re.compile(r"^(\w+)\[(\d+)\]$")
+FULL_MAX = 1 << 22                   # --inputs all: at most this many (execution, value) pairs
+
+
+def sweep_plan(values: list[int], total: int, K: int, n: int, rng: random.Random
+               ) -> list[tuple[int, int]]:
+    """n distinct (execution, value) pairs. values: the values to use (all of the range
+    when n >= total, else a sample of min(n, total)); total: the range's size. n >= K
+    * total: the full grid. Otherwise the values, in random order, go block by block
+    (each block uses every value once, the last one part of them), execution of
+    value i in block b = (start_i + b) mod K with start a balanced random assignment;
+    pairs are distinct (b < K), executions balanced within each block, and the last,
+    partial block takes its values round-robin over the executions."""
+    if n >= K * total:
+        return [(k, v) for v in values for k in range(K)]
+    vals = list(values)
+    rng.shuffle(vals)
+    m = len(vals)
+    start = [i % K for i in range(m)]
+    rng.shuffle(start)
+    out: list[tuple[int, int]] = []
+    full, rest = divmod(n, m)
+    for b in range(full):
+        out += [((start[i] + b) % K, vals[i]) for i in range(m)]
+    if rest:                                          # balanced over the executions
+        by_k: dict[int, list[int]] = {}
+        for i in range(m):
+            by_k.setdefault((start[i] + full) % K, []).append(i)
+        queues = [by_k[k] for k in sorted(by_k)]
+        rng.shuffle(queues)
+        picked: list[int] = []
+        while len(picked) < rest:
+            for q in queues:
+                if q and len(picked) < rest:
+                    picked.append(q.pop())
+        out += [((start[i] + full) % K, vals[i]) for i in picked]
+    return out
+
+
+def sweep_coverage(plan: list[tuple[int, int]], total: int, K: int) -> dict:
+    per = [0] * K
+    for k, _ in plan:
+        per[k] += 1
+    return {"mode": "full" if len(plan) >= K * total else "sampled", "executions": K,
+            "executions_covered": sum(1 for c in per if c), "per_execution_min": min(per),
+            "per_execution_max": max(per), "values": total,
+            "values_covered": len({v for _, v in plan}), "pairs": K * total,
+            "pairs_covered": len(set(plan))}
 
 
 def swept_elements(dom: Domain, sym: SymResult, site: int) -> list[tuple[str, int]] | None:
@@ -176,9 +229,14 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
     L_site = lifted[idx[site]]
     regs = tuple(regs) or tuple(fault.get("seed_regs", ()))
     plans = []
+    if len(set(models)) != len(models):
+        raise Stage3Error(f"fault models given more than once: {', '.join(models)}")
     for model in models:
         check_model(model)
         targets, faults = fault_values(L_site, model, regs)
+        labels = [f.label() for f in faults]       # the summary is keyed by label
+        if len(set(labels)) != len(labels):
+            raise Stage3Error(f"fault model {model} at {site:#x}: a fault value occurs twice")
         plans.append((model, targets, faults))
     itb = it_block(lifted, idx[site])
     if itb and itb.get("it_address") is None:
@@ -195,25 +253,41 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
                                   "a block cannot execute it elsewhere")
     sweep = swept_elements(dom, sym, site)
     K = len(sym.watched.get(site, [])) if sym.paths == 1 else None
+    plan = coverage = None
     if sweep:
         obj = sweep[0][0]
         spec = dom.objects[obj]
         total = spec.n_values
-        n = min(total, COVER_MAX if inputs is None else inputs)
-        vals = spec.sample_values(n, random.Random(seed + 1))
-        how = (f"each execution of the site reads one element of {obj}; that element takes "
-               + (f"all its {total} values" if n == total else
-                  f"{n} of its {total} values (stratified: the boundaries, then one per "
-                  "stratum)")
-               + f", execution k = t mod {K}, other elements random")
+        if inputs == "all":
+            if total * K > FULL_MAX:
+                raise Stage3Error(f"--inputs all: {K} executions x {total} values of {obj} "
+                                  f"are {total * K} runs per fault value (at most {FULL_MAX})")
+            n = total * K
+        else:
+            n = min(total * K, COVER_MAX if inputs is None else inputs)
+        vals = spec.sample_values(min(n, total), random.Random(seed + 1))
+        plan = sweep_plan(vals, total, K, n, random.Random(seed + 2))
+        coverage = sweep_coverage(plan, total, K)
+        how = (f"each execution of the site reads one element of {obj}; "
+               + (f"every one of the {K} executions with each of its {total} values"
+                  if coverage["mode"] == "full" else
+                  f"{n} (execution, value) pairs of {K} x {total}, executions and "
+                  + ("values" if len(vals) == total else
+                     f"{len(vals)} values (stratified: the boundaries, then one per stratum)")
+                  + " assigned independently at random")
+               + ", other elements random")
     else:
-        vals = None
+        if inputs == "all":
+            raise Stage3Error(f"--inputs all: the executions of {site:#x} do not each read one "
+                              "input element, so there is no grid to sweep (give a number)")
         n = inputs or 1000
         how = f"{n} random inputs, execution k = t mod (executions in the run)"
     camps = [Campaign(site, L_site.insn.text, model, fault["label"], targets, faults, K or 0,
                       how, None if anchor == site else anchor) for model, targets, faults in plans]
     for c in camps:
         c.probe_ids = list(ev.ids)
+        c.coverage = dict(coverage) if coverage else {}
+    per_k: dict[int, int] = {}                       # random inputs: executions faulted
     rng = random.Random(seed)
 
     def check_golden(t, run, uc, inp, img, records):
@@ -252,10 +326,9 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
         inp = dom.sample(rng)
         operand = None
         if sweep:
-            k = t % K
+            k, operand = plan[t]
             o, i_el = sweep[k]
-            inp["elems"][o][i_el] = vals[t]
-            operand = vals[t]
+            inp["elems"][o][i_el] = operand
         img = m.image(inp, rng)
         uc = m.new(inp, img)
         if not sweep or anchor != site:               # where the k-th execution starts
@@ -267,6 +340,7 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
                 continue
             if not sweep:
                 k = t % len(probe.anchors)
+                per_k[k] = per_k.get(k, 0) + 1
             stop_k = probe.anchors[k] - 1 if anchor != site else k
             uc = m.new(inp, img)
         else:
@@ -331,4 +405,8 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
         raise Stage3Error(f"fault site {site:#x} executes for none of the {n} inputs")
     for c in camps:
         c.seconds = (time.time() - t0) / len(camps)
+        if not c.coverage:                            # random inputs: what was faulted
+            c.coverage = {"mode": "random", "executions_covered": len(per_k),
+                          "per_execution_min": min(per_k.values(), default=0),
+                          "per_execution_max": max(per_k.values(), default=0)}
     return camps

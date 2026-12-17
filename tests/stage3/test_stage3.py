@@ -455,6 +455,29 @@ def test_completeness_propagated():
         S3._diversify, S4._enumerate = div, enum
 
 
+def test_flag_only_point_not_diversified():
+    """A point whose instruction writes only flags (cmp r0, #0 in flag_cmp.s) has no
+    register to analyse, so no search for second values runs there: a timeout of that
+    search used to leave a note while analysis_complete stayed true."""
+    need()
+    import fault_prop.stage3.step3_invariants as S3
+    s = SNIPPETS["flag_cmp"]
+    rc2, _, s2, _ = pipeline(s.path, s.stage1)
+    div, keys = S3._diversify, []
+
+    def fake(dom, obs, *a):
+        keys.append(obs[0].key)
+        out = div(dom, obs, *a)
+        return out[:3] + (out[3] and obs[0].key != 0x08000000,)   # a timeout there
+    try:
+        S3._diversify = fake
+        rc, report, d, err = stage3(s2, s.domain, ["--no-campaign", "--fault-models", "flag"])
+    finally:
+        S3._diversify = div
+    assert rc == 0 and keys and 0x08000000 not in keys, (keys, err)
+    assert d["analysis_complete"] and "second values" not in report
+
+
 def test_diversify_without_samples():
     """With no sample at the point, a first model of the union is taken before any
     register is compared, and then every register gets its own search for a second
@@ -1090,6 +1113,64 @@ def test_faults_in_every_it_slot():
     assert w == [4 ^ 16, 5, 6, 7]
 
 
+def test_duplicate_fault_registers_and_models():
+    """A register or a fault model named twice is refused (reg-file r0,r0,r1 ran
+    every r0 fault twice while the summary, keyed by the fault's label, counted it
+    once: 102 runs, 68 in per_fault, and a TPR of 66.67 % instead of 50 %), by
+    fault_values and by the command line, with or without the campaign."""
+    need()
+    from fault_prop.stage1.step1_listing import load_listing
+    from fault_prop.stage1.step2_lift import lift
+    from fault_prop.stage3.faults import fault_values
+    from fault_prop.stage3.step1_load import Stage3Error
+    L = lift(load_listing("adds r0, r0, #1\n", 0x08000000))[0]
+    assert len(fault_values(L, "reg-file", ("r0", "r1"))[1]) == 68
+    try:
+        fault_values(L, "reg-file", ("r0", "r0", "r1"))
+    except Stage3Error as e:
+        assert "r0 named more than once" in str(e), e
+    else:
+        raise AssertionError("duplicate register accepted")
+    s = SNIPPETS["regfile_nop"]
+    rc2, _, s2, _ = pipeline(s.path, s.stage1)
+    for args, err_ in ((["--fault-regs", "r0,r0"], "--fault-regs: r0 given more than once"),
+                       (["--fault-models", "reg-file,reg-file"],
+                        "--fault-models: reg-file given more than once")):
+        rc, _, _, err = stage3(s2, s.domain, ["--no-campaign"] + args)
+        assert rc == 2 and err_ in err, (args, rc, err)
+
+
+def test_sweep_plan():
+    """Swept inputs are (execution, value) pairs, and a value is never tied to one
+    execution. Values [0, 7] with K = 4 and 8 inputs: every value once, every
+    execution twice, and the executions do not each get one residue class of the
+    values (t mod K with sorted values gave execution k only k and k + 4). Two values
+    and 32 executions: the full grid, 64 pairs (it used to be 2 inputs, so only
+    executions 0 and 1). 3329 values, 32 executions, 4096 inputs: every value, every
+    execution 128 times, distinct pairs."""
+    need()
+    from fault_prop.stage3.step6_campaign import sweep_coverage, sweep_plan
+    plan = sweep_plan(list(range(8)), 8, 4, 8, random.Random(1))
+    cv = sweep_coverage(plan, 8, 4)
+    assert (cv["mode"], cv["values_covered"], cv["per_execution_min"],
+            cv["per_execution_max"], cv["pairs_covered"]) == ("sampled", 8, 2, 2, 8)
+    assert any(v % 4 != k for k, v in plan), plan
+    plan = sweep_plan([0, 1], 2, 32, 4096, random.Random(1))
+    assert sorted(plan) == [(k, v) for k in range(32) for v in (0, 1)]
+    assert sweep_coverage(plan, 2, 32)["mode"] == "full"
+    vals = list(range(-1664, 1665))
+    plan = sweep_plan(vals, 3329, 32, 4096, random.Random(1))
+    cv = sweep_coverage(plan, 3329, 32)
+    assert (cv["mode"], cv["values_covered"], cv["executions_covered"],
+            cv["pairs_covered"]) == ("sampled", 3329, 32, 4096)
+    assert cv["per_execution_max"] - cv["per_execution_min"] <= 2, cv
+    for n in (100, 3329, 3400, 3329 * 32 - 1):        # balanced and distinct at any size
+        plan = sweep_plan(vals, 3329, 32, n, random.Random(n))
+        cv = sweep_coverage(plan, 3329, 32)
+        assert len(plan) == n == cv["pairs_covered"], n
+        assert cv["per_execution_max"] - cv["per_execution_min"] <= 2, (n, cv)
+
+
 def test_stratified_values():
     """A sample of a range holds its boundaries (ends and neighbours, 0, +-1, powers of
     two) and one value per stratum, sorted and distinct; a uint32 range is never
@@ -1159,6 +1240,28 @@ def test_budget_boundary():
     r = m.run(m.new(inp, img), 0x08000000, fault=f, fault_site=0x08000004, post=True,
               budget=3)
     assert r.fault_reached and r.fault_injected and r.records == [(0x08000004, (2,))]
+
+
+def test_it_budget_false_slot():
+    """In the slot-by-slot run of an IT block, a slot whose condition fails needs no
+    budget. it_budget.s: ITE EQ with r3 = 0; a budget of exactly the IT instruction
+    and moveq completes the block (movne does not run), so the point after the block
+    is recorded (r0 = r1) before the run stops at bx lr. The budget check used to come
+    before the condition, so the run stopped at movne and lost that record."""
+    need(concrete=True)
+    from fault_prop.stage3.step5_concrete import Fault
+    S2, _, dom, m = _program("it_budget", {0x08000006: ["r0"]}, {0x08000006})
+    rng = random.Random(5)
+    inp = dom.sample(rng)
+    inp["regs"]["r3"] = 0
+    img = m.image(inp, rng)
+    uc = m.new(inp, img)
+    pre = m.run(uc, 0x08000000, stop_site=0x08000002, stop_k=0)
+    assert pre.status == "stopped" and pre.steps == 1
+    r = m.run(uc, 0x08000002, fault=Fault("none"), fault_site=0x08000004, budget=2,
+              manual=True)
+    assert r.status == "hung" and r.steps == 2, (r.status, r.steps)
+    assert r.records == [(0x08000006, (inp["regs"]["r1"] & 0xFFFFFFFF,))], r.records
 
 
 def test_memory_data_injection():
@@ -1346,6 +1449,14 @@ def test_poly_tomsg_campaign():
     ops = {r[2] for r in d["campaigns"][1]["runs"]}       # stratified, not the first 128
     assert len(ops) == 128 and {-1664, -1663, -1, 0, 1, 1663, 1664} <= ops
     assert max(ops) - min(ops) == 3328
+    cv = d["campaigns"][1]["coverage"]                     # 4 inputs per execution
+    assert (cv["mode"], cv["executions_covered"], cv["per_execution_min"],
+            cv["per_execution_max"], cv["values_covered"], cv["pairs"]) == \
+        ("sampled", 32, 4, 4, 128, 32 * 3329)
+    ks = {}
+    for r in d["campaigns"][0]["runs"]:
+        ks.setdefault(r[1], set()).add(r[2] % 32)
+    assert any(len(v) > 1 for v in ks.values())           # no execution tied to a residue
 
 
 DECOMPOSE_O3 = [   # derived by hand, and by brute force over every a in [0, Q - 1]:

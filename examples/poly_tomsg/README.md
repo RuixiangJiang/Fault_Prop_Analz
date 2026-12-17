@@ -104,62 +104,65 @@ never 0), a passive probe with a lookup and its `beq` form.
 
 r4 is dead after `0x32`, so every scratch register there is free.
 
-**Campaign**: each input faults one execution k = t mod 32 of `0x32`; the faulted
-coefficient `a[8k+1]` takes each of its 3329 values once, the other coefficients
-are random. Every run reached the site and was injected; no fault-free run was
+**Campaign**: each input faults one execution k of `0x32`, whose coefficient
+`a[8k+1]` takes the value v; the other coefficients are random. The 32 executions x
+3329 values make 106,528 pairs (k, v); the default 4096 inputs are 4096 distinct
+pairs with values and executions assigned independently at random: every value at
+least once (767 twice), every execution 127-129 times (`coverage` in the report and
+the JSON; `--inputs all` runs the whole grid). Every run reached the site and was injected; no fault-free run was
 flagged by any probe; every faulty run returned with a wrong `msg` (no crash,
 hang, exit error or side effect). Only the output decides: a run whose `msg` is
 right counts as fault-free, and flagging it is a false alarm.
 
 | model | runs | faulty | right output | TP | FN | FP | TN | TPR | FPR | precision | accuracy |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| instruction skip | 3329 | 1664 | 1665 | 1664 | 0 | 1665 | 0 | **100.00 %** | 100.00 % | 49.98 % | 49.98 % |
-| register write-back corruption | 113,186 | 38,812 | 74,374 | 34,191 | 4621 | 40,586 | 33,788 | **88.09 %** | 54.57 % | 45.72 % | 60.06 % |
+| instruction skip | 4096 | 2023 | 2073 | 2023 | 0 | 2073 | 0 | **100.00 %** | 100.00 % | 49.39 % | 49.39 % |
+| register write-back corruption | 139,264 | 47,704 | 91,560 | 42,037 | 5667 | 49,982 | 41,578 | **88.12 %** | 54.59 % | 45.68 % | 60.04 % |
 
 `addw` sets no flags, so computation corruption gives the same runs as write-back
-corruption. Every write-back run was activated but one (`lr = 0xffffffff` when it
-already is, a = -833).
+corruption. Every write-back run was activated but two (`lr = 0xffffffff` when it
+already is: a = -833, which the sample holds twice).
 
 A skip leaves `lr = 2a`: even, so `tst lr, #1` flags every skip; half of them do
 not change the message bit (`2a` and `2a + 1665` round to the same bit), hence the
 FPR of 100 %.
 
-Register write-back corruption, per fault value (3329 runs each):
+Register write-back corruption, per fault value (4096 runs each):
 
 | fault value | faulty | TP | FP |
 |---|---|---|---|
-| flip bit 0 | 0 | 0 | 3329 |
-| flip bit 1-7 | 2 each | 0 | 1 each (127 for bit 7) |
-| flip bit 8-10 | 254-766 | 0 | 127-641 |
-| flip bit 11, 12 | 1149, 2945 | 383, 2047 | 898, 384 |
-| flip bit 13-28 | 195-3329 each | all | 0-3134 |
-| flip bit 29-31 | 0 | 0 | 3329 each |
-| set 0 | 1664 | 1664 | 1665 |
-| set 0xffffffff | 1665 | 0 | 0 |
+| flip bit 0 | 0 | 0 | 4096 |
+| flip bit 1-7 | 2-3 each | 0 | 2 each (159 for bit 7) |
+| flip bit 8-10 | 303-938 | 0 | 163-778 |
+| flip bit 11, 12 | 1419, 3618 | 477, 2521 | 1102, 478 |
+| flip bit 13-28 | 239-4096 each | all | 0-3857 |
+| flip bit 29-31 | 0 | 0 | 4096 each |
+| set 0 | 2041 | 2041 | 2055 |
+| set 0xffffffff | 2055 | 0 | 0 |
 
-The 4621 undetected faulty runs are flips of bits 1-12 that keep `lr` odd and inside
+The 5667 undetected faulty runs are flips of bits 1-12 that keep `lr` odd and inside
 [-1663, 4993], and `lr = -1` (odd, inside the range): values some valid coefficient
 also gives at this point. No probe downstream sees more: the chain after the site
 only multiplies `lr` by constants, so its invariants are those of `lr`. Telling
 these runs apart needs a relation between `lr` and the coefficient, which the
 `addw` overwrites. The false alarms are corruptions the message bit does not depend
-on: flipping bit 0 (`lr` even, 3329 runs) and bits 29-31 (out of range, 9987 runs)
+on: flipping bit 0 (`lr` even, 4096 runs) and bits 29-31 (out of range, 12,288 runs)
 never changes `t = (lr * 80635 >> 28) & 1`.
 
 Each probe as the only check, the best ones for write-back corruption:
 
 | probe | check | TP | FN | FP | TN | TPR | FPR | precision |
 |---|---|---|---|---|---|---|---|---|
-| `0x32 lr in [-1663, 4993]` | `bhi` | 32,527 | 6285 | 35,593 | 38,781 | 83.81 % | 47.86 % | 47.75 % |
-| `0x36 r4 in [-104769, 314559]` | `bhi` | 32,527 | 6285 | 35,593 | 38,781 | 83.81 % | 47.86 % | 47.75 % |
-| `0x3a lr in [-26819201, 80522111]` | `bhi` | 26,000 | 12,812 | 31,519 | 42,855 | 66.99 % | 42.38 % | 45.20 % |
-| `0x32 lr <= 4993` (bgt form) | `bgt` | 23,262 | 15,550 | 25,208 | 49,166 | 59.94 % | 33.89 % | 47.99 % |
-| `0x42 lr bit 3 = bit 2, bit 4 = bit 3` | `bne` | 20,606 | 18,206 | 26,975 | 47,399 | 53.09 % | 36.27 % | 43.31 % |
-| `0x3a` the program's N:Z:C:V (passive) | lookup | 11,258 | 27,554 | 16,416 | 57,958 | 29.01 % | 22.07 % | 40.68 % |
-| `0x32 lr >= 0x1` unsigned | `bcc` | 1664 | 37,148 | 1666 | 72,708 | 4.29 % | 2.24 % | 49.97 % |
-| `0x32 lr bit 0 = 1` | `beq` | 1664 | 37,148 | 4994 | 69,380 | 4.29 % | 6.71 % | 24.99 % |
+| `0x32 lr in [-1663, 4993]` | `bhi` | 39,996 | 7708 | 43,832 | 47,728 | 83.84 % | 47.87 % | 47.71 % |
+| `0x36 r4 in [-104769, 314559]` | `bhi` | 39,996 | 7708 | 43,832 | 47,728 | 83.84 % | 47.87 % | 47.71 % |
+| `0x3a lr in [-26819201, 80522111]` | `bhi` | 31,976 | 15,728 | 38,815 | 52,745 | 67.03 % | 42.39 % | 45.17 % |
+| `0x32 lr <= 4993` (bgt form) | `bgt` | 28,460 | 19,244 | 30,950 | 60,610 | 59.66 % | 33.80 % | 47.90 % |
+| `0x42 lr bit 3 = bit 2, bit 4 = bit 3` | `bne` | 25,357 | 22,347 | 33,197 | 58,363 | 53.15 % | 36.26 % | 43.31 % |
+| `0x3a` the program's N:Z:C:V (passive) | lookup | 13,817 | 33,887 | 20,227 | 71,333 | 28.96 % | 22.09 % | 40.59 % |
+| `0x32 lr >= 0x1` unsigned | `bcc` | 2041 | 45,663 | 2056 | 89,504 | 4.28 % | 2.25 % | 49.82 % |
+| `0x32 lr bit 0 = 1` | `beq` | 2041 | 45,663 | 6151 | 85,409 | 4.28 % | 6.72 % | 24.91 % |
 
-The range at the site and the parity together reach the full 88.09 %: they are the
+The range at the site and the parity together reach the full 88.12 %: they are the
 whole detection here. The passive probes and the unsigned ranges add no detected
 run: a corrupted `lr` that changes the flags of the chain is already out of the
 site's range or even, and the only value the unsigned range at the site excludes

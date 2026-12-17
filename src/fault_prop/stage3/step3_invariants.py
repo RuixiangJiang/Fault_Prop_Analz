@@ -53,7 +53,8 @@ A solver 'unknown' (the per-query timeout) gives up only what it concerns, sound
 a bound becomes the widest value with the bits decided so far, a bit is not known, a
 relation is not kept. Each kind of search records whether it finished
 (bounds_complete, bits_complete, relations_complete, diversification_complete;
-tight = bounds and bits).
+tight = bounds and bits). A point that writes only flags has no register to analyse
+and no such search.
 
 Canon renames object elements and unconstrained values in separate namespaces
 (~obj:<name>[i] with the object's range, ~unknown[i]), so an object's name never
@@ -1134,6 +1135,8 @@ def invariants(dom: Domain, sym: SymResult, points: dict[int, Point], samples: i
         if not obs:
             notes.append(f"{p.key:#x} ({p.text}): never executes from this entry, no invariant")
             continue
+        if not p.regs:                    # flags only (cmp, tst): its passive probe needs
+            continue                      # no invariant and no second values
         skip: set = set()
         psmp, const, dq, decided = _diversify(dom, obs, smp.get(p.key, []), timeout_ms,
                                               canon)

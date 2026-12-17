@@ -124,6 +124,10 @@ def fault_values(L: Lifted, model: str, regs: tuple[str, ...] = ()) -> tuple[lis
         bad = [r for r in regs if r not in GPR]
         if bad:
             raise Stage3Error(f"{where}: {', '.join(bad)} cannot be faulted (r0-r12 and lr)")
+        dup = sorted({r for r in regs if list(regs).count(r) > 1})
+        if dup:                                 # each fault value once: a repeated one
+            raise Stage3Error(f"{where}: {', '.join(dup)} named more than once")  # would
+                                                # be run twice and counted once
         return list(regs), [f for r in regs for f in _corrupt(model, r, 32)]
     if model == "computation":
         if mem:
@@ -212,6 +216,8 @@ class Campaign:
     golden_flagged_runs: int = 0   # fault-free runs some probe flags (each counted once,
                                    # however many probes flag it)
     seconds: float = 0.0
+    coverage: dict = field(default_factory=dict)  # executions, values and (execution,
+                                                  # value) pairs the inputs fault
     probe_ids: list = field(default_factory=list)  # every probe: per_probe has a row for
                                                    # each, also one that flags no run
 

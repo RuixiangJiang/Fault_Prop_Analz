@@ -238,6 +238,16 @@ def print_report(r: Stage3Result) -> None:
         print(f"  inputs      : {c.sweep}"
               + (f"; {c.site_not_run} inputs never run the site (fault-free: checked, not "
                  "faulted)" if c.site_not_run else ""))
+        cv = c.coverage
+        if cv.get("mode") in ("full", "sampled"):
+            print(f"  coverage    : {cv['mode']}; executions {cv['executions_covered']}/"
+                  f"{cv['executions']} ({cv['per_execution_min']}-{cv['per_execution_max']} "
+                  f"inputs each), values {cv['values_covered']}/{cv['values']}, (execution, "
+                  f"value) pairs {cv['pairs_covered']}/{cv['pairs']}")
+        elif cv:
+            print(f"  coverage    : random inputs; {cv['executions_covered']} different "
+                  f"executions faulted ({cv['per_execution_min']}-{cv['per_execution_max']} "
+                  "inputs each)")
         print(f"  fault values: {len(c.faults)} ({', '.join(f.label() for f in c.faults[:3])}"
               + (", ..." if len(c.faults) > 3 else "") + f"), one execution each, "
               f"{c.golden_runs} inputs")
@@ -318,7 +328,7 @@ def to_json(path: str, r: Stage3Result) -> None:
             "site": c.site, "site_text": c.site_text, "fault": c.label, "model": c.model,
             "model_name": c.name, "targets": c.targets, "anchor": c.anchor,
             "faults": [f.label() for f in c.faults], "executions": c.executions,
-            "inputs": c.sweep, "golden_runs": c.golden_runs,
+            "inputs": c.sweep, "coverage": c.coverage, "golden_runs": c.golden_runs,
             "golden_checked": c.golden_checked, "inputs_without_site": c.site_not_run,
             "golden_flagged_runs": c.golden_flagged_runs,
             "golden_outside": [list(x) for x in c.golden_outside],

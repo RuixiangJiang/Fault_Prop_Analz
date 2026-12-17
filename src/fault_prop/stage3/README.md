@@ -160,7 +160,9 @@ condition. A rare value may never show (a register that is 1 for 1 % of the inpu
 is 0 in all 32 samples 72 % of the time), so at every point the solver first takes
 one model if no sample reaches the point, then, for every register the samples show
 with one value, looks for a pass where it differs: the model joins the point's
-samples, or unsat proves the register constant there. Samples only propose: every
+samples, or unsat proves the register constant there. A point whose instruction
+writes only flags (`cmp`, `tst`) has no register to analyse and gets no such search
+(its passive probe's benign set is enumerated directly). Samples only propose: every
 relation kept is proved (its negation is unsat over the union).
 
 In the solver's terms, the elements of a domain object and the unconstrained values
@@ -296,13 +298,24 @@ matches Stage 1's: `data` → `reg-writeback`, `skip` → `skip`, `regs` → `re
 - **Inputs.** Step 2 records which registers the site reads at each execution. If
   every execution reads exactly one input element (poly_tomsg at `0x32`: execution
   k reads `a[8k+1]`), the campaign sweeps that element: input t faults execution
-  k = t mod K, with sample value number t; the other elements are random. The
-  sample is the whole range if it has at most `--inputs` values (default 4096),
-  else a **stratified** sample: the boundaries (both ends and their neighbours,
-  0, ±1, the middle, powers of two and those minus one, of either sign) and one
-  random value from each equal-width stratum of the rest. For poly_tomsg, 3329
-  inputs: every value of the faulted coefficient with every fault value; with
-  `--inputs 128`, 128 values spread over [-1664, 1664] with its boundaries.
+  k_t, whose element takes the value v_t; the other elements are random. With K
+  executions and V values there are K x V pairs (execution, value). If `--inputs`
+  (default 4096) allows all of them, every execution is tested with every value
+  (the **full grid**; `--inputs all` asks for it, up to 2^22 pairs). Otherwise the
+  pairs are **sampled**: the values (the whole range if it has at most `--inputs`
+  values, else a **stratified** sample: the boundaries - both ends and their
+  neighbours, 0, ±1, the middle, powers of two and those minus one, of either sign -
+  and one random value from each equal-width stratum of the rest) and the
+  executions are assigned independently at random, every pair distinct, each
+  execution about `--inputs` / K times and each value about `--inputs` / V times.
+  A value is never tied to one execution: pairing sorted values with k = t mod K
+  tested each execution with one residue class of the values only (values [0, 7],
+  K = 4: execution 0 only with 0 and 4), and a two-valued element with 32
+  executions only at executions 0 and 1. Each campaign reports its `coverage`:
+  executions covered and inputs per execution, values covered, pairs covered. For
+  poly_tomsg (K = 32, 3329 values, 106,528 pairs) the default is 4096 sampled pairs:
+  every value at least once, every execution 128 times; with `--inputs 128`, 128
+  values spread over [-1664, 1664] with its boundaries, 4 per execution.
   Otherwise, `--inputs N` random inputs (default 1000; elements uniform, a boundary
   value one time in eight). An input whose run never executes the site is a
   fault-free input: its run is checked like every golden run (it returns, keeps the
@@ -318,7 +331,8 @@ matches Stage 1's: `data` → `reg-writeback`, `skip` → `skip`, `regs` → `re
   (`--max-steps`) after the run to the saved state, so a whole run has one budget.
   The budget is checked before an instruction runs: the instruction it stops is
   neither observed nor faulted (what completed before it is kept), and the run is a
-  hang.
+  hang. In a block run slot by slot, a slot whose condition fails does not run and
+  needs no budget.
 - **Reached, injected, activated.** Per faulty run: the faulted execution happened
   (reached); the fault was applied (injected: the NOP ran, the register or flag was
   written, the memory access happened); the architectural state right after the
@@ -416,9 +430,9 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
 | `--entry ADDR` | the function entry (default: Stage 2's first entry point) |
 | `--json PATH` | result for Stage 4 |
 | `--no-campaign` | invariants and probes only (no Unicorn runs; Unicorn need not be installed); the fault models are still checked against the fault sites |
-| `--fault-models M,...` | fault models of the campaign (default: the one matching Stage 1's) |
-| `--fault-regs R,...` | registers of `reg-file` (default: Stage 1's `--regs`) |
-| `--inputs N` | campaign inputs (default: the swept element's whole range up to 4096 values, stratified beyond; else 1000 random) |
+| `--fault-models M,...` | fault models of the campaign (default: the one matching Stage 1's); each at most once |
+| `--fault-regs R,...` | registers of `reg-file` (default: Stage 1's `--regs`); each at most once (a repeated register would run its faults twice and count them once) |
+| `--inputs N\|all` | campaign inputs: for a swept element, (execution, value) pairs (default: the full grid if it has at most 4096 pairs, else 4096 sampled pairs; `all`: the full grid); else random inputs (default 1000) |
 | `--max-steps N` | instructions a concrete run may take before it counts as a hang (default 200000) |
 | `--samples N` | valid inputs drawn to propose relations (default 32) |
 | `--timeout MS` | solver time per query (default 30000; a timeout widens the invariant it concerns, soundly) |
@@ -509,7 +523,7 @@ precision, unique TP).
 | `dropped_probes` | probes not kept, with the reason |
 | `unobserved` | site and slice instructions no probe can follow: `addr`, `text`, `reason`, `faults` |
 | `symbolic` | paths, instructions, passes, branch, invariant and probe queries, time, notes, ends |
-| `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, `golden_runs` (inputs faulted),
+| `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, `coverage` (`mode` full / sampled / random, `executions`, `executions_covered`, `per_execution_min`, `per_execution_max`, `values`, `values_covered`, `pairs`, `pairs_covered`), `golden_runs` (inputs faulted),
 `inputs_without_site` (fault-free inputs, not faulted), `golden_checked` (fault-free
 runs checked: every input), `golden_flagged_runs` (fault-free runs some probe flags,
 each counted once), golden runs a probe flagged (`golden_outside` examples, `golden_violated` all; must be empty), `faulty_effects`, `summary` (attempted, injected, activated, faulty, correct_output, `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `effects`, per fault value, per probe (every probe, also one that flags no run): `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `unique_tp`), `runs`: one row per faulty run `[t, k, operand, fault, reached, injected, activated, effect, faulty, detected_by]` |
@@ -532,13 +546,13 @@ program Stage 3 cannot handle completely).
 8k+1), Barrett-reduced input, output `msg`, `a` preserved
 (`examples/poly_tomsg/`): 13 candidate points (12 with a passive probe), 32 passes
 each, 7 `strb` unobserved; 119 solver queries for the invariants, 411 for the benign
-sets of 93 probes, 19 s. Campaign over every value of the faulted coefficient (3329
-inputs), no fault-free run flagged:
+sets of 93 probes, 19 s. Campaign over 4096 (execution, value) pairs of the 32 x 3329
+(every value, every execution 127-129 times), no fault-free run flagged:
 
 | Model | Runs | Faulty | TP | FN | FP | TN | TPR | FPR |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| instruction skip | 3329 | 1664 | 1664 | 0 | 1665 | 0 | **100.00 %** | 100.00 % |
-| register write-back corruption | 113,186 | 38,812 | 34,191 | 4621 | 40,586 | 33,788 | **88.09 %** | 54.57 % |
+| instruction skip | 4096 | 2023 | 2023 | 0 | 2073 | 0 | **100.00 %** | 100.00 % |
+| register write-back corruption | 139,264 | 47,704 | 42,037 | 5667 | 49,982 | 41,578 | **88.12 %** | 54.59 % |
 
 Two probes at the site make all of it: the range `lr in [-1663, 4993]` and the
 parity `lr bit 0 = 1` (a skip leaves `lr = 2a`, even). The undetected faulty runs

@@ -38,6 +38,10 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
     if others:
         notes.append("the program has other entry points (" + ", ".join(f"{a:#x}" for a in others)
                      + "); Stage 3 analyses the function at " + f"{entry:#x} with this domain")
+    for what, xs in (("--fault-models", models or []), ("--fault-regs", fault_regs)):
+        dup = sorted({x for x in xs if list(xs).count(x) > 1})
+        if dup:
+            raise Stage3Error(f"{what}: {', '.join(dup)} given more than once")
     sites = {f["addr"] for f in s2.faults} if campaign else set()
     by_addr = {L.insn.addr: L for L in lifted}    # refuse unsupported models up front,
     for f in s2.faults:                           # with or without the campaign
@@ -76,6 +80,18 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
                         entry, sym, points, inv, probes, camps, notes, unobserved, settings)
 
 
+def _inputs(x: str):
+    if x == "all":
+        return x
+    try:
+        n = int(x)
+    except ValueError:
+        raise argparse.ArgumentTypeError("a positive number or 'all'")
+    if n <= 0:
+        raise argparse.ArgumentTypeError("a positive number or 'all'")
+    return n
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m fault_prop.stage3", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -87,9 +103,12 @@ def main(argv=None) -> int:
     ap.add_argument("--json", metavar="PATH", help="write the result for Stage 4")
     ap.add_argument("--no-campaign", action="store_true",
                     help="invariants and probes only (no Unicorn runs)")
-    ap.add_argument("--inputs", type=int, metavar="N",
-                    help="campaign inputs (default: the whole range of the swept element, "
-                         "at most 4096 values of it, or 1000 random inputs)")
+    ap.add_argument("--inputs", type=_inputs, metavar="N|all",
+                    help="campaign inputs: random inputs (default 1000), or for a swept "
+                         "element the (execution, value) pairs (default: the full grid of "
+                         "executions x values if it has at most 4096 pairs, else 4096 "
+                         "sampled pairs, values and executions assigned independently); "
+                         "'all': the full grid")
     ap.add_argument("--fault-models", metavar="M[,M...]",
                     help="fault models of the campaign, each run and reported on its own: "
                          "skip, reg-writeback, reg-file, computation, memory-data, flag "

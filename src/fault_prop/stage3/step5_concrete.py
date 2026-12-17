@@ -7,7 +7,8 @@ through its end, whether or not each slot ran). It can stop before an execution 
 an instruction, save the state, and continue from there with one fault (step 6 uses
 this for the campaign). A run has a step budget; it is checked in the hook before an
 instruction runs, so the instruction it stops is neither observed nor faulted, and
-what completed before it is kept (the run is then a hang).
+what completed before it is kept (the run is then a hang); in a block run slot by
+slot, a slot whose condition fails does not run and needs no budget.
 
 IT blocks. Unicorn (QEMU) translates an IT block as a whole: the code hook is not
 called for an instruction whose IT condition fails; a slot's condition is tested
@@ -499,9 +500,11 @@ class Machine:
         st["steps"] += 1                                   # the IT instruction
         st["it"] = it_addr
         for j, a in enumerate(slots):
-            if st["steps"] >= st["limit"]:                 # none for this slot: it does
-                st["out"] = True                           # not run, nothing of it counts
-                return a
+            holds = cond_holds(self.slot_cond[a], uc.reg_read(A.UC_ARM_REG_APSR_NZCV) >> 28)
+            if holds and st["steps"] >= st["limit"]:       # it would run, but no budget is
+                st["out"] = True                           # left: it does not, nothing of
+                return a                                   # it counts (a slot whose
+                                                           # condition fails needs none)
             ins = self.addrs[a]
             it16 = bytes([(COND[self.slot_cond[a]] << 4) | 0x8, 0xBF])
             tramp = it16 + ins.raw
@@ -513,7 +516,6 @@ class Machine:
             site = st["armed"] and a == fault_site
             st["tramp_ran"] = False
             if site and fault.model == "skip":            # the slot does nothing
-                holds = cond_holds(self.slot_cond[a], uc.reg_read(A.UC_ARM_REG_APSR_NZCV) >> 28)
                 if holds:
                     st["armed"] = False
                     st["reached"] = st["injected"] = True
