@@ -422,6 +422,61 @@ def test_analysis_without_unicorn():
         assert r.returncode == 2 and "unicorn" in r.stderr, (r.returncode, r.stderr)
 
 
+def test_timeout_reaches_every_solver():
+    """--timeout applies to every solver Stage 3 creates: the domain check, the
+    symbolic execution (branch feasibility, frame pointers), the samples, the
+    invariants and the benign sets (it used to miss the symbolic execution, whose
+    solver had no timeout at all). An undecided branch still stops the analysis."""
+    need()
+    import z3
+    made = []
+
+    class Recorded(z3.Solver):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.timeout = None
+            made.append(self)
+
+        def set(self, *a, **k):
+            if a and a[0] == "timeout":
+                self.timeout = a[1]
+            return super().set(*a, **k)
+    s = SNIPPETS["frame_pointer_safe"]                   # a call, branches, a frame check
+    rc2, _, s2, _ = pipeline(s.path, s.stage1)
+    orig = z3.Solver
+    try:
+        z3.Solver = Recorded
+        rc, _, d, err = stage3(s2, s.domain, ["--no-campaign", "--fault-models", "flag",
+                                              "--timeout", "4321"])
+    finally:
+        z3.Solver = orig
+    assert rc == 0, err
+    assert made and {x.timeout for x in made} == {4321}, \
+        sorted({str(x.timeout) for x in made})
+    assert d["symbolic"]["branch_queries"] > 0
+    # an undecided branch: the analysis stops instead of guessing the paths
+    from fault_prop.stage3.step1_load import Stage3Error
+    import fault_prop.stage3.step2_symexec as S2
+    from fault_prop.stage1.step1_listing import load_listing
+    from fault_prop.stage1.step2_lift import lift
+    dom = load_domain(s.domain, (0x08000000, 0x08000100))
+    sx = S2.SymExec(lift(load_listing("cmp r0, #0\n", 0x08000000)), dom, timeout_ms=1)
+
+    class Undecided:
+        push = pop = lambda self: None
+        add = lambda self, *a: None                                    # noqa: E731
+        check = lambda self, *a: z3.unknown                            # noqa: E731
+        reason_unknown = lambda self: "timeout"                        # noqa: E731
+    sx.solver = Undecided()
+    x = z3.BitVec("x", 32)
+    try:
+        sx.decide(S2._State({}, {}, 0, []), x == 1)
+    except Stage3Error as e:
+        assert "branch feasibility unknown (solver: timeout)" in str(e), e
+    else:
+        raise AssertionError("an undecided branch did not stop the analysis")
+
+
 def test_completeness_propagated():
     """Every solver search reports whether it finished, and analysis_complete is the
     conjunction (bounds, bits, relations, diversification, possible flags, benign
@@ -1168,7 +1223,52 @@ def test_sweep_plan():
         plan = sweep_plan(vals, 3329, 32, n, random.Random(n))
         cv = sweep_coverage(plan, 3329, 32)
         assert len(plan) == n == cv["pairs_covered"], n
-        assert cv["per_execution_max"] - cv["per_execution_min"] <= 2, (n, cv)
+        assert cv["per_execution_max"] - cv["per_execution_min"] <= 1, (n, cv)
+    # the review's case: 2 values, 32 executions, 32 inputs - every execution once (the
+    # block starts used to be only 0 and 1, so executions 17-31 were never tested)
+    plan = sweep_plan([0, 1], 2, 32, 32, random.Random(1))
+    assert sorted(k for k, _ in plan) == list(range(32))
+    for m in (1, 2, 3, 5, 8, 31, 32, 33, 100):          # fewer or more values than executions
+        for K in (1, 2, 7, 32, 33):
+            for n in {1, K - 1, K, K + 1, m + 1, 3 * K, m * K // 2, m * K - 1} - {0}:
+                if n >= m * K:
+                    continue
+                plan = sweep_plan(list(range(m)), m, K, n, random.Random(n + m + K))
+                per, vc = [0] * K, [0] * m
+                for k, v in plan:
+                    per[k] += 1
+                    vc[v] += 1
+                used = [c for c in vc if c]
+                assert len(set(plan)) == n, (m, K, n)
+                assert max(per) - min(per) <= 1 and max(used) - min(used) <= 1, (m, K, n)
+                assert sum(1 for c in per if c) == min(n, K), (m, K, n)
+                assert len(used) == min(n, m), (m, K, n)
+
+
+def test_campaign_size_limit():
+    """One size limit whatever --inputs says ('all', a number, the default): at most
+    MAX_INPUTS inputs and MAX_RUNS faulty runs (all of a site's fault values; each
+    run is kept for the detection matrix). entry_option.s sweeps buf[0] (10 values, 1
+    execution): with the limits lowered, --inputs all and --inputs 8 are refused the
+    same way, and 5 inputs x 34 fault values exceed 100 runs."""
+    need(concrete=True)
+    import fault_prop.stage3.step6_campaign as S6
+    s = SNIPPETS["entry_option"]
+    rc2, _, s2, _ = pipeline(s.path, s.stage1)
+    base = ["--entry", "0x08000004", "--fault-models", "reg-writeback"]
+    old = S6.MAX_INPUTS, S6.MAX_RUNS
+    try:
+        S6.MAX_INPUTS = 5
+        for n in ("all", "8"):
+            rc, _, _, err = stage3(s2, s.domain, base + ["--inputs", n])
+            assert rc == 2 and "inputs (at most 5); lower --inputs" in err, (n, err)
+        S6.MAX_INPUTS, S6.MAX_RUNS = old[0], 100
+        rc, _, _, err = stage3(s2, s.domain, base + ["--inputs", "5"])
+        assert rc == 2 and "5 inputs x 34 fault values = 170 faulty runs (at most 100" in err, err
+    finally:
+        S6.MAX_INPUTS, S6.MAX_RUNS = old
+    rc, _, d, err = stage3(s2, s.domain, base + ["--inputs", "all"])
+    assert rc == 0 and d["campaigns"][0]["coverage"]["mode"] == "full", err
 
 
 def test_stratified_values():

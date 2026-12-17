@@ -90,14 +90,18 @@ grid of K x values) if --inputs allows it (--inputs all asks for it), else n dis
 pairs in which the values (the whole range, or a stratified sample: the boundary
 values - both ends and their neighbours, 0, +-1, the middle, powers of two and those
 minus one - and one random value from each equal-width stratum of the rest) and the
-executions are assigned independently at random, each execution about n / K times
-and each value about n / values times. A value is never tied to one execution
-(t mod K with sorted values tested each execution only on one residue class).
-Campaign.coverage reports the executions, values and pairs tested.
+executions are assigned independently at random (disjoint diagonals of the grid,
+relabelled at random), each execution floor or ceil n / K times - all of them once
+n >= K - and each value floor or ceil n / values times. A value is never tied to one
+execution (t mod K with sorted values tested each execution only on one residue
+class). Campaign.coverage reports the executions, values and pairs tested. However
+--inputs gives the size, a campaign has at most MAX_INPUTS inputs and MAX_RUNS
+faulty runs (check_size): every run is kept for the detection matrix.
 Otherwise the inputs are random (uniform, boundary values one time in eight).
 """
 from __future__ import annotations
 
+import math
 import random
 import re
 import time
@@ -105,7 +109,7 @@ import z3.z3util
 
 from ..stage1.step2_lift import Lifted
 from ..stage2.step6_monitor import it_block
-from .step1_load import CALLER_AREA, COVER_MAX, Domain, Stage3Error
+from .step1_load import CALLER_AREA, COVER_MAX, MAX_INPUTS, MAX_RUNS, Domain, Stage3Error
 from .step2_symexec import SymResult
 from .faults import (EFFECTS, FAULTY, GPR, MODELS, NOT_IMPLEMENTED, Campaign, Fault,
                      FaultRun, check_model, default_models, fault_values)
@@ -118,41 +122,44 @@ __all__ = ["EFFECTS", "FAULTY", "GPR", "MODELS", "NOT_IMPLEMENTED", "Campaign", 
            "swept_elements"]
 
 _ELEM = re.compile(r"^(\w+)\[(\d+)\]$")
-FULL_MAX = 1 << 22                   # --inputs all: at most this many (execution, value) pairs
+def check_size(n: int, runs_per_input: int, what: str) -> None:
+    """One limit for every way the size is given (--inputs all, a number, the default):
+    at most MAX_INPUTS inputs and MAX_RUNS faulty runs."""
+    if n > MAX_INPUTS:
+        raise Stage3Error(f"{what}: {n} inputs (at most {MAX_INPUTS}); lower --inputs")
+    if n * runs_per_input > MAX_RUNS:
+        raise Stage3Error(f"{what}: {n} inputs x {runs_per_input} fault values = "
+                          f"{n * runs_per_input} faulty runs (at most {MAX_RUNS}, each kept "
+                          "for the detection matrix); lower --inputs or use fewer fault models")
 
 
 def sweep_plan(values: list[int], total: int, K: int, n: int, rng: random.Random
                ) -> list[tuple[int, int]]:
     """n distinct (execution, value) pairs. values: the values to use (all of the range
     when n >= total, else a sample of min(n, total)); total: the range's size. n >= K
-    * total: the full grid. Otherwise the values, in random order, go block by block
-    (each block uses every value once, the last one part of them), execution of
-    value i in block b = (start_i + b) mod K with start a balanced random assignment;
-    pairs are distinct (b < K), executions balanced within each block, and the last,
-    partial block takes its values round-robin over the executions."""
+    * total: the full grid. Otherwise the m x K grid of (value index, execution) is
+    split into g = gcd(m, K) disjoint diagonals of L = lcm(m, K) pairs each, diagonal
+    d = {(j mod m, (j + d) mod K) : 0 <= j < L}, and input t takes pair t mod L of
+    diagonal t div L. Consecutive inputs walk through the values and the executions
+    in step, so every value is used floor or ceil n / m times and every execution
+    floor or ceil n / K times (all of them once n >= K, also with fewer values than
+    executions), and no pair repeats. The values, the executions and the order of the
+    diagonals are relabelled at random, so no value is tied to an execution."""
     if n >= K * total:
         return [(k, v) for v in values for k in range(K)]
     vals = list(values)
     rng.shuffle(vals)
     m = len(vals)
-    start = [i % K for i in range(m)]
-    rng.shuffle(start)
+    ks = list(range(K))
+    rng.shuffle(ks)
+    g = math.gcd(m, K)
+    L = m * K // g
+    diags = list(range(g))
+    rng.shuffle(diags)
     out: list[tuple[int, int]] = []
-    full, rest = divmod(n, m)
-    for b in range(full):
-        out += [((start[i] + b) % K, vals[i]) for i in range(m)]
-    if rest:                                          # balanced over the executions
-        by_k: dict[int, list[int]] = {}
-        for i in range(m):
-            by_k.setdefault((start[i] + full) % K, []).append(i)
-        queues = [by_k[k] for k in sorted(by_k)]
-        rng.shuffle(queues)
-        picked: list[int] = []
-        while len(picked) < rest:
-            for q in queues:
-                if q and len(picked) < rest:
-                    picked.append(q.pop())
-        out += [((start[i] + full) % K, vals[i]) for i in picked]
+    for t in range(n):                                # n < m K = g L, so t // L < g
+        d, j = divmod(t, L)
+        out.append((ks[(j + diags[d]) % K], vals[j % m]))
     return out
 
 
@@ -258,13 +265,10 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
         obj = sweep[0][0]
         spec = dom.objects[obj]
         total = spec.n_values
-        if inputs == "all":
-            if total * K > FULL_MAX:
-                raise Stage3Error(f"--inputs all: {K} executions x {total} values of {obj} "
-                                  f"are {total * K} runs per fault value (at most {FULL_MAX})")
-            n = total * K
-        else:
-            n = min(total * K, COVER_MAX if inputs is None else inputs)
+        n = total * K if inputs == "all" else min(total * K, COVER_MAX if inputs is None
+                                                  else inputs)
+        check_size(n, sum(len(f) for _, _, f in plans),
+                   f"fault site {site:#x}, {K} executions x {total} values of {obj}")
         vals = spec.sample_values(min(n, total), random.Random(seed + 1))
         plan = sweep_plan(vals, total, K, n, random.Random(seed + 2))
         coverage = sweep_coverage(plan, total, K)
@@ -281,6 +285,7 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
             raise Stage3Error(f"--inputs all: the executions of {site:#x} do not each read one "
                               "input element, so there is no grid to sweep (give a number)")
         n = inputs or 1000
+        check_size(n, sum(len(f) for _, _, f in plans), f"fault site {site:#x}")
         how = f"{n} random inputs, execution k = t mod (executions in the run)"
     camps = [Campaign(site, L_site.insn.text, model, fault["label"], targets, faults, K or 0,
                       how, None if anchor == site else anchor) for model, targets, faults in plans]
@@ -394,7 +399,8 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
                 restore()
                 run = m.run(uc, anchor, fault=f, fault_site=site, post=True,
                             budget=remaining, dirty=dirty, manual=manual)
-                det = sorted({pid for key, regs_ in run.records for pid in ev.detect(key, regs_)})
+                det = tuple(sorted({pid for key, regs_ in run.records
+                                    for pid in ev.detect(key, regs_)}))   # () is shared
                 activated = run.fault_injected and not same_post(gold_post, run.post)
                 c.runs.append(FaultRun(t, k, operand, i, run.fault_reached, run.fault_injected,
                                        activated, effect_of(run, _outcome(m, uc, run, inp),

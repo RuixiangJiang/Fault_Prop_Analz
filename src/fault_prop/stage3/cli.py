@@ -29,7 +29,7 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
     s2 = load_stage2(s2_path)
     lifted = lift(s2.patched)
     code = (min(i.addr for i in s2.patched), max(i.end for i in s2.patched))
-    dom = load_domain(domain_path, code)
+    dom = load_domain(domain_path, code, timeout_ms)
     entry = s2.entry_points[0] if entry is None else entry
     notes = []
     if entry not in {i.addr for i in s2.patched}:
@@ -53,7 +53,8 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
         s2, lifted, dom, (lambda f: models) if models else None, tuple(fault_regs), entry)
     notes += pnotes
     it_last = {k for k, p in points.items() if p.it is not None}
-    sx = SymExec(lifted, dom, set(points), it_last, watch=sites)            # step 2
+    sx = SymExec(lifted, dom, set(points), it_last, watch=sites,            # step 2
+                 timeout_ms=timeout_ms)
     sym = sx.run(entry)
     inv = invariants(dom, sym, points, samples, seed + 10, timeout_ms)      # step 3
     probes = build_probes(dom, sym, points, inv, tool_dir, timeout_ms)      # step 4
@@ -89,6 +90,10 @@ def _inputs(x: str):
         raise argparse.ArgumentTypeError("a positive number or 'all'")
     if n <= 0:
         raise argparse.ArgumentTypeError("a positive number or 'all'")
+    from .step1_load import MAX_INPUTS
+    if n > MAX_INPUTS:                         # checked again with the fault values, before
+        raise argparse.ArgumentTypeError(      # the campaign (step 6)
+            f"at most {MAX_INPUTS} inputs")
     return n
 
 
@@ -123,8 +128,11 @@ def main(argv=None) -> int:
                     help="valid inputs drawn to propose relations (default 32; every "
                          "relation kept is proved by the solver)")
     ap.add_argument("--timeout", type=int, default=TIMEOUT_MS, metavar="MS",
-                    help=f"solver time per query (default {TIMEOUT_MS} ms; a timeout widens "
-                         "the invariant it concerns, soundly)")
+                    help=f"solver time per query, for every solver query of Stage 3 "
+                         f"(default {TIMEOUT_MS} ms): in the symbolic execution an undecided "
+                         "branch or frame-pointer query stops the analysis; in the "
+                         "invariants and benign sets a timeout widens what it concerns, "
+                         "soundly, and makes the analysis not complete")
     ap.add_argument("--tool-dir", metavar="DIR",
                     help="directory containing arm-none-eabi-as/ld/objdump (the probes are "
                          "assembled with GNU as)")

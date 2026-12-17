@@ -57,6 +57,9 @@ ELEM = {"int8": (1, True), "uint8": (1, False), "int16": (2, True), "uint16": (2
 FLAG1 = ("NG", "ZR", "CY", "OV", "Q", "GE1", "GE2", "GE3", "GE4", "TB")
 CALLER_AREA = 64          # bytes above sp at entry (the caller's frame) in the stack object
 COVER_MAX = 4096          # most values a cover sweep or a campaign sweep takes from a range
+MAX_INPUTS = 1 << 22      # inputs of one campaign, however --inputs gives them
+MAX_RUNS = 1 << 22        # faulty runs of one fault site (all its models): each is kept for
+                          # the detection matrix (about 160 bytes)
 NEVER = 0x0F000000        # return address used by the concrete runs (as Stage 1/2 checkers)
 SCRATCH = 0x0E000000      # page of the concrete runs' IT-slot trampolines
 
@@ -339,7 +342,7 @@ def _pow2(n: int) -> bool:
     return n > 0 and n & (n - 1) == 0
 
 
-def load_domain(path_or_dict, code: tuple[int, int]) -> Domain:
+def load_domain(path_or_dict, code: tuple[int, int], timeout_ms: int | None = None) -> Domain:
     """Read and check the domain. Every problem is a Stage3Error naming the field."""
     d = path_or_dict
     if isinstance(d, str):
@@ -485,6 +488,8 @@ def load_domain(path_or_dict, code: tuple[int, int]) -> Domain:
                  None if flags == "any" else flags, code, outputs, preserve,
                  "outputs" in d, nargs).build()
     s = z3.Solver()
+    if timeout_ms is not None:                    # Stage 3's --timeout
+        s.set("timeout", timeout_ms)
     s.add(*dom.constraints)
     r = s.check()
     if r != z3.sat:

@@ -540,7 +540,7 @@ def build_probes(dom: Domain, sym: SymResult, points: dict[int, Point], inv: Inv
         lifted_all = assemble(flat, tool_dir) if flat else []
     except ListingError as e:
         raise Stage3Error(f"the probes do not assemble (GNU as): {e}")
-    sx = SymExec(lifted_all, dom) if lifted_all else None
+    sx = SymExec(lifted_all, dom, timeout_ms=timeout_ms) if lifted_all else None
     canon = Canon(dom)
     rng = random.Random(seed)
     probes: list[Probe] = []

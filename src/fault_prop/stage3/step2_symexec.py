@@ -204,10 +204,14 @@ class SymExec:
 
     def __init__(self, lifted: list[Lifted], domain: Domain, points: set[int] = frozenset(),
                  it_last: set[int] = frozenset(), max_steps: int = 400000,
-                 max_paths: int = 64, watch: set[int] = frozenset()):
+                 max_paths: int = 64, watch: set[int] = frozenset(),
+                 timeout_ms: int | None = None):
         """points: instructions a probe follows; those in it_last are the last slot of
         an IT block, whose probe follows the block (recorded when control falls
-        through the slot, whether or not it ran)."""
+        through the slot, whether or not it ran). timeout_ms: solver time per query
+        (Stage 3's --timeout); a branch whose feasibility, or a pointer whose reach
+        into the caller's frame, the solver cannot decide in time stops the analysis
+        (Stage3Error), since the paths would not be guaranteed complete."""
         self.L = {x.insn.addr: x for x in lifted}
         self.code = (min(self.L), max(x.insn.end for x in lifted))
         self.dom = domain
@@ -220,6 +224,8 @@ class SymExec:
         for name, (off, size) in self.rmap.items():
             self.rname_exact.setdefault((off, size), name)
         self.solver = z3.Solver()
+        if timeout_ms is not None:
+            self.solver.set("timeout", timeout_ms)
         self.queries = 0                         # branch feasibility checks
         self.solver.add(*domain.constraints)
         self.notes: list[str] = []

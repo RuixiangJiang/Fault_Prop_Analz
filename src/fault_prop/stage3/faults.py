@@ -8,6 +8,7 @@ rates (step 6 fills them, step 7 reports them).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from ..stage1.step2_lift import Lifted
 from .step1_load import Stage3Error
@@ -176,8 +177,8 @@ def fault_values(L: Lifted, model: str, regs: tuple[str, ...] = ()) -> tuple[lis
     raise AssertionError(model)
 
 
-@dataclass
-class FaultRun:
+class FaultRun(NamedTuple):
+    """One faulty run (a tuple: a campaign may hold millions of them)."""
     t: int                         # input number
     k: int                         # execution of the fault site
     operand: int | None            # swept element value (None for random inputs)
@@ -186,7 +187,7 @@ class FaultRun:
     injected: bool
     activated: bool
     effect: str                    # one of EFFECTS
-    detected_by: list[int]         # probes with flags outside their benign set
+    detected_by: tuple             # probes with flags outside their benign set
 
     @property
     def faulty(self) -> bool:

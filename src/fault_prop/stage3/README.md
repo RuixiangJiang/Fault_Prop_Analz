@@ -307,7 +307,12 @@ matches Stage 1's: `data` → `reg-writeback`, `skip` → `skip`, `regs` → `re
   neighbours, 0, ±1, the middle, powers of two and those minus one, of either sign -
   and one random value from each equal-width stratum of the rest) and the
   executions are assigned independently at random, every pair distinct, each
-  execution about `--inputs` / K times and each value about `--inputs` / V times.
+  execution floor or ceil(`--inputs` / K) times (all K of them as soon as
+  `--inputs` >= K, also with fewer values than executions) and each value floor or
+  ceil(`--inputs` / V) times: the V x K grid is cut into gcd(V, K) disjoint
+  diagonals of lcm(V, K) pairs, consecutive inputs walk a diagonal through the
+  values and the executions in step, and values, executions and the order of the
+  diagonals are relabelled at random.
   A value is never tied to one execution: pairing sorted values with k = t mod K
   tested each execution with one residue class of the values only (values [0, 7],
   K = 4: execution 0 only with 0 and 4), and a two-valued element with 32
@@ -432,10 +437,10 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
 | `--no-campaign` | invariants and probes only (no Unicorn runs; Unicorn need not be installed); the fault models are still checked against the fault sites |
 | `--fault-models M,...` | fault models of the campaign (default: the one matching Stage 1's); each at most once |
 | `--fault-regs R,...` | registers of `reg-file` (default: Stage 1's `--regs`); each at most once (a repeated register would run its faults twice and count them once) |
-| `--inputs N\|all` | campaign inputs: for a swept element, (execution, value) pairs (default: the full grid if it has at most 4096 pairs, else 4096 sampled pairs; `all`: the full grid); else random inputs (default 1000) |
+| `--inputs N\|all` | campaign inputs: for a swept element, (execution, value) pairs (default: the full grid if it has at most 4096 pairs, else 4096 sampled pairs; `all`: the full grid); else random inputs (default 1000). However it is given: at most 2^22 inputs and 2^22 faulty runs (inputs x the fault values of all models; every run is kept for the detection matrix) |
 | `--max-steps N` | instructions a concrete run may take before it counts as a hang (default 200000) |
 | `--samples N` | valid inputs drawn to propose relations (default 32) |
-| `--timeout MS` | solver time per query (default 30000; a timeout widens the invariant it concerns, soundly) |
+| `--timeout MS` | solver time per query, for every solver of Stage 3 (default 30000): the domain check, the symbolic execution (an undecided branch or frame-pointer query stops the analysis), the samples, the invariants and the benign sets (a timeout there widens what it concerns, soundly, and makes the analysis not complete) |
 | `--tool-dir DIR` | directory of arm-none-eabi-as/ld/objdump (the probes are assembled) |
 | `--seed N` | random seed |
 
@@ -547,12 +552,12 @@ program Stage 3 cannot handle completely).
 (`examples/poly_tomsg/`): 13 candidate points (12 with a passive probe), 32 passes
 each, 7 `strb` unobserved; 119 solver queries for the invariants, 411 for the benign
 sets of 93 probes, 19 s. Campaign over 4096 (execution, value) pairs of the 32 x 3329
-(every value, every execution 127-129 times), no fault-free run flagged:
+(every value, every execution 128 times), no fault-free run flagged:
 
 | Model | Runs | Faulty | TP | FN | FP | TN | TPR | FPR |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| instruction skip | 4096 | 2023 | 2023 | 0 | 2073 | 0 | **100.00 %** | 100.00 % |
-| register write-back corruption | 139,264 | 47,704 | 42,037 | 5667 | 49,982 | 41,578 | **88.12 %** | 54.59 % |
+| instruction skip | 4096 | 2051 | 2051 | 0 | 2045 | 0 | **100.00 %** | 100.00 % |
+| register write-back corruption | 139,264 | 47,768 | 42,072 | 5696 | 49,920 | 41,576 | **88.08 %** | 54.56 % |
 
 Two probes at the site make all of it: the range `lr in [-1663, 4993]` and the
 parity `lr bit 0 = 1` (a skip leaves `lr = 2a`, even). The undetected faulty runs

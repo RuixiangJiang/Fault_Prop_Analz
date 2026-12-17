@@ -332,8 +332,8 @@ def _value(dom: Domain, inp: dict, name: str, bits: int, rng: random.Random) -> 
     return v & ((1 << bits) - 1)
 
 
-def sample_passes(dom: Domain, sym: SymResult, n: int, seed: int = 21
-                  ) -> dict[int, list[dict[str, int]]]:
+def sample_passes(dom: Domain, sym: SymResult, n: int, seed: int = 21,
+                  timeout_ms: int | None = None) -> dict[int, list[dict[str, int]]]:
     """Register values at every pass of every point, for n valid inputs drawn from the
     domain (Domain.sample; unknown values random): point -> [{register: value}], one
     entry per (input, pass) whose path condition the input satisfies."""
@@ -347,6 +347,8 @@ def sample_passes(dom: Domain, sym: SymResult, n: int, seed: int = 21
     for _ in range(n):
         inp = dom.sample(rng)
         s = z3.Solver()
+        if timeout_ms is not None:          # undecided: the sample is left out (samples
+            s.set("timeout", timeout_ms)    # only propose)
         s.add(*[v == _value(dom, inp, name, v.size() if z3.is_bv(v) else 1, rng)
                 for name, v in leaves.items() if z3.is_bv(v)])
         if s.check() != z3.sat:
@@ -769,9 +771,12 @@ class Box:
     """The 32-bit values an invariant allows (intervals and known bits), for the check
     whether another property follows from it."""
 
-    def __init__(self, s: tuple[int, int], u: tuple[int, int], mask: int = 0, value: int = 0):
+    def __init__(self, s: tuple[int, int], u: tuple[int, int], mask: int = 0, value: int = 0,
+                 timeout_ms: int | None = None):
         self.V = z3.BitVec("v", 32)
         self.s = z3.Solver()
+        if timeout_ms is not None:          # undecided: not implied (the property is then
+            self.s.set("timeout", timeout_ms)   # checked or probed anyway)
         V = self.V
         self.s.add(V >= s[0], V <= s[1], z3.UGE(V, u[0]), z3.ULE(V, u[1]))
         if mask:
@@ -913,7 +918,7 @@ def register_invariant(dom: Domain, key: int, reg: str, obs: list[Observation],
         ones |= v
         zeros |= ~v & MASK
     kmask = kval = 0
-    box0 = Box((smin, smax), (umin, umax))
+    box0 = Box((smin, smax), (umin, umax), timeout_ms=timeout_ms)
     for b in range(32):
         one, zero = ones >> b & 1, zeros >> b & 1
         if one and zero:
@@ -946,7 +951,7 @@ def register_invariant(dom: Domain, key: int, reg: str, obs: list[Observation],
     # (by transitivity the chain holds iff every pair holds).
     vals = set(xs) | u.values[reg]
     if len(vals) >= 2:
-        box = Box(inv.signed, inv.unsigned, kmask, kval)
+        box = Box(inv.signed, inv.unsigned, kmask, kval, timeout_ms)
         free = [b for b in range(32) if not kmask >> b & 1]
         parent = {b: (b, 0) for b in free}            # bit -> (parent, parity to it)
 
@@ -1124,7 +1129,7 @@ def invariants(dom: Domain, sym: SymResult, points: dict[int, Point], samples: i
         by_key.setdefault(o.key, []).append(o)
     for p in points.values():
         p.executions = len(by_key.get(p.key, []))
-    smp = sample_passes(dom, sym, samples, seed)
+    smp = sample_passes(dom, sym, samples, seed, timeout_ms)
     out: dict[tuple[int, str], Invariant] = {}
     notes = []
     ivs = Intervals(dom)
