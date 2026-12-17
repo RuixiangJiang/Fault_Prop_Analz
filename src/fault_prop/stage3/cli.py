@@ -62,14 +62,19 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
             from .step6_campaign import campaign as run_campaign
         except ImportError as e:
             raise Stage3Error(f"the campaign needs unicorn (pip install unicorn): {e}")
-        m = Machine(s2.patched, dom, probes.reads(), it_last, max_steps=max_steps)  # step 5
+        reads = probes.reads()                     # only points with a probe are recorded
+        m = Machine(s2.patched, dom, reads, it_last & set(reads), max_steps=max_steps)  # 5
         ev = Evaluator(probes)
         for f in s2.faults:                                                  # step 6
             camps += run_campaign(m, dom, ev, sym, lifted, f, entry,
                                   models or default_models(f), inputs, seed,
                                   tuple(fault_regs), progress)
+    settings = {"seed": seed, "sample_seed": seed + 10, "samples": samples,
+                "timeout_ms": timeout_ms, "campaign": campaign, "inputs": inputs,
+                "fault_models": models, "fault_regs": list(fault_regs),
+                "max_steps": max_steps}
     return Stage3Result(s2, dom, domain_path if isinstance(domain_path, str) else "(inline)",
-                        entry, sym, points, inv, probes, camps, notes, unobserved)
+                        entry, sym, points, inv, probes, camps, notes, unobserved, settings)
 
 
 def main(argv=None) -> int:

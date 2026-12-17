@@ -27,6 +27,8 @@ Entry points: the first instruction, every symbol in objdump input that no branc
 inside the snippet targets (a targeted symbol is a loop/join label), and any
 address passed with --entry. Labels in plain-assembly input are never entries.
 Code not reachable from an entry is not analysed (a fault there affects nothing).
+With exclusive_entries (build's argument, for a later stage that analyses one
+function), the --entry addresses are the only entries.
 
 Also computed:
     cyclic       blocks that lie on a loop (strongly connected, or self-loop);
@@ -62,9 +64,12 @@ class CFG:
     @classmethod
     def build(cls, lifted: list[Lifted],
               resolved: dict[int, tuple[frozenset, bool, bool, bool]] | None = None,
-              entry_addrs: tuple[int, ...] = ()) -> "CFG":
+              entry_addrs: tuple[int, ...] = (), exclusive_entries: bool = False) -> "CFG":
         """resolved: {insn idx: (constant targets, unknown?, returns-to-caller?,
-        corrupted?)} for indirect jumps and indirect calls, as found by the dataflow."""
+        corrupted?)} for indirect jumps and indirect calls, as found by the dataflow.
+        Entries (where lr holds the caller's return address): the first instruction,
+        function symbols and entry_addrs; with exclusive_entries, entry_addrs only
+        (the function a later stage analyses, entered nowhere else)."""
         g = cls(lifted)
         idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
         n = len(lifted)
@@ -150,10 +155,15 @@ class CFG:
         # function symbols in objdump input are entries, unless a branch inside the
         # snippet jumps there (then it is a loop/join label of hand-written assembly)
         branch_targets = {t for L in lifted if L.kind in ("branch", "cbranch") for t in L.targets}
-        entry_idx = {0}
-        entry_idx |= {k for k in range(1, n) if lifted[k].insn.func is not None
-                      and lifted[k].insn.func != lifted[k - 1].insn.func
-                      and lifted[k].insn.addr not in branch_targets}
+        if exclusive_entries:
+            if not entry_addrs:
+                raise ValueError("exclusive_entries needs entry addresses")
+            entry_idx = set()
+        else:
+            entry_idx = {0}
+            entry_idx |= {k for k in range(1, n) if lifted[k].insn.func is not None
+                          and lifted[k].insn.func != lifted[k - 1].insn.func
+                          and lifted[k].insn.addr not in branch_targets}
         for a in entry_addrs:
             if a & ~1 in idx_of:
                 entry_idx.add(idx_of[a & ~1])

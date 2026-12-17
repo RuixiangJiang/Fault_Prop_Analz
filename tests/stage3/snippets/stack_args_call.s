@@ -4,6 +4,7 @@
 @ stage3: --inputs 20 --fault-models flag
 @ json: [(p['key'], p['regs'], p['flags']) for p in d['points']] == [(0x08000012, [], True)]
 @ json: [p['benign_text'] for p in d['probes'] if p['check'] == 'lookup'] == [['nzCv', 'nZCv', 'NzCv']]
+@ json: d['domain']['call_stack_args'] == 1 and d['settings']['samples'] == 32 and d['settings']['sample_seed'] == 21 and d['settings']['timeout_ms'] == 30000 and d['ok'] and d['analysis_complete'] and d['incomplete'] == []
 
 push   {r4, lr}
 sub    sp, #8

@@ -246,8 +246,12 @@ def specs_for(inv: Invariant) -> list[Spec]:
     n_s = count_values((slo, shi), (0, MASK), 0, 0)
     n_u = count_values((INT_MIN, INT_MAX), (ulo, uhi), 0, 0)
     n_su = count_values((slo, shi), (ulo, uhi), 0, 0)
-    use_s = not full_s and (n_su < n_u or full_u or n_s == n_u)
-    use_u = not full_u and n_su < n_s and not (n_s == n_u and use_s)
+    # each interval only if it excludes a value the other allows; one of the two when
+    # they are the same set (equal counts are not enough: [0x10, 0x1f] and [0x18,
+    # 0x27] have 16 values each and both are needed)
+    same_set = n_s == n_u == n_su
+    use_s = not full_s and (n_su < n_u or same_set)
+    use_u = not full_u and n_su < n_s
     if use_s:
         if slo > INT_MIN and shi < INT_MAX:
             out.append(_range(x, slo, shi, f"{x} in [{slo}, {shi}]", "signed range"))
@@ -412,6 +416,7 @@ class Evaluator:
 
     def __init__(self, probes: Probes):
         self.reads = probes.reads()
+        self.ids = [p.pid for p in probes.probes]      # every probe, in id order
         self.compiled: dict[int, list] = {}
         for p in probes.probes:
             order = self.reads[p.key]

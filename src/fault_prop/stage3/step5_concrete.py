@@ -200,7 +200,8 @@ class Machine:
     """Runs the program (Cortex-M4, Thumb).
 
     points: probe point -> the registers to record there; it_last: the points that
-    are the last slot of an IT block (recorded after the block)."""
+    are the last slot of an IT block (recorded after the block). Only points with
+    something to record are kept: an IT point without a probe is not recorded."""
 
     def __init__(self, insns, domain: Domain, points: dict[int, list[str]] | None = None,
                  it_last=frozenset(), max_steps: int = 200000):
@@ -210,7 +211,7 @@ class Machine:
         self.dom = domain
         self.points = {k: [None if r == "nzcv" else REGS[r] for r in v]   # None: N:Z:C:V
                        for k, v in (points or {}).items()}
-        self.it_last = set(it_last)
+        self.it_last = set(it_last) & set(self.points)
         self.max_steps = max_steps
         self.stubs = stub_sites(insns)
         lo = min(i.addr for i in insns) & ~0xFFF

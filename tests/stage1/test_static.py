@@ -294,6 +294,33 @@ def test_unreachable_fault_site_not_output():
     assert out["output"] == [] and out["S1"] == [], (out["output"], out["S1"])
 
 
+def test_exclusive_entries():
+    """CFG.build(..., exclusive_entries=True): only the given entry addresses are
+    entries, not also the first instruction and the function symbols. A routine at
+    0x08000004 entered there alone cannot reach the code at 0x08000000, which is
+    otherwise an entry of its own; the default keeps both."""
+    if not HAVE_BINUTILS:
+        raise unittest.SkipTest("arm-none-eabi binutils not found")
+    src = "movs r0, #1\nbx lr\nldr r1, [r0]\nadds r1, #1\nstr r1, [r0, #4]\nbx lr\n"
+    lifted = lift(load_listing(src))
+    g = CFG.build(lifted, None, (0x08000004,))
+    x = CFG.build(lifted, None, (0x08000004,), exclusive_entries=True)
+    first = lambda c: sorted(lifted[c.blocks[b][0]].insn.addr for b in c.entry_blocks)
+    assert first(g) == [0x08000000, 0x08000004] and first(x) == [0x08000004]
+    k0 = 0                                       # movs r0, #1: only reachable from 0x0
+    res = run_slice(lifted, g, k0, "data", entry_addrs=(0x08000004,))
+    assert res.fault_reachable
+    res = run_slice(lifted, x, k0, "data", entry_addrs=(0x08000004,), exclusive_entries=True)
+    assert not res.fault_reachable and res.affected() == []
+    assert any("(--entry only)" in w for w in res.warnings)
+    try:
+        CFG.build(lifted, None, (), exclusive_entries=True)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("exclusive_entries without entries accepted")
+
+
 def test_conditional_internal_call_cfg():
     if not HAVE_BINUTILS:
         raise unittest.SkipTest("arm-none-eabi binutils not found")

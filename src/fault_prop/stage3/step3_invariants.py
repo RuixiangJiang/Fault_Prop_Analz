@@ -197,17 +197,18 @@ def candidate_points(s2: Stage2Input, lifted: list[Lifted], dom: Domain | None =
     """Points of every fault and every fault model it is analysed with (models_of(f),
     default Stage 1's: data -> reg-writeback, skip -> skip, regs -> reg-file): the
     site and the forward slice of that model, from Stage 1 on the program that runs,
-    entered at entry (Stage 3's --entry; default Stage 2's first entry point), where
-    lr holds the caller's return address. Liveness at a return to the caller: the
+    entered at entry only (Stage 3's --entry; default Stage 2's first entry point;
+    Stage 1's exclusive_entries: not also the first instruction and the function
+    symbols), where lr holds the caller's return address. Liveness at a return to the caller: the
     domain's outputs and preserved registers and sp (AAPCS r0-r11 and sp without a
     domain)."""
     idx = {L.insn.addr: k for k, L in enumerate(lifted)}
-    cfg = CFG.build(lifted)
+    entries = (s2.entry_points[0] if entry is None else entry,)
+    cfg = CFG.build(lifted, None, entries, exclusive_entries=True)
     points: dict[int, Point] = {}
     unobs: dict[int, Unobserved] = {}
     notes: list[str] = []
     live = lflags = None
-    entries = (s2.entry_points[0] if entry is None else entry,)
     ret_live = None
     if dom is not None:
         ret_live = set(dom.outputs["registers"]) | set(dom.preserve["registers"]) | {"sp"}
@@ -226,12 +227,13 @@ def candidate_points(s2: Stage2Input, lifted: list[Lifted], dom: Domain | None =
                              f"({L_site.insn.text}), no slice")
                 continue
             res = run_slice(lifted, cfg, idx[a], m1, seeds, bool(f.get("noalias")),
-                            entry_addrs=entries)
+                            entry_addrs=entries, exclusive_entries=True)
             if live is None:                     # fault-free liveness (any slice's CFG)
                 live = reg_liveness(res, ret_live)
                 lflags = flag_liveness(res, s2.scope, s2.region)
             if not res.fault_reachable:
-                notes.append(f"fault {f['label']}, {model}: the site is not reachable")
+                notes.append(f"fault {f['label']}, {model}: the site is not reachable from "
+                             f"the entry {entries[0]:#x}, no slice")
                 continue
             label = f"{f['label']} {model}"
             for c in [a] + [lifted[k].insn.addr for k in res.affected() if k != idx[a]]:
@@ -790,6 +792,7 @@ class Invariant:
     bit_relations: list[tuple[int, int, bool]] = field(default_factory=list)  # (i, j, equal)
     relations: list[Relation] = field(default_factory=list)
     tight: bool = True             # no solver 'unknown' widened anything
+    relations_complete: bool = True    # every relation candidate was decided
     unknown_inputs: bool = False   # its terms or paths involve unknown values
     values: int = 1 << 32
     samples: int = 0               # (input, pass) samples at the point
@@ -808,9 +811,12 @@ class Invariant:
         return (self.values == 1 << 32 and not self.bit_relations and not self.relations)
 
 
-def _unknown_vars(obs: list[Observation], reg: str, memo: dict) -> bool:
+def _unknown_vars(obs: list[Observation], reg: str) -> bool:
+    """Whether the register's terms or the paths involve an unknown value. Each call
+    walks with its own visited set: a node seen for another register must be seen
+    again (r0 = unknown1, r1 = unknown1 + 1: both involve unknown1)."""
     terms = [o.regs[reg] for o in obs] + [c for o in obs for c in o.path]
-    return any(n.startswith("unknown") for n in _leaves(terms, memo))
+    return any(n.startswith("unknown") for n in _leaves(terms, {}))
 
 
 def _bounds(u: _Union, X, xs: list[int], terms: list, ivs: Intervals) -> tuple[tuple, tuple, bool]:
@@ -959,16 +965,55 @@ def register_invariant(dom: Domain, key: int, reg: str, obs: list[Observation],
     return inv
 
 
+def _diversify(dom: Domain, obs: list[Observation], samples: list[dict], timeout_ms: int,
+               canon: Canon) -> tuple[list[dict], set[str], int, bool]:
+    """Samples are random valid inputs, so a rare value (r0 = 1 for 1 % of the inputs)
+    may never show. For every register the point's samples show with at most one
+    value, the solver looks for a pass where it differs: the model (every register's
+    value in that pass) joins the samples, or unsat proves the register constant at
+    the point. Returns (samples, constant registers, queries, decided: no 'unknown')."""
+    samples = list(samples)
+    const: set[str] = set()
+    u, q, decided = None, 0, True
+    for r in OBSERVED:
+        vals = {d[r] for d in samples}
+        if len(vals) > 1:
+            continue
+        terms = {z3.simplify(o.regs[r]).sexpr() for o in obs}
+        if vals and len(terms) == 1 and z3.is_bv_value(z3.simplify(obs[0].regs[r])):
+            const.add(r)                              # a constant term in every pass
+            continue
+        if u is None:
+            u = _Union(dom, canon.passes(obs, OBSERVED), OBSERVED, timeout_ms,
+                       canon.constraints)
+        n0 = u.queries
+        res, m = u.check(u.X[r] != vals.pop()) if vals else u.check()
+        q += u.queries - n0
+        if res == z3.sat:
+            samples.append({k: m.eval(u.X[k], model_completion=True).as_long()
+                            for k in OBSERVED})
+        elif res == z3.unsat:
+            const.add(r)
+        else:
+            decided = False
+    return samples, const, q, decided
+
+
 def _relations(dom: Domain, inv: Invariant, obs: list[Observation], samples: list[dict],
-               timeout_ms: int, skip: set, canon: Canon) -> None:
+               timeout_ms: int, skip: set, canon: Canon, const: set = frozenset()) -> None:
     """Register relations x = c +- (y << k) at the point. Every (sign, k) the samples
     allow (they fix c) is a candidate and is proved by the solver; a failed proof's
     model joins the samples and removes the candidates it refutes (samples x = y in
     {0, 0x80000000} allow x = y and x = -y; the first fails, the second is still
-    proved). Every proven relation is kept."""
+    proved). Every proven relation is kept. The samples come from _diversify: a
+    register they show with one value is constant (const) unless the solver could not
+    decide it. relations_complete is False when the search did not
+    decide every candidate (an undecided query, or MAX_PROOFS)."""
     x = inv.reg
     xs = [d[x] for d in samples]
     if len(set(xs)) < 2:
+        if x not in const:                           # x varies, no second value found
+            inv.relations_complete = False
         return
     proofs = 0
     for y in OBSERVED:
@@ -976,6 +1021,8 @@ def _relations(dom: Domain, inv: Invariant, obs: list[Observation], samples: lis
             continue
         pairs = {(d[x], d[y]) for d in samples}
         if len({p[1] for p in pairs}) < 2:          # y constant: x would be constant too
+            if y not in const:                       # no second value of y was found
+                inv.relations_complete = False
             continue
         u = None
         for k in range(32):
@@ -984,6 +1031,7 @@ def _relations(dom: Domain, inv: Invariant, obs: list[Observation], samples: lis
                 if len(c) != 1:
                     continue                         # refuted by a sample or a model
                 if proofs >= MAX_PROOFS:
+                    inv.relations_complete = False   # candidates left undecided
                     return
                 proofs += 1
                 rel = Relation(y, sign, k, c.pop())
@@ -1002,6 +1050,7 @@ def _relations(dom: Domain, inv: Invariant, obs: list[Observation], samples: lis
                                m.eval(Y, model_completion=True).as_long()))
                 else:
                     inv.tight = False
+                    inv.relations_complete = False
 
 
 @dataclass
@@ -1024,7 +1073,6 @@ def invariants(dom: Domain, sym: SymResult, points: dict[int, Point], samples: i
     smp = sample_passes(dom, sym, samples, seed)
     out: dict[tuple[int, str], Invariant] = {}
     notes = []
-    memo: dict = {}
     ivs = Intervals(dom)
     canon = Canon(dom)
     q = 0
@@ -1034,14 +1082,19 @@ def invariants(dom: Domain, sym: SymResult, points: dict[int, Point], samples: i
             notes.append(f"{p.key:#x} ({p.text}): never executes from this entry, no invariant")
             continue
         skip: set = set()
+        psmp, const, dq, _ = _diversify(dom, obs, smp.get(p.key, []), timeout_ms, canon)
+        q += dq
         for reg in p.regs:
-            inv = register_invariant(dom, p.key, reg, obs, smp.get(p.key, []), timeout_ms, ivs,
-                                     canon)
-            _relations(dom, inv, obs, smp.get(p.key, []), timeout_ms, skip, canon)
-            inv.unknown_inputs = _unknown_vars(obs, reg, memo)
+            inv = register_invariant(dom, p.key, reg, obs, psmp, timeout_ms, ivs, canon)
+            _relations(dom, inv, obs, psmp, timeout_ms, skip, canon, const)
+            inv.unknown_inputs = _unknown_vars(obs, reg)
             if not inv.tight:
                 notes.append(f"{p.key:#x} {reg}: the solver timed out on some query; the "
                              "invariant is sound but not tight")
+            if not inv.relations_complete:
+                notes.append(f"{p.key:#x} {reg}: the register-relation search did not "
+                             "decide every candidate (solver timeout or the proof limit); "
+                             "the relations kept are proved, others may be missing")
             out[(p.key, reg)] = inv
             q += inv.queries
             if progress:

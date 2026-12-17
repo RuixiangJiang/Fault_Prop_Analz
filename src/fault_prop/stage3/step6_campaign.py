@@ -259,6 +259,8 @@ class Campaign:
                                                          # a probe flags (capped; must be empty)
     golden_violated: dict = field(default_factory=dict)  # probe -> golden runs it flags (all)
     seconds: float = 0.0
+    probe_ids: list = field(default_factory=list)  # every probe: per_probe has a row for
+                                                   # each, also one that flags no run
 
     @property
     def name(self) -> str:
@@ -300,7 +302,7 @@ class Campaign:
                     p_fp[a] = p_fp.get(a, 0) + 1
         per_probe = {a: {**matrix(p_tp.get(a, 0), p_fp.get(a, 0)),
                          "unique_tp": p_unique.get(a, 0)}
-                     for a in sorted(set(p_tp) | set(p_fp))}
+                     for a in sorted(set(self.probe_ids) | set(p_tp) | set(p_fp))}
         effects = {e: {"runs": 0, "detected": 0, "faulty": e in FAULTY} for e in EFFECTS}
         for r in att:
             effects[r.effect]["runs"] += 1
@@ -419,6 +421,8 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
         how = f"{n} random inputs, execution k = t mod (executions in the run)"
     camps = [Campaign(site, L_site.insn.text, model, fault["label"], targets, faults, K or 0,
                       how, None if anchor == site else anchor) for model, targets, faults in plans]
+    for c in camps:
+        c.probe_ids = list(ev.ids)
     rng = random.Random(seed)
 
     def check_golden(t, run, uc, inp, img, records):

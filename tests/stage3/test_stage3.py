@@ -313,6 +313,93 @@ def test_relations_every_candidate():
     assert iv.relations[0].text("r0") == "r0 = -r1" and iv.tight
 
 
+def test_interval_choice_by_set():
+    """The signed and unsigned intervals each give probes when it excludes a value the
+    other allows. Equal counts do not make equal sets: [0x10, 0x1f] and [0x18, 0x27]
+    have 16 values each and both are needed (0x10 is only outside the unsigned one,
+    0x27 only outside the signed one); one interval when the sets are the same."""
+    need()
+    from fault_prop.stage3.step3_invariants import Invariant
+    from fault_prop.stage3.step4_probes import specs_for
+    kinds = lambda iv: [sp.kind for sp in specs_for(iv)]
+    assert kinds(Invariant(0, "r1", 1, (0x10, 0x1F), (0x18, 0x27))) == [
+        "signed range", "signed lower", "signed upper",
+        "unsigned range", "unsigned lower", "unsigned upper"]
+    assert kinds(Invariant(0, "r1", 1, (0x10, 0x1F), (0x10, 0x1F))) == [
+        "signed range", "signed lower", "signed upper"]
+    assert kinds(Invariant(0, "r1", 1, (0x10, 0x1F), (0x12, 0x1F))) == [
+        "unsigned range", "unsigned lower", "unsigned upper"]
+    assert kinds(Invariant(0, "r1", 1, (0x10, 0x1F), (0x0, 0x1F))) == [
+        "signed range", "signed lower", "signed upper"]
+
+
+def test_relations_rare_values():
+    """The review's example: a register that is 1 for one input in 256 and 0 otherwise
+    shows one value in every sample, which used to skip the relation search. The
+    solver now looks for a pass where each register the samples show constant
+    differs; its model joins the samples, so r0 = r1 + 5 is found and proved. A
+    search cut short by the proof limit is marked relations_complete = False."""
+    need()
+    import z3
+    import fault_prop.stage3.step3_invariants as S3
+    from fault_prop.stage3.step2_symexec import OBSERVED, Observation
+    dom = load_domain({"objects": {"a": {"size": 1, "elements": {"type": "uint8",
+                                                                  "range": [0, 255]}}},
+                       "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0},
+                      (0x08000000, 0x08000100))
+    a0 = z3.ZeroExt(24, dom.elems["a"][0])
+    r1 = z3.If(a0 == 77, z3.BitVecVal(1, 32), z3.BitVecVal(0, 32))
+    regs = {r: z3.BitVecVal(0, 32) for r in OBSERVED}
+    regs["r0"], regs["r1"] = r1 + 5, r1
+    obs = [Observation(0x10, 0, regs, [])]
+    smp = [{**{r: 0 for r in OBSERVED}, "r0": 5, "r1": 0} for _ in range(32)]
+    psmp, const, q, decided = S3._diversify(dom, obs, smp, 30000, S3.Canon(dom))
+    assert decided and const == set(OBSERVED) - {"r0", "r1"} and q == 1   # one model
+    assert {(d["r0"], d["r1"]) for d in psmp} == {(5, 0), (6, 1)}           # does both
+    iv = S3.register_invariant(dom, 0x10, "r0", obs, psmp)
+    S3._relations(dom, iv, obs, psmp, 30000, set(), S3.Canon(dom), const)
+    assert iv.relations == [S3.Relation("r1", 1, 0, 5)] and iv.relations_complete
+    old = S3.MAX_PROOFS
+    try:
+        S3.MAX_PROOFS = 0
+        iv = S3.register_invariant(dom, 0x10, "r0", obs, psmp)
+        S3._relations(dom, iv, obs, psmp, 30000, set(), S3.Canon(dom), const)
+        assert iv.relations == [] and not iv.relations_complete
+    finally:
+        S3.MAX_PROOFS = old
+
+
+def test_analysis_complete():
+    """ok says nothing is wrong; analysis_complete says the solver decided every query.
+    A search cut short (here the relation proof limit set to 0, on exit_liveness.s
+    whose r2 has two relations) keeps ok true and makes analysis_complete false,
+    listing the part (also in the report's analysis line); the settings the result
+    depends on are in the JSON."""
+    need()
+    import fault_prop.stage3.step3_invariants as S3
+    s = SNIPPETS["exit_liveness"]
+    rc2, _, s2, _ = pipeline(s.path, s.stage1)
+    assert rc2 == 0
+    rc, report, d, err = stage3(s2, s.domain, ["--no-campaign", "--samples", "16",
+                                               "--timeout", "20000", "--seed", "5"])
+    assert rc == 0 and d["ok"] and d["analysis_complete"] and d["incomplete"] == [], err
+    assert d["settings"] == {"seed": 5, "sample_seed": 15, "samples": 16, "timeout_ms": 20000,
+                             "campaign": False, "inputs": None, "fault_models": None,
+                             "fault_regs": [], "max_steps": 200000}
+    assert all(iv["relations_complete"] for iv in d["invariants"])
+    old = S3.MAX_PROOFS
+    try:
+        S3.MAX_PROOFS = 0
+        rc, report, d, err = stage3(s2, s.domain, ["--no-campaign"])
+    finally:
+        S3.MAX_PROOFS = old
+    assert rc == 0 and d["ok"] and not d["analysis_complete"], err
+    assert d["incomplete"] == [f"{iv['point']:#x} {iv['reg']}: register-relation search not "
+                               "finished" for iv in d["invariants"]
+                               if not iv["relations_complete"]] != []
+    assert "analysis    : not complete" in report
+
+
 def test_count_values():
     """count_values (digit DP over the 32 bits) against brute force: signed and
     unsigned windows, both, and masks with ones and zeros."""
@@ -1013,6 +1100,7 @@ def test_campaign_rates():
             (True, True, False, "ineffective", []),                   # TN
             (False, False, False, "ineffective", [])]                 # not reached
     c.runs = [FaultRun(i, 0, None, 0, *r) for i, r in enumerate(rows)]
+    c.probe_ids = [1, 2, 3]                    # probe 3 flags no run: it still has a row
     sm = c.summary()
     assert (sm["attempted"], sm["activated"], sm["faulty"], sm["correct_output"]) == (5, 4, 2, 3)
     assert (sm["tp"], sm["fn"], sm["fp"], sm["tn"]) == (1, 1, 2, 1)
@@ -1021,7 +1109,9 @@ def test_campaign_rates():
         1: {"tp": 1, "fn": 1, "fp": 2, "tn": 1, "tpr": 0.5, "fpr": 2 / 3,
             "precision": 1 / 3, "accuracy": 0.4, "unique_tp": 1},
         2: {"tp": 0, "fn": 2, "fp": 1, "tn": 2, "tpr": 0.0, "fpr": 1 / 3,
-            "precision": 0.0, "accuracy": 0.4, "unique_tp": 0}}
+            "precision": 0.0, "accuracy": 0.4, "unique_tp": 0},
+        3: {"tp": 0, "fn": 2, "fp": 0, "tn": 3, "tpr": 0.0, "fpr": 0.0,
+            "precision": None, "accuracy": 0.6, "unique_tp": 0}}
     assert sm["per_fault"]["r0 flip bit 0"] == {"runs": 5, "activated": 4, "faulty": 2,
                                                 "tp": 1, "fp": 2}
     assert not sm["effects"]["side-effect-corrupt"]["faulty"] and sm["effects"]["crash"]["faulty"]

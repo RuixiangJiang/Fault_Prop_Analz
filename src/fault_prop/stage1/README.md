@@ -98,7 +98,10 @@ or with `--toolchain-dir`.
 Entry points: the first instruction, every objdump function symbol that no branch
 in the snippet targets, and every `--entry ADDR`. Labels of plain assembly are not
 entry points. Code not reachable from an entry is not analysed (code reachable only
-through a fault-induced jump is).
+through a fault-induced jump is). For a later stage that analyses one function,
+`CFG.build(..., entry_addrs, exclusive_entries=True)` (and `run_slice(...,
+exclusive_entries=True)`) makes the given addresses the only entries; Stage 3 uses
+it with its `--entry`. The command line keeps the default.
 
 ### 2.2 Options
 

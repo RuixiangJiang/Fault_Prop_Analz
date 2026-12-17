@@ -32,7 +32,7 @@ python -m fault_prop.stage3 s2.json --domain examples/decompose/domain.json \
 
 One path of 16 instructions; 10 candidate points (the site and the 9
 register-writing instructions of its slice; the `str` of `a0` at `0x30` writes only
-memory and is listed as unobserved), 280 solver queries for the invariants, 338 for
+memory and is listed as unobserved), 315 solver queries for the invariants, 338 for
 the benign sets of 75 probes (2.3 s): 57 active ones and, at the 9 points whose
 instruction sets flags, the program's own N:Z:C:V (passive, with its branch form).
 Every invariant is tight (no solver timeout), and each follows from the code by hand

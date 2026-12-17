@@ -48,7 +48,9 @@ the model corrupts:
 | `memory-data` | a load: regs model, the registers its faulted words go to (sp included); a store: data model (the memory it writes) |
 
 The slices start at the function's entry (`--entry`, default Stage 2's first entry
-point), where lr holds the caller's return address. The fault site and every
+point) and nowhere else (Stage 1's `CFG.build(..., exclusive_entries=True)`: the
+first instruction and the function symbols are not entries too, so code reachable
+only from them is not in a slice), where lr holds the caller's return address. The fault site and every
 instruction of a slice that does not branch and writes a register a probe can read
 (r0-r12, lr, sp) or a flag is a candidate; at the site of a `reg-file` fault, the
 corrupted registers count as written (a `nop` site with `--fault-regs r0` is a point
@@ -153,10 +155,17 @@ For each candidate register:
 
 Samples are valid inputs drawn from the domain (`--samples`, default 32), evaluated
 on the terms; a sample counts for a pass only if it satisfies the pass's path
-condition. They only propose: every relation kept is proved (its negation is unsat
-over the union). A solver `unknown` (the per-query `--timeout`) gives up only what
-it concerns, soundly: a bound becomes the widest value with the bits decided so far,
-a bit is not known, a relation is not kept; the invariant is then marked not tight.
+condition. A rare value may never show (a register that is 1 for 1 % of the inputs
+is 0 in all 32 samples 72 % of the time), so for every register the samples show
+with one value the solver looks for a pass where it differs: the model joins the
+point's samples, or unsat proves the register constant there. Samples only propose:
+every relation kept is proved (its negation is unsat over the union). A solver
+`unknown` (the per-query `--timeout`) gives up only what it concerns, soundly: a
+bound becomes the widest value with the bits decided so far, a bit is not known, a
+relation is not kept; the invariant is then marked not tight. A relation search
+that does not decide every candidate (an `unknown`, or 64 proofs for one register)
+marks it `relations_complete` false. Either makes the analysis not complete (see
+`analysis_complete` in the JSON).
 `values` counts the 32-bit values inside both intervals with the known bits; its
 log2 is the register's free bits, and 32 minus that is the slack a probe can use.
 
@@ -192,7 +201,8 @@ A range, signed or unsigned, is an arc of the 32-bit circle: `x - lo` moves it t
 A probe is built only for what another probe of the same register does not already
 check: a bound only for a side that is not the end of the 32-bit range, the
 unsigned interval only if it excludes values the signed one allows (and the
-reverse), known bits only if the intervals do not imply them, bit relations only if
+reverse; when the two are the same set, the signed one; equal counts are not equal
+sets: [0x10, 0x1f] and [0x18, 0x27] both get probes), known bits only if the intervals do not imply them, bit relations only if
 the intervals and known bits do not imply them. A range also gets its one-sided
 probes (one instruction, no scratch register), so the campaign scores both forms.
 
@@ -346,8 +356,9 @@ Unicorn (QEMU) translates an IT block as a whole:
 - XPSR read in a hook shows N Z C V Q and GE, but not the IT bits.
 
 Stage 3 therefore:
-- records a point that follows an instruction when the next hook is called after
-  it, and a point that follows an IT block when control leaves the block through
+- records only points that have a probe (a point after an IT block whose probes
+  were all dropped is not recorded), a point that follows an instruction when the
+  next hook is called after it, and a point that follows an IT block when control leaves the block through
   its end (whether or not each slot ran; the symbolic side records the same
   passes); it evaluates no condition itself. When a fault skips the IT instruction,
   the slots run unconditionally as ordinary instructions, and the point is recorded
@@ -471,19 +482,22 @@ precision, unique TP).
 
 | Key | Content |
 | --- | --- |
-| `domain` | the parsed domain (with `outputs` and `preserve`) and its file |
+| `domain` | the parsed domain (with `outputs`, `preserve` and `call_stack_args`) and its file |
+| `settings` | what the result depends on: `seed` (the campaign's), `sample_seed`, `samples`, `timeout_ms`, `campaign`, `inputs`, `fault_models`, `fault_regs`, `max_steps` |
 | `entry` | the entry address |
 | `points` | per probe point: `key` (the instruction it follows), `text`, `insns` (candidate instructions it covers), `regs`, `flags` (a passive probe), `it` (IT instruction, for a point after a block), `faults` ("fault model"), `site`, `executions`, `free_regs`, `live_flags` |
-| `invariants` | per point and register: `signed`, `unsigned`, `known_mask`, `known_value`, `implied_mask` (known bits the intervals imply), `bit_relations` (`[i, j, equal]`), `relations` (`other`, `sign`, `shift`, `const`, `text`: x = const + sign (other << shift)), `values`, `free_bits`, `slack`, `tight`, `unknown_inputs` (depends on an external call's result or an unknown load), `samples` |
+| `invariants` | per point and register: `signed`, `unsigned`, `known_mask`, `known_value`, `implied_mask` (known bits the intervals imply), `bit_relations` (`[i, j, equal]`), `relations` (`other`, `sign`, `shift`, `const`, `text`: x = const + sign (other << shift)), `values`, `free_bits`, `slack`, `tight`, `relations_complete`, `unknown_inputs` (depends on an external call's result or an unknown load; each register's terms are walked on their own), `samples` |
 | `probes` | per probe: `id`, `point`, `kind` (`flags`: passive), `reg`, `other`, `what` (the invariant), `lines` (instructions), `observe`, `reads`, `benign` (N:Z:C:V values, unobserved bits 0), `benign_text`, `benign_mask` (16-bit: bit v set iff v is benign whatever the unobserved bits), `possible`, `check` (`b<cond>` or `lookup`), `bytes`, `instructions`, `scratch`, `scratch_free`, `writes_flags`, `live_flags`, `executions` |
 | `dropped_probes` | probes not kept, with the reason |
 | `unobserved` | site and slice instructions no probe can follow: `addr`, `text`, `reason`, `faults` |
 | `symbolic` | paths, instructions, passes, branch, invariant and probe queries, time, notes, ends |
 | `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, `golden_runs` (inputs faulted),
 `inputs_without_site` (fault-free inputs, not faulted), `golden_checked` (fault-free
-runs checked: every input), golden runs a probe flagged (`golden_outside` examples, `golden_violated` all; must be empty), `faulty_effects`, `summary` (attempted, injected, activated, faulty, correct_output, `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `effects`, per fault value, per probe: `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `unique_tp`), `runs`: one row per faulty run `[t, k, operand, fault, reached, injected, activated, effect, faulty, detected_by]` |
+runs checked: every input), golden runs a probe flagged (`golden_outside` examples, `golden_violated` all; must be empty), `faulty_effects`, `summary` (attempted, injected, activated, faulty, correct_output, `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `effects`, per fault value, per probe (every probe, also one that flags no run): `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `unique_tp`), `runs`: one row per faulty run `[t, k, operand, fault, reached, injected, activated, effect, faulty, detected_by]` |
 | `golden_flagged` | probes some fault-free run flagged (must be empty) |
 | `ok` | no fault-free run flagged, no detection without an activated fault |
+| `analysis_complete`, `incomplete` | whether the solver decided every query; else the parts it did not (an invariant not tight, a relation search not finished, a probe dropped because its benign set was not finished). What is kept is sound either way; `ok` can be true with `analysis_complete` false |
+| `notes` | the analysis notes (also printed), e.g. a site not reachable from the entry |
 
 `runs` is the detection matrix for Stage 4: row r is detected by probe p iff p is
 in its `detected_by`; rows with `faulty` = 1 are the positives to detect, rows with

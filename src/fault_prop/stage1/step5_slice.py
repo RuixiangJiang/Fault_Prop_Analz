@@ -145,7 +145,8 @@ def _fixpoint(lifted, cfg: CFG, succ, env: Env, fault_idx, model, seed_regs, for
 
 def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data",
               seed_regs: tuple[str, ...] = (), noalias: bool = False,
-              max_visits: int = 200000, entry_addrs: tuple[int, ...] = ()) -> SliceResult:
+              max_visits: int = 200000, entry_addrs: tuple[int, ...] = (),
+              exclusive_entries: bool = False) -> SliceResult:
     if model not in ("data", "skip", "regs"):
         raise ValueError("model must be data, skip or regs")
     if model == "regs" and not seed_regs:
@@ -153,8 +154,8 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
     idx_of = {L.insn.addr: k for k, L in enumerate(lifted)}
     Lf = lifted[fault_idx]
     resolved: dict[int, tuple[frozenset, bool, bool, bool]] = {}
-    if entry_addrs:
-        cfg = CFG.build(lifted, resolved, entry_addrs)
+    if entry_addrs or exclusive_entries:
+        cfg = CFG.build(lifted, resolved, entry_addrs, exclusive_entries)
 
     # outer loop: rebuild the CFG whenever an indirect jump resolves to new targets
     while True:
@@ -218,7 +219,7 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
         if new_resolved == resolved:
             break
         resolved = new_resolved
-        cfg = CFG.build(lifted, resolved, entry_addrs)
+        cfg = CFG.build(lifted, resolved, entry_addrs, exclusive_entries)
 
     warnings = list(cfg.warnings)
     probe = State()                              # what the seed corrupts, for the report
@@ -227,7 +228,9 @@ def run_slice(lifted: list[Lifted], cfg: CFG, fault_idx: int, model: str = "data
     fault_reachable = cfg.block_of[fault_idx] in cfg.reachable(succ)
     if not fault_reachable:
         warnings.append("the faulted instruction is not reachable from an entry point "
-                        "(first instruction, function symbols, --entry): nothing is affected")
+                        + ("(--entry only)" if exclusive_entries else
+                           "(first instruction, function symbols, --entry)")
+                        + ": nothing is affected")
     elif cfg.block_of[fault_idx] in cyclic:
         warnings.append("faulted instruction is inside a loop"
                         + (" (or can run again after a corrupted jump)"
