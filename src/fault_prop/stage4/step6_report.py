@@ -113,10 +113,12 @@ def summary(r: Stage4Result, cls: str) -> dict:
             "performance": {n: v for n, v in zip(names, val)},
             "mean_tpr": _mean(val, "tpr"), "mean_fpr": _mean(val, "fpr"),
             "tp_need": {n: v for n, v in zip(names, tp["need"])},
-            "tp_loss": {n: v for n, v in zip(names, tp["loss"])}},
+            "tp_loss": {n: v for n, v in zip(names, tp["loss"])},
+            "tp_status": {n: v for n, v in zip(names, tp["status"])}},
         "validation_tp_preserved": None if tp is None else tp["preserved"],
         "validation_tp_loss": None if tp is None else
-        {n: v for n, v in zip(names, tp["loss"]) if v is not None},
+        {n: v for n, v, st in zip(names, tp["loss"], tp["status"])
+         if st in ("kept", "lost")},
     }
 
 
@@ -177,10 +179,14 @@ def print_report(r: Stage4Result, out=None) -> None:
     w(f"  TP kept: delta = {r.delta}" + (f" ({r.mode})" if r.mode else "")
       + f"; FPR tolerance eps = {r.eps}; cost: {r.cost_mode} instructions per call")
     if v["kind"] == "independent":
-        ov = "; ".join(f"{n}: {o['also_in_training']} of {o['inputs']} inputs also in "
-                       f"training, {o['runs_left_out']} runs left out"
-                       for n, o in v["overlap"].items())
-        w(f"  validation: independent, {v['path']} (campaign seed {v['campaign_seed']}); {ov}")
+        t = v["overlap_total"]
+        w(f"  validation: independent, {v['path']} (campaign seed {v['campaign_seed']}): "
+          f"{t['also_in_training']} of its {t['inputs']} inputs also in the training set "
+          f"(any campaign), {t['runs_left_out']} runs left out, {v['runs']} used")
+        for n, o in v["overlap"].items():
+            w(f"    {n}: {o['also_in_training']} of {o['inputs']} inputs in the training set "
+              f"({o['also_in_same_campaign']} in its own campaign), {o['runs_left_out']} runs "
+              "left out")
     else:
         w(f"  validation: {v['kind']} (seed {v['seed']}, {v['inputs'][0]} + {v['inputs'][1]} "
           "inputs)")
@@ -228,15 +234,23 @@ def print_report(r: Stage4Result, out=None) -> None:
               + ("" if vv is None else f"   validation TPR {_pct(vv['tpr'])} FPR "
                  f"{_pct(vv['fpr'])}"))
         if s["validation"]:
-            if s["validation_tp_preserved"]:
+            sv = s["validation"]
+            st = sv["tp_status"]
+            unchecked = ", ".join(f"{n} ({st[n]}"
+                                  + (f": {v['not_validated_why'][n]}"
+                                     if n in v.get("not_validated_why", {}) else "") + ")"
+                                  for n in st if st[n] not in ("kept", "lost"))
+            if s["validation_tp_preserved"] is True:
                 w("    validation: every fault model keeps its TP (need: "
                   "ceil((1 - delta) x the TP of every probe there))")
+            elif s["validation_tp_preserved"] is False:
+                lost = ", ".join(f"{n} {sv['tp_loss'][n]} (need {sv['tp_need'][n]})"
+                                 for n in st if st[n] == "lost")
+                w(f"    validation: TP NOT KEPT on the validation runs: lost {lost}"
+                  + (f"; not checked: {unchecked}" if unchecked else ""))
             else:
-                lost = ", ".join(f"{n} {s['validation']['tp_loss'][n]} (need "
-                                 f"{s['validation']['tp_need'][n]})"
-                                 for n in s["validation"]["tp_loss"]
-                                 if s["validation"]["tp_loss"][n])
-                w(f"    validation: TP NOT KEPT on the validation runs: lost {lost}")
+                w(f"    validation: TP NOT CHECKED for every fault model: {unchecked}; the "
+                  "others keep their TP")
         w()
     b = J["baseline_all_probes_or"]
     w(f"[Stage 3] OR of all {b['probes']} probes: per call {b['per_call']['average']} "

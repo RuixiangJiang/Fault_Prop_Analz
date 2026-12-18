@@ -101,9 +101,11 @@ def run(t, faulty, det, reached=True, fields=FIELDS):
 
 def s3(probes, camps, points=None, fields=FIELDS, seed=11, fps=None, **top):
     """camps: [(site, model, [(t, faulty, detected_by[, reached])...])]; fps(t): the
-    fingerprint of input t (default: t itself, the same input in every campaign)."""
+    fingerprint of input t (default: t itself, the same input in every campaign), or a
+    list of such functions, one per campaign."""
     out = []
-    for site, model, runs in camps:
+    fpf = fps if isinstance(fps, list) else [fps] * len(camps)
+    for (site, model, runs), fpc in zip(camps, fpf):
         tp = fn = fp = tn = 0
         rows = []
         for r in runs:
@@ -119,7 +121,7 @@ def s3(probes, camps, points=None, fields=FIELDS, seed=11, fps=None, **top):
         n = 1 + max((r[0] for r in runs), default=0)
         out.append({"site": site, "model": model, "fault": f"{site:#x}:data:noalias",
                     "faults": ["flip"], "golden_flagged_runs": 0, "run_fields": list(fields),
-                    "input_fingerprints": [(fps or (lambda t: f"{t:016x}"))(t)
+                    "input_fingerprints": [(fpc or (lambda t: f"{t:016x}"))(t)
                                            for t in range(n)],
                     "summary": {"tp": tp, "fn": fn, "fp": fp, "tn": tn}, "runs": rows})
     pts = points or [point(k) for k in sorted({p["point"] for p in probes})]
@@ -510,7 +512,10 @@ def test_independent_validation():
         assert v["classes"]["arbitrary"][0]["fp"] == 1 and v["classes"]["or"][0]["fp"] == 3
         assert v["all_probes_or"][0]["tp"] == 3 and v["all_probes_or"][0]["fp"] == 3
         assert v["overlap"] == {"0x10 skip": {"inputs": 6, "also_in_training": 0,
-                                              "runs_left_out": 0}}
+                                              "also_in_same_campaign": 0, "runs_left_out": 0}}
+        assert v["overlap_total"] == {"inputs": 6, "also_in_training": 0, "runs_left_out": 0}
+        tp = v["tp"]["arbitrary"]                   # A AND B misses the run only A flags
+        assert tp == {"need": [3], "loss": [1], "status": ["lost"], "preserved": False}
         refused(None, "the same file")
         same_seed = copy.deepcopy(train)
         same_seed["note"] = "another file, the same campaign"
@@ -531,13 +536,16 @@ def test_independent_validation():
         refused(two, "not in")
         r = cli4.analyse(write(two, tmp, "c.json"), validate=write(test, tmp, "t.json"))
         assert r.validation["not_validated"] == ["0x20 skip"]
+        assert r.validation["not_validated_why"] == {"0x20 skip": "not in the test file"}
         assert r.validation["classes"]["arbitrary"][1] is None
+        assert r.validation["tp"]["arbitrary"]["status"] == ["lost", "not validated"]
+        assert r.validation["tp"]["arbitrary"]["preserved"] is False     # a loss decides
         # inputs drawn by both campaigns: their runs are left out
         half = s3([probe(A), probe(B), probe(C)], [(0x10, "skip", tst)], seed=12,
                   fps=lambda t: f"{t:016x}" if t < 2 else f"{t + 100:016x}")
         r = cli4.analyse(tr, validate=write(half, tmp, "h.json"))
-        assert r.validation["overlap"]["0x10 skip"] == {"inputs": 6, "also_in_training": 2,
-                                                         "runs_left_out": 2}
+        assert r.validation["overlap"]["0x10 skip"] == {
+            "inputs": 6, "also_in_training": 2, "also_in_same_campaign": 2, "runs_left_out": 2}
         assert r.validation["runs"] == 4
         assert r.validation["all_probes_or"][0]["tp"] == 1
 
@@ -559,8 +567,14 @@ def test_cross_validation():
         for c in v["classes"][cls]:
             assert c["tp"] + c["fn"] + c["fp"] + c["tn"] == 60
         assert v["classes"][cls][0] == v["classes"][cls][1]      # same runs, same split
-        assert set(v["tp"][cls]) == {"need", "loss", "preserved"}
+        assert set(v["tp"][cls]) == {"need", "loss", "status", "preserved"}
     assert analyse(d, cv_seed=3).validation == v
+    # a campaign without a reached run has no validation run: not validated, unknown
+    d3 = s3([probe(A), probe(B), probe(C)], [(0x10, "skip", runs), (0x10, "reg-writeback", runs),
+                                             (0x30, "skip", [(0, True, [], False)])])
+    v = analyse(d3, cv_seed=3).validation
+    assert v["not_validated"] == ["0x30 skip"] and v["classes"]["or"][2] is None
+    assert v["tp"]["or"]["status"][2] == "not validated" and v["tp"]["or"]["preserved"] is None
 
 
 def test_decision_code_is_paid_for():
@@ -653,6 +667,90 @@ def test_validation_tp_loss():
     buf = io.StringIO()
     print_report(r, buf)
     assert "TP NOT KEPT on the validation runs: lost 0x10 skip 1 (need 3)" in buf.getvalue()
+
+
+def _fp(*vals):
+    return lambda t: f"{vals[t]:016x}"
+
+
+def test_overlap_across_campaigns():
+    """One detector is chosen on every training campaign together, so a test input that
+    any training campaign drew is not new: training site A drew inputs 1-3, site B 4-6;
+    a test campaign with A on 4-6 and B on 1-3 has no new input at all (refused), though
+    no campaign repeats its own inputs; with A on 4-7 and B on 1-3 and 8, only the runs
+    of inputs 7 and 8 are used. Per campaign: inputs in the training set and in the same
+    campaign; in all."""
+    need()
+    runs3 = rows([(2, True, [A]), (1, False, [B])])
+    camps = lambda rs: [(0x10, "skip", rs), (0x20, "skip", rs)]   # noqa: E731
+    train = s3([probe(A), probe(B)], camps(runs3), fps=[_fp(1, 2, 3), _fp(4, 5, 6)])
+    swapped = s3([probe(A), probe(B)], camps(runs3), seed=12, fps=[_fp(4, 5, 6), _fp(1, 2, 3)])
+    runs4 = runs3 + [(3, True, [A])]
+    more = s3([probe(A), probe(B)], camps(runs4), seed=12,
+              fps=[_fp(4, 5, 6, 7), _fp(1, 2, 3, 8)])
+    with tempfile.TemporaryDirectory() as tmp:
+        tr = write(train, tmp)
+        try:
+            cli4.analyse(tr, validate=write(swapped, tmp, "s.json"))
+        except Stage4Error as e:
+            assert "every input of the test campaign is in" in str(e)
+        else:
+            raise AssertionError("a test set of training inputs accepted")
+        v = cli4.analyse(tr, validate=write(more, tmp, "m.json")).validation
+    assert v["overlap"] == {
+        "0x10 skip": {"inputs": 4, "also_in_training": 3, "also_in_same_campaign": 0,
+                      "runs_left_out": 3},
+        "0x20 skip": {"inputs": 4, "also_in_training": 3, "also_in_same_campaign": 0,
+                      "runs_left_out": 3}}
+    assert v["overlap_total"] == {"inputs": 8, "also_in_training": 6, "runs_left_out": 6}
+    assert v["runs"] == 2 and v["not_validated"] == []
+    assert [c["tp"] for c in v["all_probes_or"]] == [1, 1]
+
+
+def test_tp_unknown_without_validation_runs():
+    """A campaign whose test inputs were all in the training set has no validation run:
+    not validated (with the reason), its TP status `not validated`, and TP preservation
+    unknown (null), not true, while the other campaign keeps its TP. A campaign whose
+    validation runs every probe together misses (no TP to keep) cannot be checked
+    either; a loss elsewhere still makes it false."""
+    need()
+    runs3 = rows([(2, True, [A, B]), (1, False, [B])])
+    train = s3([probe(A), probe(B)], [(0x10, "skip", runs3), (0x20, "skip", runs3)],
+               fps=[_fp(1, 2, 3), _fp(4, 5, 6)])
+    test = s3([probe(A), probe(B)], [(0x10, "skip", runs3), (0x20, "skip", runs3)], seed=12,
+              fps=[_fp(1, 2, 3), _fp(7, 8, 9)])
+    from fault_prop.stage4.step6_report import print_report, to_dict
+    with tempfile.TemporaryDirectory() as tmp:
+        tr = write(train, tmp)
+        r = cli4.analyse(tr, validate=write(test, tmp, "t.json"))
+        v = r.validation
+        assert v["not_validated"] == ["0x10 skip"]
+        assert v["not_validated_why"] == {"0x10 skip": "every input also in the training set"}
+        tp = v["tp"]["arbitrary"]
+        assert tp["status"] == ["not validated", "kept"] and tp["need"] == [None, 2]
+        assert tp["preserved"] is None
+        J = to_dict(r)
+        assert J["validation_tp_preserved"] is None
+        assert J["validation_tp_loss"] == {"0x20 skip": 0}
+        assert J["selected"]["validation"]["tp_status"] == {"0x10 skip": "not validated",
+                                                           "0x20 skip": "kept"}
+        buf = io.StringIO()
+        print_report(r, buf)
+        assert "TP NOT CHECKED for every fault model: 0x10 skip (not validated: every " \
+               "input also in the training set)" in buf.getvalue()
+        # validation runs, but no TP of every probe there: no TP to keep, unknown
+        none = s3([probe(A), probe(B)], [(0x10, "skip", rows([(2, True, []), (1, False, [B])])),
+                                         (0x20, "skip", runs3)], seed=12,
+                  fps=[_fp(10, 11, 12), _fp(7, 8, 9)])
+        tp = cli4.analyse(tr, validate=write(none, tmp, "n.json")).validation["tp"]["or"]
+        assert tp["status"] == ["no TP to keep", "kept"] and tp["preserved"] is None
+        # a loss decides: false (the rule chosen is A alone; B flags the test's faults)
+        assert r.choices["arbitrary"].probes == [A]
+        lost = s3([probe(A), probe(B)], [(0x10, "skip", runs3),
+                                         (0x20, "skip", rows([(2, True, [B]), (1, False, [])]))],
+                  seed=12, fps=[_fp(1, 2, 3), _fp(7, 8, 9)])
+        tp = cli4.analyse(tr, validate=write(lost, tmp, "l.json")).validation["tp"]["arbitrary"]
+        assert tp["status"] == ["not validated", "lost"] and tp["preserved"] is False
 
 
 # ---- CLI ---------------------------------------------------------------------------

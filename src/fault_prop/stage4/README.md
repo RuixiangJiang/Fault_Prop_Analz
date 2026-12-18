@@ -113,15 +113,24 @@ every TP there may miss a faulty run whose pattern was only seen silent). With
 is the test set. Checked: another file (SHA-256) and another campaign seed, and the
 same probes, program, domain, entry and fault configuration (settings other than the
 seed and the number of inputs, every campaign's fault values); refused otherwise.
-Another seed does not keep every input out of the first campaign: inputs both drew
-(the same fingerprint: the same values) are found, their runs left out of the test set
-and counted (`overlap`). Each class's rule and Stage 3's OR of every probe are applied
-to the remaining runs. Without `--validate`, 2-fold cross-validation by input
+Another seed does not keep every input out of the first campaign. One detector is
+chosen on all training campaigns together, so a test input is not new if any training
+campaign drew it, at any site and for any model: test runs whose input (the same
+fingerprint: the same values) is among the inputs of all training campaigns are left
+out, and counted per test campaign (in the training set, in its own campaign, runs left
+out) and in all (`overlap`, `overlap_total`). Each class's rule and Stage 3's OR of
+every probe are applied to the remaining runs. A training campaign left without runs
+(not in the test file, or every input in the training set) is not validated
+(`not_validated`, with the reason). Without `--validate`, 2-fold cross-validation by input
 (`--cv-seed`; equal inputs in the same half): the whole choice made on half the
 inputs, applied to the other half, both ways. "Optimization proved" is about the runs
 the rule was chosen on; on the validation runs each class reports, per campaign, the
 TP need computed from them (`ceil((1 - delta) x` the TP of every probe together there),
-the TP lost, and whether every campaign meets its need (`validation_tp_preserved`).
+the TP lost and a status: `kept`, `lost`, `not validated` (no validation run) or `no TP
+to keep` (every probe together detects none of its validation runs: nothing to check).
+`validation_tp_preserved` is true only if every campaign keeps its TP, false if one
+loses some, and null (unknown) otherwise: a campaign without validation runs is never
+counted as kept.
 
 ## Output
 
@@ -137,11 +146,11 @@ validation; the other two classes; Stage 3's OR of every probe. `--json`:
 | `campaigns` | `name`, `site`, `model`, `fault`, `P`, `N`, `tp_max` |
 | `candidates` | `probes`, `columns` (distinct), `patterns` (observed, non-zero), `silent_probes`, `aliases`, `fault_free_runs` (the average's scale) |
 | `selected` | the class of `--rule`, as in `classes` |
-| `classes` | per class: `form` (or, whitelist, subset), `probes`, `points`, `probe_details`, `rule` (`benign_patterns`, `benign_words` (status-word values; bit b = b-th probe), `bit_of_probe`, `unseen_pattern`), `need_tp`, `performance` (TP FN FP TN, P, N, TPR, FPR per campaign), `mean_tpr`, `mean_fpr`, `overhead` (`cost_objective`, `probes_per_call` and `per_call_fault_free` {average, worst}, `decision` (`status_words`, `fault_free_per_call`, `status_update_worst`, `classification_worst`, `worst_per_call`, static size, `ram_bytes`), `static_instructions`, `static_bytes`), `optimality` (`proved`, per stage objective, value (exact), status; `decision_code`, lazy constraints, seconds), `optimization_proved`, `validation` (performance, `tp_need`, `tp_loss` per campaign), `validation_tp_preserved`, `validation_tp_loss` |
+| `classes` | per class: `form` (or, whitelist, subset), `probes`, `points`, `probe_details`, `rule` (`benign_patterns`, `benign_words` (status-word values; bit b = b-th probe), `bit_of_probe`, `unseen_pattern`), `need_tp`, `performance` (TP FN FP TN, P, N, TPR, FPR per campaign), `mean_tpr`, `mean_fpr`, `overhead` (`cost_objective`, `probes_per_call` and `per_call_fault_free` {average, worst}, `decision` (`status_words`, `fault_free_per_call`, `status_update_worst`, `classification_worst`, `worst_per_call`, static size, `ram_bytes`), `static_instructions`, `static_bytes`), `optimality` (`proved`, per stage objective, value (exact), status; `decision_code`, lazy constraints, seconds), `optimization_proved`, `validation` (performance, `tp_need`, `tp_loss`, `tp_status` per campaign), `validation_tp_preserved`, `validation_tp_loss` |
 | `baseline_all_probes_or` | Stage 3's detection: cost, performance, validation |
-| `validation` | kind; test file, hash, campaign seed, runs used and `overlap` per campaign (`inputs`, `also_in_training`, `runs_left_out`), or the cross-validation seed and split |
+| `validation` | kind; test file, hash, campaign seed, runs used, `overlap` per test campaign (`inputs`, `also_in_training` (any training campaign), `also_in_same_campaign`, `runs_left_out`) and `overlap_total`; or the cross-validation seed and split; `not_validated` and `not_validated_why` |
 | `optimization_proved` (= `proved`) | every solver stage proved optimal (on the training runs) |
-| `validation_tp_preserved`, `validation_tp_loss` | of the selected class, on the validation runs |
+| `validation_tp_preserved`, `validation_tp_loss` | of the selected class, on the validation runs: true, false or null (some campaign not checked); the loss of the campaigns checked |
 
 Exit code 0, 1 when a stage hit its time limit (the result is the best found), 2 on an
 error.
