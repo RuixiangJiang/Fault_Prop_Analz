@@ -1,17 +1,20 @@
 """Stage 4 input: a Stage 3 JSON with its campaign -> the detection data.
 
-Each reached faulty run of every campaign is one row: its campaign, its input number t,
-whether its output is wrong (the ground truth: only the output decides) and the set
-of probes that flagged it (its observation pattern). Runs are stored as an index into
-the list of distinct patterns, so a campaign of millions of runs stays small.
+Each reached faulty run of every campaign is one row: its campaign, its input number t
+and the input's fingerprint (its values), whether its output is wrong (the ground
+truth: only the output decides) and the set of probes that flagged it (its
+observation pattern). Runs are stored as an index into the list of distinct patterns,
+so a campaign of millions of runs stays small.
 
 Checked before anything is used (Stage4Error otherwise): Stage 3, with a campaign,
 `ok` (no probe flagged a fault-free run, no detection without a fault: the rule
 "never alarm on the all-zero pattern" then never alarms on a valid fault-free run,
-since every probe's benign set holds every value valid inputs give); per probe the
-fields the cost model reads; per campaign the run fields read, looked up by name in
-`run_fields`, in every run, known probe ids, and the counts of all probes together
-(TP, FN, FP, TN) equal to the ones Stage 3 reported. A campaign is one (fault site,
+since every probe's benign set holds every value valid inputs give); per probe and
+point the fields the cost model reads (passes per call: `max_executions` and the
+fault-free runs' `golden_executions`); per campaign the run fields read, looked up by
+name in `run_fields`, in every run, known probe ids, a fingerprint for every input,
+and the counts of all probes together (TP, FN, FP, TN) equal to the ones Stage 3
+reported. A campaign is one (fault site,
 fault model), named like "0x32 skip" (with the fault label too when two faults share
 a site and a model).
 """
@@ -27,7 +30,14 @@ RUN_FIELDS = ("t", "reached", "faulty", "detected_by")
 PROBE_FIELDS = ("id", "point", "kind", "what", "lines", "check", "bytes", "instructions",
                 "scratch", "scratch_free", "writes_flags", "live_flags", "executions",
                 "family")
-POINT_FIELDS = ("key", "text", "free_regs", "live_flags", "executions")
+POINT_FIELDS = ("key", "text", "free_regs", "live_flags", "executions", "max_executions",
+                "golden_executions")
+NEWER = ("re-run Stage 3 (this version records passes per call and input fingerprints, "
+         "which Stage 4 needs)")
+# an independent campaign must agree on these settings (only the campaign seed and the
+# number of inputs may differ)
+SAME_SETTINGS = ("analysis_seed", "sample_seed", "samples", "timeout_ms", "fault_models",
+                 "fault_regs", "max_steps", "probe_mode", "output_bits")
 # what makes two probes the same check (an independent campaign must have the same)
 SAME_PROBE = ("point", "kind", "reg", "what", "lines", "observe", "check", "benign_mask",
               "family")
@@ -43,6 +53,8 @@ class Campaign:
     site: int
     model: str
     fault: str
+    faults: tuple                           # the fault values (labels)
+    fingerprints: tuple                     # per input t
 
 
 @dataclass
@@ -59,13 +71,17 @@ class Data:
     faulty: np.ndarray                      # per run: wrong output (positive)
     camp: np.ndarray                        # per run: index into campaigns
     t: np.ndarray                           # per run: the campaign's input number
+    fp: np.ndarray                          # per run: the input's fingerprint (index into fps)
+    fps: list[str]                          # distinct input fingerprints
+    header: dict = field(default_factory=dict)   # domain, entry: what the runs depend on
     notes: list[str] = field(default_factory=list)
 
     def subset(self, keep: np.ndarray) -> "Data":
         """The same data restricted to the runs where keep is true."""
         return Data(self.path, self.sha256, self.settings, self.probes, self.points,
                     self.campaigns, self.pats, self.run_pat[keep], self.faulty[keep],
-                    self.camp[keep], self.t[keep], list(self.notes))
+                    self.camp[keep], self.t[keep], self.fp[keep], self.fps, self.header,
+                    list(self.notes))
 
     def counts(self, alarm_of_pattern: np.ndarray) -> list[dict]:
         """TP, FN, FP, TN per campaign of a detector given by its decision per pattern."""
@@ -126,15 +142,22 @@ def load(path: str) -> Data:
     points = {}
     for q in d.get("points") or []:
         miss = [f for f in POINT_FIELDS if f not in q]
-        _need(not miss, path, f"point {q.get('key')!r} lacks {miss}")
+        _need(not miss, path, f"point {q.get('key')!r} lacks {miss}: {NEWER}")
         points[q["key"]] = q
     for p in probes.values():
         _need(p["point"] in points, path, f"probe {p['id']} at unknown point {p['point']}")
+        _need(points[p["point"]]["golden_executions"] is not None, path,
+              f"probe {p['id']}: its point has no fault-free pass counts")
     names = campaign_names(path, camps)
     pat_id: dict[frozenset, int] = {frozenset(): 0}
     pats = [frozenset()]
-    run_pat, faulty, camp, ts = [], [], [], []
+    fp_id: dict[str, int] = {}
+    fps: list[str] = []
+    run_pat, faulty, camp, ts, rfp = [], [], [], [], []
     for ci, c in enumerate(camps):
+        fl = c.get("input_fingerprints")
+        _need(isinstance(fl, list) and all(isinstance(x, str) for x in fl), path,
+              f"campaign {names[ci]}: no input_fingerprints: {NEWER}")
         _need(c.get("golden_flagged_runs") == 0, path,
               f"campaign {names[ci]}: {c.get('golden_flagged_runs')} fault-free runs flagged")
         rf = c.get("run_fields")
@@ -159,7 +182,13 @@ def load(path: str) -> Data:
             run_pat.append(pat_id[key])
             faulty.append(bool(r[at["faulty"]]))
             camp.append(ci)
-            ts.append(int(r[at["t"]]))
+            t = int(r[at["t"]])
+            _need(0 <= t < len(fl), path, f"campaign {names[ci]}: run of input {t} without "
+                  "a fingerprint")
+            ts.append(t)
+            rfp.append(fp_id.setdefault(fl[t], len(fp_id)))
+            if len(fps) < len(fp_id):
+                fps.append(fl[t])
         sm = c.get("summary") or {}
         f = np.array(faulty[n0:], bool)
         hit = np.array([run_pat[i] != 0 for i in range(n0, len(run_pat))], bool)
@@ -168,22 +197,46 @@ def load(path: str) -> Data:
         theirs = {k: sm.get(k) for k in mine}
         _need(mine == theirs, path, f"campaign {names[ci]}: the runs give {mine}, Stage 3 "
               f"reported {theirs}")
-    cs = [Campaign(n, c["site"], c["model"], c.get("fault", "")) for n, c in zip(names, camps)]
+    cs = [Campaign(n, c["site"], c["model"], c.get("fault", ""), tuple(c.get("faults") or ()),
+                   tuple(c["input_fingerprints"])) for n, c in zip(names, camps)]
     notes = []
     if st.get("probe_mode") not in (None, "combined"):
         notes.append(f"the Stage 3 probes were built with --probe-mode {st.get('probe_mode')}: "
                      "the candidates are that set only (combined gives the larger set)")
     return Data(path, hashlib.sha256(raw).hexdigest(), st, probes, points, cs, pats,
                 np.array(run_pat, np.int64), np.array(faulty, bool),
-                np.array(camp, np.int64), np.array(ts, np.int64), notes)
+                np.array(camp, np.int64), np.array(ts, np.int64), np.array(rfp, np.int64),
+                fps, {"domain": d.get("domain"), "entry": d.get("entry")}, notes)
 
 
-def check_same_probes(a: Data, b: Data) -> None:
-    """b (an independent campaign) must have the very probes of a."""
+def check_independent(a: Data, b: Data) -> None:
+    """b must be another campaign of the very same analysis: the same probes, program,
+    domain, entry and fault configuration (fault models, registers, fault values), and
+    not the same runs: another file and another campaign seed (the number of inputs may
+    differ). Inputs both campaigns drew are found by their fingerprints (overlap)."""
+    how = ("run Stage 3 with the same program, domain and options (--seed included) and "
+           "only another --campaign-seed")
+    _need(a.sha256 != b.sha256, b.path, f"the same file as {a.path}: not an independent "
+          f"test set ({how})")
+    sa, sb = a.settings.get("seed"), b.settings.get("seed")
+    _need(sa != sb, b.path, f"the same campaign seed as {a.path} ({sa}): the same runs ({how})")
+    diff = [k for k in SAME_SETTINGS if a.settings.get(k) != b.settings.get(k)]
+    if a.header.get("domain") != b.header.get("domain"):
+        diff.append("domain")
+    if a.header.get("entry") != b.header.get("entry"):
+        diff.append("entry")
+    if {k: (p["text"], p["executions"]) for k, p in a.points.items()} != \
+            {k: (p["text"], p["executions"]) for k, p in b.points.items()}:
+        diff.append("program (probe points)")
+    _need(not diff, b.path, f"another analysis than {a.path}: {', '.join(diff)} differ ({how})")
     _need(set(a.probes) == set(b.probes), b.path,
-          f"other probes than {a.path} ({len(b.probes)} vs {len(a.probes)}): run Stage 3 with "
-          "the same program, domain, options and --seed, and only another --campaign-seed")
+          f"other probes than {a.path} ({len(b.probes)} vs {len(a.probes)}): {how}")
     for i, p in a.probes.items():
         q = b.probes[i]
         diff = [k for k in SAME_PROBE if p.get(k) != q.get(k)]
         _need(not diff, b.path, f"probe {i} differs from {a.path} in {diff}")
+    mine = {c.name: c.faults for c in a.campaigns}
+    for c in b.campaigns:
+        if c.name in mine:
+            _need(c.faults == mine[c.name], b.path, f"campaign {c.name}: other fault values "
+                  f"than {a.path}")

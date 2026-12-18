@@ -20,10 +20,17 @@ whole problem. Probes whose columns (over the observed patterns) are equal are
 interchangeable: the cheapest is kept, the others reported as its aliases; probes
 that flag no run carry no information and are not candidates.
 
+The decision code is paid for: u = 1 iff the rule is not an OR of the kept probes
+(it then needs a status word and the code that tests it, step2_cost). With u = 0 the
+rule must be the OR: y_p >= z_k - u for every probe k of pattern p (and y_p <= sum z_k
+as always); the OR class has u = 0. One status word holds 32 probes; the integer v
+counts the further ones (sum z_k - 32 v + n u <= 32 + n).
+
 Per campaign m: TP_m = sum_p pos[p, m] y_p >= need_m = ceil((1 - delta) TP_m^max),
 TP^max = the OR of every probe. Objectives, lexicographic (each optimum then fixed):
   1. min mean FPR over the campaigns (with a negative) - then allowed up to opt + eps
-  2. min dynamic cost per call (sum of the kept probes' costs)
+  2. min dynamic cost per call: the kept probes' (average or worst case) and, with
+     u = 1, the decision code's on every call (12, +2 per further status word)
   3. min number of kept probes
   4. min mean FPR (only with eps > 0)
   5. max mean TPR over the campaigns (with a positive)
@@ -45,6 +52,7 @@ CLASSES = ("arbitrary", "monotone", "or")
 MODES = {"strict": "0", "balanced": "0.001", "relaxed": "0.01", "exploratory": "0.05"}
 EXACT = 2 ** 53
 MAX_CUTS = 50000                 # per round (a round adds at least one violated pair)
+CHUNK = 1 << 22                  # elements of one block of the monotone pair search
 
 
 @dataclass
@@ -57,13 +65,15 @@ class Problem:
     N: list[int]
     tp_max: list[int]                # OR of every probe
     cols: list[int]                  # probe id of each column
-    cost: list[int]                  # dynamic cost per call of each column
+    cost: list[int]                  # dynamic cost per call of each column, x scale
     aliases: dict[int, list[int]]    # kept probe -> probes with the same column
     silent: list[int]                # probes that flag no run
     row_of_pattern: np.ndarray       # Data pattern index -> row of B (-1: all-zero)
+    scale: int = 1                   # cost = instructions per call x scale
 
 
-def problem(data: Data, cost: dict[int, int], static: dict[int, int]) -> Problem:
+def problem(data: Data, cost: dict[int, int], static: dict[int, int],
+            scale: int = 1) -> Problem:
     M = len(data.campaigns)
     used = sorted({i for p in data.pats for i in p})
     used_pats = sorted(set(data.run_pat.tolist()) - {0})
@@ -102,7 +112,7 @@ def problem(data: Data, cost: dict[int, int], static: dict[int, int]) -> Problem
     N = [int((~data.faulty & (data.camp == m)).sum()) for m in range(M)]
     silent = sorted(set(data.probes) - set(i for i in used if occurs[i]))
     return Problem(B, pos, neg, P, N, [int(v) for v in pos.sum(axis=0)] if K else [0] * M,
-                   keep, [int(cost[i]) for i in keep], aliases, silent, row)
+                   keep, [int(cost[i]) for i in keep], aliases, silent, row, scale)
 
 
 def weights(den: list[int]) -> tuple[list[int], int]:
@@ -117,9 +127,10 @@ def weights(den: list[int]) -> tuple[list[int], int]:
 class _Model:
     """Rows sum_j a_j x_j in [lo, hi] over x = (y_0..y_{K-1}, z_0..z_{n-1}), binary."""
 
-    def __init__(self, nv: int, time_limit: float):
+    def __init__(self, nv: int, time_limit: float, ub=None):
         self.nv = nv
         self.time_limit = time_limit
+        self.ub = np.ones(nv) if ub is None else np.asarray(ub, float)
         self.ri: list[int] = []
         self.ci: list[int] = []
         self.va: list[float] = []
@@ -147,7 +158,7 @@ class _Model:
         from scipy.optimize import Bounds, LinearConstraint, milp
         cons = [LinearConstraint(self._matrix(), self.lo, self.hi)] if self.lo else []
         res = milp(np.asarray(c, float), constraints=cons, integrality=np.ones(self.nv),
-                   bounds=Bounds(0, 1),
+                   bounds=Bounds(np.zeros(self.nv), self.ub),
                    options={"mip_rel_gap": 0.0, "time_limit": self.time_limit})
         if res.status == 0:
             status = "optimal"
@@ -172,6 +183,7 @@ class Choice:
     y: np.ndarray                     # decision per row of B
     kept: list[int]                   # kept columns
     probes: list[int]                 # their probe ids
+    u: int = 0                        # the rule needs decision code (not an OR)
     stages: list[dict] = field(default_factory=list)
     cuts: int = 0
     rounds: int = 0
@@ -202,12 +214,19 @@ def _pairs_violated(cls: str, B: np.ndarray, y: np.ndarray, kept: list[int]):
                 if len(out) >= MAX_CUTS:
                     return out
         return out
-    # monotone: the alarm's kept bits are a subset of the silent pattern's
-    A = S[alarm].astype(np.int64)
-    Nn = 1 - S[silent].astype(np.int64)
-    sub = (A @ Nn.T) == 0
-    idx = np.argwhere(sub)[:MAX_CUTS]
-    return [(int(alarm[a]), int(silent[b])) for a, b in idx]
+    # monotone: the alarm's kept bits are a subset of the silent pattern's; in blocks of
+    # alarm rows (a block x every silent pattern at most CHUNK elements), stopping at
+    # MAX_CUTS pairs
+    notN = (1 - S[silent].astype(np.int32)).T
+    step = max(1, CHUNK // max(1, len(silent)))
+    out = []
+    for a0 in range(0, len(alarm), step):
+        blk = S[alarm[a0:a0 + step]].astype(np.int32) @ notN
+        for a, b in np.argwhere(blk == 0):
+            out.append((int(alarm[a0 + a]), int(silent[b])))
+            if len(out) >= MAX_CUTS:
+                return out
+    return out
 
 
 def solve(pb: Problem, cls: str, delta: Fraction, eps: Fraction = Fraction(0),
@@ -221,11 +240,18 @@ def solve(pb: Problem, cls: str, delta: Fraction, eps: Fraction = Fraction(0),
     if K == 0:                        # no probe ever flags a run: never alarm
         if any(v > 0 for v in need):
             raise Stage4Error("no probe flags any run, yet a TP is needed")
-        stages = [{"objective": o, "value": 0, "status": "optimal"} for o in
-                  ("mean FPR", "dynamic cost", "probes", "mean TPR")]
-        return Choice(cls, delta, eps, need, np.zeros(0, np.int64), [], [], stages)
+        stages = [{"objective": o, "sense": s, "value": 0, "status": "optimal"} for o, s in
+                  (("mean FPR", "min"), ("dynamic cost", "min"), ("probes", "min"),
+                   ("mean TPR", "max"))]
+        return Choice(cls, delta, eps, need, np.zeros(0, np.int64), [], [], 0, stages)
+    from .step2_cost import DECISION_FAULT_FREE, PER_WORD
     Y, Z = np.arange(K), K + np.arange(n)
-    m = _Model(K + n, time_limit)
+    U, V = K + n, K + n + 1
+    ub = np.ones(K + n + 2)
+    ub[V] = max(0, (n + 31) // 32 - 1)
+    if cls == "or":
+        ub[U] = ub[V] = 0
+    m = _Model(K + n + 2, time_limit, ub)
     for i in range(M):
         if need[i] > 0:
             nz = np.nonzero(pb.pos[:, i])[0]
@@ -233,19 +259,24 @@ def solve(pb: Problem, cls: str, delta: Fraction, eps: Fraction = Fraction(0),
     for p in range(K):
         on = np.nonzero(pb.B[p])[0]
         m.add([Y[p]] + list(Z[on]), [1] + [-1] * len(on), hi=0)
-        if cls == "or":
-            for k in on:
-                m.add([Y[p], Z[k]], [1, -1], lo=0)
+        for k in on:                  # without decision code (u = 0): the OR rule
+            m.add([Y[p], Z[k], U], [1, -1, 1], lo=0)
+    m.add(list(Z) + [V, U], [1] * n + [-32, n], hi=32 + n)    # status words
     wF, LF = weights(pb.N)
     wT, LT = weights(pb.P)
     nF = sum(1 for v in pb.N if v)
-    cF = np.zeros(K + n, np.int64)
+    nv = K + n + 2
+    cF = np.zeros(nv, np.int64)
     cF[Y] = pb.neg @ np.array(wF, np.int64)
-    cT = np.zeros(K + n, np.int64)
+    cT = np.zeros(nv, np.int64)
     cT[Y] = pb.pos @ np.array(wT, np.int64)
-    cC = np.zeros(K + n, np.int64)
+    cC = np.zeros(nv, np.int64)
     cC[Z] = pb.cost
-    cS = np.zeros(K + n, np.int64)
+    cC[U] = DECISION_FAULT_FREE * pb.scale
+    cC[V] = PER_WORD[0] * pb.scale
+    if int(cC.sum()) >= EXACT:
+        raise Stage4Error("costs too large for an exact solve")
+    cS = np.zeros(nv, np.int64)
     cS[Z] = 1
     ch = Choice(cls, delta, eps, need, np.zeros(K, np.int64), [], [])
 
@@ -288,10 +319,11 @@ def solve(pb: Problem, cls: str, delta: Fraction, eps: Fraction = Fraction(0),
             fix(c, bound, sense)
         value = (Fraction(v, nF * LF) if name == "mean FPR" and nF else
                  Fraction(v, sum(1 for p in pb.P if p) * LT) if name == "mean TPR" and any(pb.P)
-                 else v)
+                 else Fraction(v, pb.scale) if name == "dynamic cost" else v)
         ch.stages.append({"objective": name, "sense": sense, "value": value, "status": status})
     ch.y = x[:K].astype(np.int64)
     ch.kept = [k for k in range(n) if x[Z[k]]]
     ch.probes = [pb.cols[k] for k in ch.kept]
+    ch.u = int(x[U])
     ch.seconds = time.time() - t0
     return ch

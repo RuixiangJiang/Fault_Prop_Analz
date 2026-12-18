@@ -1590,6 +1590,88 @@ def test_campaign_seed():
     assert (b["settings"]["seed"], b["settings"]["analysis_seed"]) == (12, 11)
     assert a["settings"]["sample_seed"] == b["settings"]["sample_seed"] == 21
     assert a["campaigns"][0]["runs"] != b["campaigns"][0]["runs"]
+    assert not set(a["campaigns"][0]["input_fingerprints"]) & \
+        set(b["campaigns"][0]["input_fingerprints"])
+
+
+def test_execution_counts():
+    """Passes per call (Stage 4's costs). A branch on loaded data, then `adds r3, r2, #2`
+    where the two paths meet: symbolically that point has 2 passes over all paths, but
+    a call passes it once (max_executions 1, once in every fault-free run); each side of
+    the branch passes once on its own path and in the fault-free runs of the inputs that
+    take it, the two sides together once per input; the site, before the branch, once.
+    Every input has a fingerprint."""
+    need(concrete=True)
+    asm = """ldr    r1, [r0]
+cmp    r1, #5
+bgt.n  big
+adds   r2, r1, #1
+b.n    done
+big:
+subs   r2, r1, #6
+done:
+adds   r3, r2, #2
+str    r3, [r0, #4]
+bx     lr
+"""
+    domain = {"objects": {"buf": {"size": 8, "align": 4, "elements": {
+        "type": "uint32", "range": [0, 10]}}}, "registers": {"r0": "buf"},
+        "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 0,
+        "outputs": {"objects": ["buf"]}}
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "merge.s"
+        src.write_text(asm)
+        rc2, rep, s2, _ = pipeline(src, [["--fault", "0x08000000", "--noalias"]])
+    assert rc2 == 0, rep
+    rc, _, d, err = stage3(s2, domain, ["--inputs", "40"])
+    assert rc == 0, err
+    pts = {p["key"]: p for p in d["points"]}
+    site, lo, hi, merge = (pts[0x08000000], pts[0x08000006], pts[0x0800000a],
+                           pts[0x0800000c])
+    assert d["symbolic"]["paths"] == 2
+    once = {"runs": 40, "total": 40, "mean": 1.0, "max": 1, "histogram": {"1": 40}}
+    assert (site["executions"], site["max_executions"]) == (1, 1)
+    assert (merge["executions"], merge["max_executions"]) == (2, 1)
+    assert site["golden_executions"] == merge["golden_executions"] == once
+    for p in (lo, hi):
+        assert (p["executions"], p["max_executions"]) == (1, 1)
+        g = p["golden_executions"]
+        assert g["runs"] == 40 and g["max"] == 1 and 0 < g["total"] < 40, g
+    assert lo["golden_executions"]["total"] + hi["golden_executions"]["total"] == 40
+    c = d["campaigns"][0]
+    assert c["golden_executions"][str(0x08000006)] == {
+        "0": 40 - lo["golden_executions"]["total"], "1": lo["golden_executions"]["total"]}
+    assert len(c["input_fingerprints"]) == 40 and len(set(c["input_fingerprints"])) > 30
+
+
+def test_input_fingerprint():
+    """An input's fingerprint is its values: a register holding an object's address
+    counts as that object (where the objects lie does not count), nor do the stack's
+    bytes; an element, another register or the flags do."""
+    need()
+    from fault_prop.stage3.plan import input_fingerprint
+    dom = load_domain({"objects": {"buf": {"size": 8, "align": 4, "elements": {
+        "type": "uint32", "range": [0, 10]}}}, "registers": {"r0": "buf"},
+        "memory": [["0x20000000", "0x2000ffff"]], "stack_bytes": 16,
+        "outputs": {"objects": ["buf"]}}, (0x08000000, 0x08000100), 20000)
+    inp = dom.sample(random.Random(1))
+    img = dom.memory_image(inp, random.Random(2))
+    fp = input_fingerprint(dom, inp, img)
+    moved = json.loads(json.dumps(inp))
+    moved["bases"] = {"buf": inp["bases"]["buf"] + 64, "stack": inp["bases"]["stack"] - 64}
+    moved["regs"]["r0"] = moved["bases"]["buf"]
+    moved["regs"]["sp"] = moved["bases"]["stack"] + 16
+    img2 = dom.memory_image(moved, random.Random(3))      # other stack bytes
+    assert input_fingerprint(dom, moved, img2) == fp and len(fp) == 16
+    for change in (("elems", "buf", 0), ("regs", "r1", None), ("nzcv", None, None)):
+        other = json.loads(json.dumps(inp))
+        if change[0] == "elems":
+            other["elems"]["buf"][0] = (other["elems"]["buf"][0] + 1) % 11
+        elif change[0] == "regs":
+            other["regs"]["r1"] ^= 1
+        else:
+            other["nzcv"] ^= 1
+        assert input_fingerprint(dom, other, img) != fp, change
 
 
 def test_campaign_size_limit():

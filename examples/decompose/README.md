@@ -144,4 +144,5 @@ class and mode the choice is the one probe above, `r1 in [-261888, 261888]` at `
 (6 instructions and `bhi`: 7 instructions per call, 26 bytes; all 86 probes: 430 and
 1614): 100 % TPR and 0 % FPR for write-back, skip and computation corruption, on the
 1000 inputs of the campaign and on the 1000 others of the test campaign
-(`--campaign-seed 12`), where all 86 probes have 22.33 %, 57.41 % and 22.33 % FPR.
+(`--campaign-seed 12`; no input in common), where all 86 probes have 22.33 %, 57.41 %
+and 22.33 % FPR. The function has one path: every point passes once per call.

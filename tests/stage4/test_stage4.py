@@ -3,12 +3,15 @@
     python -m pytest tests/stage4            (or: python tests/stage4/test_stage4.py)
 
 On constructed Stage 3 JSONs and problems: the joint MILP (probes and rule, lazy pair
-constraints, lexicographic objectives, delta and eps) against brute force over every
-probe subset and every rule of each class; the A AND B example (a probe with no TP of
-its own kept for the FPR); the rules as the code runs them (whitelist, subset, or;
-unseen patterns); the cost model; every input check; equal columns and silent probes;
-campaigns without positives or negatives; independent validation and 2-fold
-cross-validation; the CLI. With z3, binutils and unicorn: decompose (Dilithium) at
+constraints, the decision code's cost, lexicographic objectives, delta and eps)
+against brute force over every probe subset and every rule of each class; the A AND B
+example (a probe with no TP of its own kept for the FPR) and an OR that is cheaper
+than A AND B with its decision code; the rules as the code runs them (whitelist,
+subset, or; unseen patterns); the cost model (average and worst passes per call,
+decision code); the monotone pair search in blocks; every input check; equal columns
+and silent probes; campaigns without positives or negatives; independent validation
+(another file, seed and the same analysis required; shared inputs left out; TP loss
+against the test set's own baseline) and 2-fold cross-validation; the CLI. With z3, binutils and unicorn: decompose (Dilithium) at
 0x6 from the listing to Stage 4, validated on a campaign with another --campaign-seed.
 Needs numpy and scipy.
 """
@@ -45,6 +48,7 @@ if HAVE_SCIPY:
     from fault_prop.stage4.step1_load import Stage4Error, load    # noqa: E402
     from fault_prop.stage4.step2_cost import (decision_cost, probe_cost,  # noqa: E402
                                               thumb_imm)
+    from fault_prop.stage4 import step3_select as S3              # noqa: E402
     from fault_prop.stage4.step3_select import Problem, solve     # noqa: E402
     from fault_prop.stage4.step4_rule import Rule                 # noqa: E402
 
@@ -73,9 +77,19 @@ def probe(i, point=0x10, check="bne", lines=("tst.w r0, #1",), instructions=1, n
             "executions": executions, "family": family}
 
 
-def point(key, free=("r4", "r5"), live=(), executions=1):
+RUNS = 100                    # fault-free runs behind every point's pass counts
+
+
+def point(key, free=("r4", "r5"), live=(), executions=1, passes=None, max_passes=None):
+    """passes: {passes per call: fault-free runs} (default: once in every run)."""
+    hist = passes or {executions: RUNS}
+    total = sum(n * v for n, v in hist.items())
     return {"key": key, "text": f"insn at {key:#x}", "free_regs": list(free),
-            "live_flags": list(live), "executions": executions}
+            "live_flags": list(live), "executions": executions,
+            "max_executions": max_passes if max_passes is not None else max(hist),
+            "golden_executions": {"runs": sum(hist.values()), "total": total,
+                                  "mean": total / sum(hist.values()), "max": max(hist),
+                                  "histogram": {str(n): v for n, v in hist.items()}}}
 
 
 def run(t, faulty, det, reached=True, fields=FIELDS):
@@ -85,8 +99,9 @@ def run(t, faulty, det, reached=True, fields=FIELDS):
     return [v[f] for f in fields]
 
 
-def s3(probes, camps, points=None, fields=FIELDS, **top):
-    """camps: [(site, model, [(t, faulty, detected_by[, reached])...])]."""
+def s3(probes, camps, points=None, fields=FIELDS, seed=11, fps=None, **top):
+    """camps: [(site, model, [(t, faulty, detected_by[, reached])...])]; fps(t): the
+    fingerprint of input t (default: t itself, the same input in every campaign)."""
     out = []
     for site, model, runs in camps:
         tp = fn = fp = tn = 0
@@ -101,11 +116,16 @@ def s3(probes, camps, points=None, fields=FIELDS, **top):
                 fn += f and not hit
                 fp += (not f) and hit
                 tn += (not f) and not hit
+        n = 1 + max((r[0] for r in runs), default=0)
         out.append({"site": site, "model": model, "fault": f"{site:#x}:data:noalias",
-                    "golden_flagged_runs": 0, "run_fields": list(fields),
+                    "faults": ["flip"], "golden_flagged_runs": 0, "run_fields": list(fields),
+                    "input_fingerprints": [(fps or (lambda t: f"{t:016x}"))(t)
+                                           for t in range(n)],
                     "summary": {"tp": tp, "fn": fn, "fp": fp, "tn": tn}, "runs": rows})
     pts = points or [point(k) for k in sorted({p["point"] for p in probes})]
-    d = {"stage": 3, "settings": {"campaign": True, "probe_mode": "combined", "seed": 11},
+    d = {"stage": 3, "settings": {"campaign": True, "probe_mode": "combined", "seed": seed,
+                                  "analysis_seed": 11},
+         "domain": {"objects": {}}, "entry": 0,
          "ok": True, "probes": probes, "points": pts, "campaigns": out}
     d.update(top)
     return d
@@ -176,9 +196,9 @@ def _random_problem(rng, n, K, M=2):
     neg = np.array([[rng.choice([0, 1, 2, 4]) for _ in range(M)] for _ in range(K)], np.int64)
     P = [int(pos[:, m].sum()) + rng.randint(0, 2) for m in range(M)]
     N = [int(neg[:, m].sum()) + rng.randint(0, 3) for m in range(M)]
-    cost = [rng.randint(1, 6) for _ in range(n)]
+    cost = [rng.randint(1, 30) for _ in range(n)]
     return Problem(Bm, pos, neg, P, N, [int(v) for v in pos.sum(axis=0)], list(range(n)),
-                   cost, {}, [], np.full(1, -1))
+                   cost, {}, [], np.full(1, -1), rng.choice([1, 1, 2]))
 
 
 def _mean(vals):
@@ -206,13 +226,15 @@ def _brute(pb, cls, delta, eps):
                         for a in groups for b in groups):
                     continue
                 yp = [y[k] for k in keys]
+                is_or = all(y[g] == any(g) for g in groups)     # no decision code needed
+                code = 0 if is_or else 12 * pb.scale
                 tp = [sum(pb.pos[p, m] * yp[p] for p in range(K)) for m in range(M)]
                 if any(tp[m] < need_[m] for m in range(M)):
                     continue
                 fp = [sum(pb.neg[p, m] * yp[p] for p in range(K)) for m in range(M)]
                 F = _mean([Fraction(fp[m], pb.N[m]) if pb.N[m] else None for m in range(M)])
                 T = _mean([Fraction(tp[m], pb.P[m]) if pb.P[m] else None for m in range(M)])
-                sols.append((F, sum(pb.cost[k] for k in S), len(S), T))
+                sols.append((F, sum(pb.cost[k] for k in S) + code, len(S), T))
     F0 = min(s[0] for s in sols)
     ok = [s for s in sols if s[0] <= F0 + eps]
     best = min(ok, key=lambda s: (s[1], s[2], s[0], -s[3]))
@@ -222,12 +244,14 @@ def _brute(pb, cls, delta, eps):
 def test_milp_against_brute_force():
     """Random problems (4-5 probes, 3-7 patterns, 2 campaigns, some without a positive
     or a negative), every class, delta 0 and 0.25, eps 0 and 0.1: the first stage's
-    optimum (mean FPR) and the chosen solution's (cost, probes, mean FPR, mean TPR)
-    equal the best of every probe subset and every rule of the class; the lazy pair
-    constraints were needed on some of them."""
+    optimum (mean FPR) and the chosen solution's (cost with the decision code's 12 per
+    call when the rule is not an OR, probes, mean FPR, mean TPR) equal the best of every
+    probe subset and every rule of the class; the lazy pair constraints were needed on
+    some of them, and some optima pay for decision code, some do not."""
     need()
     rng = random.Random(7)
     cuts = {"arbitrary": 0, "monotone": 0}
+    code = set()
     for case in range(28):
         n = 4 if case % 3 else 5
         pb = _random_problem(rng, n, rng.randint(3, 7))
@@ -243,13 +267,15 @@ def test_milp_against_brute_force():
                 tp = [int(pb.pos[:, m] @ yp) for m in range(M)]
                 fp = [int(pb.neg[:, m] @ yp) for m in range(M)]
                 got = (_mean([Fraction(fp[m], pb.N[m]) if pb.N[m] else None for m in range(M)]),
-                       sum(pb.cost[c] for c in ch.kept), len(ch.kept),
+                       sum(pb.cost[c] for c in ch.kept) + 12 * pb.scale * ch.u, len(ch.kept),
                        _mean([Fraction(tp[m], pb.P[m]) if pb.P[m] else None for m in range(M)]))
                 assert got == (F, cost, k, T), (case, cls, delta, eps, got, (F, cost, k, T))
                 assert all(tp[m] >= ch.need[m] for m in range(M))
                 if cls in cuts:
                     cuts[cls] += ch.cuts
+                    code.add(ch.u)
     assert cuts["arbitrary"] > 0 and cuts["monotone"] > 0, cuts
+    assert code == {0, 1}
 
 
 # ---- rules -------------------------------------------------------------------------
@@ -300,11 +326,18 @@ def test_rule_reproduces_the_optimum():
 
 def test_cost_model():
     """Hot path = lines + check (branch 1 / lookup 6) + flag save (2; a passive probe's
-    msr 1) + spill (2) when the point has too few free registers; x executions."""
+    msr 1) + spill (2) when the point has too few free registers. Per call: average =
+    hot path x the point's mean passes over the fault-free runs, worst = x the most
+    passes of one path (never the sum over paths)."""
     need()
-    pt = point(0x10, free=("r4",), live=())
-    c = probe_cost(probe(1, scratch=("r4",), executions=32, instructions=2, nbytes=6), pt)
-    assert (c.hot_instructions, c.dynamic, c.static_bytes, c.spill) == (3, 96, 10, False)
+    pt = point(0x10, free=("r4",), live=(), executions=64, passes={32: 90, 0: 10},
+               max_passes=32)
+    c = probe_cost(probe(1, scratch=("r4",), executions=64, instructions=2, nbytes=6), pt)
+    assert (c.hot_instructions, c.static_bytes, c.spill) == (3, 10, False)
+    assert (c.mean_passes, c.average, c.worst, c.observed_max) == (Fraction(144, 5),
+                                                                   Fraction(432, 5), 96, 32)
+    assert c.scaled("average") == 3 * 2880 and c.scaled("worst") == 96
+    pt = point(0x10, free=("r4",))
     c = probe_cost(probe(1, scratch=("r4", "r12"), instructions=5, nbytes=20), pt)
     assert (c.hot_instructions, c.static_bytes, c.spill) == (8, 32, True)
     c = probe_cost(probe(1, check="lookup", lines=(), instructions=0, nbytes=0, writes=()), pt)
@@ -316,11 +349,25 @@ def test_cost_model():
     assert (c.hot_instructions, c.flags_saved) == (4, True)
     c = probe_cost(probe(1, writes=("N",)), point(0x10, live=("C",)))
     assert (c.hot_instructions, c.flags_saved) == (2, False)
-    assert decision_cost("or", 3, [])["per_call_fault_free"] == 0
-    dc = decision_cost("whitelist", 3, [0b011, 0b101])
-    assert dc["per_call_fault_free"] == 12 and dc["per_call_worst"] == 12 + 4 + 1
-    assert dc["static_instructions"] == 6 + 6 + 1 + 4 + 3 * 8 and dc["ram_bytes"] == 4
-    assert decision_cost("subset", 40, [0x12345])["status_words"] == 2
+
+
+def test_decision_cost():
+    """OR: no decision code. Otherwise every call pays 12 (entry and exit, +2 per
+    further status word); when probes fire, the stubs' status updates (8 per pass of a
+    chosen probe, at most every pass) and the classification (6, a test per benign
+    pattern: 2, 3 or 4 instructions, the branch to the handler)."""
+    need()
+    a = probe_cost(probe(1), point(0x10, passes={4: RUNS}))
+    b = probe_cost(probe(2), point(0x10, passes={1: RUNS}))
+    assert decision_cost("or", [a, b], [])["worst_per_call"] == 0
+    dc = decision_cost("whitelist", [a, b, b], [0b011, 0x12345, 0x1234])
+    assert dc["fault_free_per_call"] == 12 and dc["status_words"] == 1
+    assert dc["status_update_worst"] == 8 * (4 + 1 + 1)
+    assert dc["classification_worst"] == 6 + 2 + 4 + 3 + 1
+    assert dc["worst_per_call"] == 6 + 48 + 16 and dc["ram_bytes"] == 4
+    assert dc["static_instructions"] == 6 + 6 + 1 + 9 + 3 * 8
+    many = decision_cost("subset", [b] * 40, [1])
+    assert many["status_words"] == 2 and many["fault_free_per_call"] == 14
 
 
 def test_thumb_immediates():
@@ -437,57 +484,175 @@ def test_eps_trades_fpr_for_cost():
 # ---- validation --------------------------------------------------------------------
 
 def test_independent_validation():
-    """The rule chosen on one campaign applied to another with the same probes: counts
-    per campaign; other probes, or a campaign the first lacks, are refused; a campaign
-    the test set lacks is listed as not validated."""
+    """The rule chosen on one campaign applied to another of the same analysis: counts
+    per campaign, on the inputs the training campaign did not draw (shared inputs, by
+    fingerprint, are left out and counted). Refused: the same file, the same campaign
+    seed, other probes, another domain, other fault values, a campaign the training
+    lacks; a campaign the test set lacks is listed as not validated."""
     need()
     train = s3([probe(A), probe(B), probe(C)], [(0x10, "skip", TOY)])
-    test = s3([probe(A), probe(B), probe(C)],
-              [(0x10, "skip", rows([(2, True, [A, B]), (1, True, [A]), (1, False, [A, B]),
-                                    (2, False, [B])]))])
+    tst = rows([(2, True, [A, B]), (1, True, [A]), (1, False, [A, B]), (2, False, [B])])
+    test = s3([probe(A), probe(B), probe(C)], [(0x10, "skip", tst)], seed=12,
+              fps=lambda t: f"{t + 100:016x}")
     with tempfile.TemporaryDirectory() as tmp:
-        r = cli4.analyse(write(train, tmp), validate=write(test, tmp, "t.json"))
+        tr = write(train, tmp)
+
+        def refused(d, msg, name="b.json"):
+            try:
+                cli4.analyse(tr, validate=write(d, tmp, name) if d is not None else tr)
+            except Stage4Error as e:
+                assert msg in str(e), (msg, str(e))
+            else:
+                raise AssertionError(f"accepted: {msg}")
+        r = cli4.analyse(tr, validate=write(test, tmp, "t.json"))
         v = r.validation
         assert v["kind"] == "independent" and v["classes"]["arbitrary"][0]["tp"] == 2
         assert v["classes"]["arbitrary"][0]["fp"] == 1 and v["classes"]["or"][0]["fp"] == 3
         assert v["all_probes_or"][0]["tp"] == 3 and v["all_probes_or"][0]["fp"] == 3
-        bad = copy.deepcopy(test)
-        bad["probes"][0]["what"] = "other"
-        try:
-            cli4.analyse(write(train, tmp), validate=write(bad, tmp, "b.json"))
-        except Stage4Error as e:
-            assert "differs" in str(e)
-        else:
-            raise AssertionError("other probes accepted")
-        two = s3([probe(A), probe(B), probe(C)], [(0x10, "skip", TOY), (0x20, "skip", TOY)])
-        try:
-            cli4.analyse(write(train, tmp), validate=write(two, tmp, "c.json"))
-        except Stage4Error as e:
-            assert "not in" in str(e)
-        else:
-            raise AssertionError("an unknown campaign accepted")
+        assert v["overlap"] == {"0x10 skip": {"inputs": 6, "also_in_training": 0,
+                                              "runs_left_out": 0}}
+        refused(None, "the same file")
+        same_seed = copy.deepcopy(train)
+        same_seed["note"] = "another file, the same campaign"
+        refused(same_seed, "the same campaign seed")
+        bad = copy.deepcopy(test); bad["probes"][0]["what"] = "other"
+        refused(bad, "differs")
+        bad = copy.deepcopy(test); bad["domain"] = {"objects": {"x": 1}}
+        refused(bad, "domain")
+        bad = copy.deepcopy(test); bad["settings"]["fault_models"] = ["skip"]
+        refused(bad, "fault_models")
+        bad = copy.deepcopy(test); bad["campaigns"][0]["faults"] = ["other"]
+        refused(bad, "other fault values")
+        bad = copy.deepcopy(test); bad["campaigns"][0]["input_fingerprints"] = \
+            train["campaigns"][0]["input_fingerprints"][:6]
+        refused(bad, "every input of the test campaign is in")
+        two = s3([probe(A), probe(B), probe(C)], [(0x10, "skip", TOY), (0x20, "skip", TOY)],
+                 seed=13, fps=lambda t: f"{t + 200:016x}")
+        refused(two, "not in")
         r = cli4.analyse(write(two, tmp, "c.json"), validate=write(test, tmp, "t.json"))
         assert r.validation["not_validated"] == ["0x20 skip"]
         assert r.validation["classes"]["arbitrary"][1] is None
+        # inputs drawn by both campaigns: their runs are left out
+        half = s3([probe(A), probe(B), probe(C)], [(0x10, "skip", tst)], seed=12,
+                  fps=lambda t: f"{t:016x}" if t < 2 else f"{t + 100:016x}")
+        r = cli4.analyse(tr, validate=write(half, tmp, "h.json"))
+        assert r.validation["overlap"]["0x10 skip"] == {"inputs": 6, "also_in_training": 2,
+                                                         "runs_left_out": 2}
+        assert r.validation["runs"] == 4
+        assert r.validation["all_probes_or"][0]["tp"] == 1
 
 
 def test_cross_validation():
     """2-fold by input: each run tested once (the counts add up to the runs), the split
-    seeded, the same inputs of every campaign in the same fold."""
+    seeded, equal inputs (fingerprints) in the same fold, so the same inputs of two
+    campaigns fall together."""
     need()
     rng = random.Random(1)
     runs = [(t, rng.random() < 0.4, sorted(rng.sample([A, B, C], rng.randint(0, 2))))
             for t in range(60)]
-    d = s3([probe(A), probe(B), probe(C)], [(0x10, "skip", runs), (0x10, "reg-writeback", runs)])
+    d = s3([probe(A), probe(B), probe(C)], [(0x10, "skip", runs), (0x10, "reg-writeback", runs)],
+           fps=lambda t: f"{t // 2:016x}")
     r = analyse(d, cv_seed=3)
     v = r.validation
-    assert v["kind"].startswith("2-fold") and sum(v["inputs"]) == 60
+    assert v["kind"].startswith("2-fold") and sum(v["inputs"]) == 30
     for cls in ("arbitrary", "monotone", "or"):
         for c in v["classes"][cls]:
             assert c["tp"] + c["fn"] + c["fp"] + c["tn"] == 60
         assert v["classes"][cls][0] == v["classes"][cls][1]      # same runs, same split
+        assert set(v["tp"][cls]) == {"need", "loss", "preserved"}
     assert analyse(d, cv_seed=3).validation == v
-    assert analyse(d, cv_seed=4).validation["inputs"] == v["inputs"]
+
+
+def test_decision_code_is_paid_for():
+    """The decision code is part of the cost: A and B (2 instructions each) flag the
+    faulty run and one correct run each, C (5 instructions) only the faulty run. A AND B
+    needs a status word (4 + 12 per call), C alone is an OR (5): every class takes C.
+    With C dearer than A AND B and its code (30), arbitrary and monotone take A AND B,
+    or (no decision code) still C."""
+    need()
+    runs = rows([(1, True, [A, B, C]), (1, False, [A]), (1, False, [B])])
+    d = s3([probe(A), probe(B), probe(C, instructions=4, nbytes=16)], [(0x10, "skip", runs)])
+    r = analyse(d)
+    for cls in ("arbitrary", "monotone", "or"):
+        ch = r.choices[cls]
+        assert ch.probes == [C] and ch.u == 0 and r.rules[cls].form == "or", (cls, ch.probes)
+        assert ch.stages[1]["value"] == 5
+    d = s3([probe(A), probe(B), probe(C, instructions=29, nbytes=60)], [(0x10, "skip", runs)])
+    r = analyse(d)
+    for cls in ("arbitrary", "monotone"):
+        ch = r.choices[cls]
+        assert ch.probes == [A, B] and ch.u == 1 and ch.stages[1]["value"] == 16, cls
+    assert r.choices["or"].probes == [C] and r.choices["or"].stages[1]["value"] == 30
+    from fault_prop.stage4.step6_report import to_dict
+    o = to_dict(r)["selected"]["overhead"]
+    assert o["per_call_fault_free"] == {"average": 16.0, "worst": 16}
+    assert o["decision"]["fault_free_per_call"] == 12
+
+
+def test_cost_per_call_not_per_path():
+    """Probes A (3 instructions, before a branch: one pass in every call; two symbolic
+    paths, so 2 passes over all paths) and B (10 instructions, on a branch taken in 1
+    of 100 runs) flag the same runs. Average cost: B (0.1 per call) beats A (3); worst
+    case: A (3) beats B (10). The sum over paths is never used."""
+    need()
+    pts = [point(0x10, executions=2, passes={1: RUNS}),
+           point(0x20, executions=1, passes={1: 1, 0: RUNS - 1}, max_passes=1)]
+    d = s3([probe(A, point=0x10, instructions=2), probe(B, point=0x20, instructions=9)],
+           [(0x10, "skip", rows([(3, True, [A, B]), (3, False, [])]))], points=pts)
+    r = analyse(d)
+    assert r.choices["arbitrary"].probes == [B] and r.pb.aliases[B] == [A]
+    assert r.choices["arbitrary"].stages[1]["value"] == Fraction(1, 10)
+    r = analyse(d, cost="worst")
+    assert r.choices["arbitrary"].probes == [A]
+    assert r.choices["arbitrary"].stages[1]["value"] == 3
+
+
+def test_monotone_pairs_in_blocks():
+    """The monotone pair search goes through the alarm patterns in blocks and stops at
+    MAX_CUTS pairs: the same pairs as the whole matrix, in order, at any block size."""
+    need()
+    rng = np.random.default_rng(5)
+    B = rng.integers(0, 2, (300, 6)).astype(np.uint8)
+    y = rng.integers(0, 2, 300)
+    kept = [0, 2, 3]
+    S = B[:, kept].astype(np.int64)
+    al, si = np.nonzero(y == 1)[0], np.nonzero(y == 0)[0]
+    full = [(int(al[a]), int(si[b])) for a, b in np.argwhere((S[al] @ (1 - S[si]).T) == 0)]
+    old = (S3.CHUNK, S3.MAX_CUTS)
+    try:
+        for chunk in (1, 7, 1000, 1 << 22):
+            S3.CHUNK = chunk
+            assert S3._pairs_violated("monotone", B, y, kept) == full
+        S3.MAX_CUTS = 10
+        S3.CHUNK = 3
+        assert S3._pairs_violated("monotone", B, y, kept) == full[:10]
+    finally:
+        S3.CHUNK, S3.MAX_CUTS = old
+
+
+def test_validation_tp_loss():
+    """Strict keeps the TP on the runs the rule was chosen on; on others it may lose
+    some: a faulty run of the test campaign showing only A (a pattern the training runs
+    had only with a right output) is missed by A AND B but caught by all probes
+    together. Reported apart from the optimum's proof: optimization proved, validation
+    TP not kept, lost 1, need from the test set's own baseline."""
+    need()
+    train = s3([probe(A), probe(B), probe(C)], [(0x10, "skip", TOY)])
+    test = s3([probe(A), probe(B), probe(C)],
+              [(0x10, "skip", rows([(2, True, [A, B]), (1, True, [A]), (2, False, [A])]))],
+              seed=12, fps=lambda t: f"{t + 100:016x}")
+    from fault_prop.stage4.step6_report import print_report, to_dict
+    with tempfile.TemporaryDirectory() as tmp:
+        r = cli4.analyse(write(train, tmp), validate=write(test, tmp, "t.json"))
+    J = to_dict(r)
+    assert J["optimization_proved"] is True and J["validation_tp_preserved"] is False
+    assert J["validation_tp_loss"] == {"0x10 skip": 1}
+    sel = J["selected"]
+    assert sel["validation"]["tp_need"] == {"0x10 skip": 3}
+    assert J["classes"]["or"]["validation_tp_preserved"] is False        # B alone
+    buf = io.StringIO()
+    print_report(r, buf)
+    assert "TP NOT KEPT on the validation runs: lost 0x10 skip 1 (need 3)" in buf.getvalue()
 
 
 # ---- CLI ---------------------------------------------------------------------------
@@ -522,8 +687,9 @@ def test_decompose_end_to_end():
     """Dilithium decompose at 0x6: Stage 1-3 (reg-writeback, skip, computation; 128
     inputs), then Stage 3 again with --campaign-seed 12 (the same probes, other runs),
     then Stage 4 validated on it: every model keeps all its TP with no false alarm,
-    with one probe (r1's range after subs r1, r1, r2: the output a0), on the test
-    campaign too; Stage 3's OR of every probe has false alarms there."""
+    with one probe (r1's range after subs r1, r1, r2: the output a0; one pass per call),
+    on the test campaign too (its inputs barely overlap the first's); Stage 3's OR of
+    every probe has false alarms there."""
     need(concrete=True)
     from tests.stage2.test_static import pipeline
     from tests.stage3.test_stage3 import stage3
@@ -545,8 +711,14 @@ def test_decompose_end_to_end():
         assert c["fn"] == 0 and c["fp"] == 0 and c["tp"] > 0, c
     for c in r.validation["classes"]["arbitrary"]:
         assert c["fn"] == 0 and c["fp"] == 0 and c["tp"] > 0, c
+    assert r.validation["tp"]["arbitrary"]["preserved"]
     assert any(c["fp"] > 0 for c in r.validation["all_probes_or"])
-    assert r.costs[ch.probes[0]].dynamic < sum(c.dynamic for c in r.costs.values()) / 10
+    ov = r.validation["overlap"]
+    assert set(ov) == {c.name for c in r.data.campaigns}
+    assert all(o["inputs"] == 128 and o["also_in_training"] < 8 for o in ov.values()), ov
+    c = r.costs[ch.probes[0]]
+    assert c.mean_passes == 1 and c.max_passes == 1 and c.runs == 128
+    assert c.average < sum(x.average for x in r.costs.values()) / 10
 
 
 if __name__ == "__main__":

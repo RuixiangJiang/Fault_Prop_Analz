@@ -229,8 +229,11 @@ The 144 probes give 42 distinct columns (82 flag no run; the parity `lr bit 0 = 
 at the site has six downstream copies that flag the same runs) and 89 observation
 patterns. Each choice is optimal (HiGHS, every stage proved; under a second per
 choice); the test campaign (`--campaign-seed 12`: other coefficient values and
-executions, the same probes) was not seen by it. Cost: estimated instructions per call
-(32 passes of every point) and bytes (`src/fault_prop/stage4/README.md`).
+executions, the same probes; none of its 4096 inputs is one of the first campaign's)
+was not seen by it. Cost: estimated instructions per call, the decision code's 12
+included (every point passes 32 times in every call, so the average over the
+fault-free runs and the worst case agree), and bytes
+(`src/fault_prop/stage4/README.md`).
 
 | choice | rule | probes | instr. / call | bytes | skip TPR / FPR (test) | write-back TPR / FPR (test) |
 |---|---|---|---|---|---|---|
@@ -256,3 +259,9 @@ executions, the same probes) was not seen by it. Cost: estimated instructions pe
   faulty skip alarms on all of them. Dropping that one (balanced) halves the skip FPR.
 - On the test campaign every strict choice keeps the TPR of all 144 probes (88.13 %,
   100 %), and every choice's TPR and FPR stay within 0.4 point of its training values.
+  Without `--validate`, 2-fold cross-validation chooses the strict whitelist on half
+  the inputs and tests it on the other half: one faulty skip is lost there (reported:
+  optimization proved, `validation_tp_preserved` false, `validation_tp_loss` skip 1).
+- The whitelist's decision code costs 12 instructions in every call; when probes fire
+  (a fault, or a false alarm) their stubs set the status bits, up to 8 instructions per
+  pass (2816 per call if all 11 fired on all 32 passes), plus 61 to classify.

@@ -21,6 +21,32 @@ from .step1_load import COVER_MAX, MAX_INPUTS, MAX_RUNS, Domain, Stage3Error
 from .step2_symexec import SymResult
 
 _ELEM = re.compile(r"^(\w+)\[(\d+)\]$")
+def input_fingerprint(dom: Domain, inp: dict, img: dict[int, bytes]) -> str:
+    """16 hex digits identifying an input by its values: the registers (a register
+    holding an object's address by the object's name, so where the objects lie does not
+    count), the elements of every object, the bytes of the other objects (not the
+    stack), object bytes set by a fault model, and the flags. Two inputs with the same
+    fingerprint give the function the same values (Stage 4: overlap of two campaigns)."""
+    import hashlib
+    import json
+    regs = {}
+    for r in [f"r{i}" for i in range(13)]:
+        spec = dom.registers.get(r)
+        regs[r] = f"&{spec}" if isinstance(spec, str) else inp["regs"][r] & 0xFFFFFFFF
+    objs = {}
+    for name, o in sorted(dom.objects.items()):
+        if name == "stack":
+            continue
+        if o.elem_type:
+            objs[name] = list(inp["elems"][name])
+        else:
+            objs[name] = img[inp["bases"][name]].hex()
+    extra = {o: sorted(raw.items()) for o, raw in sorted(inp.get("bytes", {}).items())}
+    key = json.dumps([regs, objs, extra, inp["nzcv"] if dom.flags is None else None],
+                     sort_keys=True)
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
 def check_size(n: int, runs_per_input: int, what: str) -> None:
     """One limit for every way the size is given (--inputs all, a number, the default):
     at most MAX_INPUTS inputs and MAX_RUNS faulty runs."""

@@ -341,12 +341,36 @@ def print_report(r: Stage3Result) -> None:
         print(f"note: {n}")
 
 
+def golden_executions(camps, key: int) -> dict | None:
+    """Passes of point key per fault-free run, over the inputs of every fault site's
+    campaigns (the fault models of a site share their inputs: one campaign per site):
+    runs, mean, max and the histogram {passes: runs}; None without a campaign or when
+    the point has no probe (not recorded)."""
+    hist: dict[int, int] = {}
+    seen = set()
+    for c in camps:
+        if c.site in seen or key not in c.golden_executions:
+            continue
+        seen.add(c.site)
+        for n, v in c.golden_executions[key].items():
+            hist[n] = hist.get(n, 0) + v
+    runs = sum(hist.values())
+    if not runs:
+        return None
+    total = sum(n * v for n, v in hist.items())
+    return {"runs": runs, "total": total, "mean": total / runs,
+            "max": max(n for n, v in hist.items() if v),
+            "histogram": {str(n): v for n, v in sorted(hist.items())}}
+
+
 def to_json(path: str, r: Stage3Result) -> None:
     token = f"runs-{uuid.uuid4().hex}-"          # placeholder of each campaign's runs
     dom = r.domain
     pts = [{"key": p.key, "key_hex": f"{p.key:#010x}", "text": p.text, "insns": p.insns,
             "regs": p.regs, "flags": p.flags, "it": p.it, "faults": p.faults, "site": p.site,
-            "executions": p.executions, "free_regs": p.free_regs, "live_flags": p.live_flags,
+            "executions": p.executions, "max_executions": p.max_executions,
+            "golden_executions": golden_executions(r.campaigns, p.key),
+            "free_regs": p.free_regs, "live_flags": p.live_flags,
             "output_bits": dict(p.out_bits) if p.out_bits else {x: MASK for x in p.regs},
             "output_flags": p.flags_out}
            for p in r.points.values()]
@@ -397,6 +421,9 @@ def to_json(path: str, r: Stage3Result) -> None:
             "golden_flagged_runs": c.golden_flagged_runs,
             "golden_outside": [list(x) for x in c.golden_outside],
             "golden_violated": {str(a): n for a, n in c.golden_violated.items()},
+            "golden_executions": {str(k): {str(n): v for n, v in h.items()}
+                                  for k, h in c.golden_executions.items()},
+            "input_fingerprints": c.input_fingerprints,
             "summary": sm,
             "effects": list(EFFECTS), "faulty_effects": list(FAULTY),
             "run_fields": ["t", "k", "operand", "fault", "reached", "injected", "activated",

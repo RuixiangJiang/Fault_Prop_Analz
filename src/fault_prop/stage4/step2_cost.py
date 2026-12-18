@@ -13,28 +13,41 @@ A probe's hot path is what every fault-free pass of its point executes:
   + spilling when the registers it needs are more than the point's free registers
     (`push.w` / `pop.w`: 2 instructions, 8 bytes).
 
-Dynamic cost per call = executions of the point (Stage 3: passes over all symbolic
-paths; per call when the function has one path) x hot-path instructions. Static cost
-= hot-path bytes and instructions. The costs of the probes add up (version 1: two
-probes at one point that could share a spill or a flag save are counted twice, so the
-estimate is an upper bound there).
+Passes per call. A point's passes depend on the path a call takes, so Stage 3 gives
+two counts: `golden_executions`, its passes in the fault-free run of every campaign
+input (the average over them: the expected count per call for inputs drawn like the
+campaign's), and `max_executions`, the most passes of any one symbolic path (the worst
+case of a call, over every valid input). The sum over all paths (`executions`) is no
+call's count and is not used. Dynamic cost per call = passes x hot path: `average` (the
+default objective; integer-scaled by the number of fault-free runs, so the MILP is
+exact) or `worst`. Static cost = hot-path bytes and instructions. The costs of the
+probes add up (version 1: two probes at one point that could share a spill or a flag
+save are counted twice, so the estimate is an upper bound there).
 
-Decision code (rule) - the OR of the chosen probes needs none: each check branches to
-the handler. Any other rule records the probes that fired in a status word: each
-check branches to a cold stub of its own (`push {r0, r1}; movw; movt; ldr; orr.w
-#bit; str; pop {r0, r1}; b.w back`: 8 instructions, 24 bytes) instead of the handler,
-so the hot path is the same as for OR. The status word is cleared at the entry
-(`push {r0, r1}; movw; movt; mov.w r1, #0; str; pop`: 6 instructions, 18 bytes) and
-checked once before the return (`push {r0, r1}; movw; movt; ldr; cbz r0, ok` - a run
-in which no probe fired leaves at once: 6 instructions with the `pop` - then one test
-per benign pattern: `cmp r0, #w` (whitelist) or `bics.w r1, r0, #w` (subset test)
-and `beq ok`, 2 instructions, 3 when w is not a Thumb-2 immediate (`movw r1, #w`
-first), 4 above 16 bits (`movt` too); then `b.w handler`). One status word per 32
-chosen probes (each word: one more `str`, one more `ldr` and `cbnz`).
+Decision code (rule). The OR of the chosen probes needs none: each check branches to
+the handler. Any other rule records the probes that fired in a status word, and pays:
+
+  fault-free (every call)  the word cleared at the entry (`push {r0, r1}; movw; movt;
+                           mov.w r1, #0; str; pop`: 6 instructions, 18 bytes) and tested
+                           once before the return (`push {r0, r1}; movw; movt; ldr; cbz
+                           r0, ok; ...; ok: pop`: 6 when no probe fired): 12, plus 2
+                           per further status word (one per 32 chosen probes)
+  status update            each check branches to a cold stub of its own instead of
+                           the handler (`push {r0, r1}; movw; movt; ldr; orr.w #bit; str;
+                           pop {r0, r1}; b.w back`: 8 instructions, 24 bytes) that sets
+                           the probe's bit: only when the probe fires (the hot path is
+                           that of OR); worst case: every pass of every chosen probe
+  classification           when some probe fired: one test per benign pattern (`cmp r0,
+                           #w` or `bics.w r1, r0, #w`, and `beq ok`: 2 instructions, 3 when
+                           w is not a Thumb-2 immediate, 4 above 16 bits), `b.w handler`
+The MILP's objective adds the fault-free decision cost when the rule is not an OR;
+the status updates and the classification run only when a probe fired (a fault, or a
+false alarm), so they are reported (worst case) but not optimised.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 
 MASK = 0xFFFFFFFF
 BRANCH = (1, 4)             # (instructions, bytes)
@@ -48,7 +61,9 @@ ENTRY = (6, 18)
 EXIT_FAST = (6, 14)         # push, movw, movt, ldr, cbz, pop
 EXIT_TAIL = (1, 4)          # b.w handler
 PER_WORD = (2, 6)           # another status word: str at entry; ldr + cbnz at exit
+DECISION_FAULT_FREE = ENTRY[0] + EXIT_FAST[0]
 CLOBBERED_BY_LOOKUP = {"N", "Z", "C"}
+COST_MODES = ("average", "worst")
 
 
 def thumb_imm(v: int) -> bool:
@@ -66,16 +81,33 @@ def thumb_imm(v: int) -> bool:
 @dataclass(frozen=True)
 class ProbeCost:
     hot_instructions: int          # per fault-free pass of the point
-    executions: int
     static_instructions: int
     static_bytes: int
     spill: bool
     flags_saved: bool
     registers: int
+    runs: int                      # fault-free runs counted (golden_executions)
+    total_passes: int              # the point's passes over those runs
+    max_passes: int                # most passes of one symbolic path (a call's worst case)
+    observed_max: int              # most passes in one fault-free run
 
     @property
-    def dynamic(self) -> int:
-        return self.executions * self.hot_instructions
+    def mean_passes(self) -> Fraction:
+        return Fraction(self.total_passes, self.runs)
+
+    @property
+    def average(self) -> Fraction:
+        """Expected dynamic instructions per call."""
+        return self.hot_instructions * self.mean_passes
+
+    @property
+    def worst(self) -> int:
+        return self.hot_instructions * self.max_passes
+
+    def scaled(self, mode: str) -> int:
+        """The MILP's integer cost: average x runs, or worst."""
+        return self.hot_instructions * (self.total_passes if mode == "average"
+                                        else self.max_passes)
 
 
 def probe_cost(p: dict, pt: dict) -> ProbeCost:
@@ -95,11 +127,25 @@ def probe_cost(p: dict, pt: dict) -> ProbeCost:
     spill = regs > len(pt["free_regs"])
     if spill:
         ins, nb = ins + SPILL[0], nb + SPILL[1]
-    return ProbeCost(ins, int(p["executions"]), ins, nb, spill, saved, regs)
+    g = pt["golden_executions"]
+    return ProbeCost(ins, ins, nb, spill, saved, regs, int(g["runs"]), int(g["total"]),
+                     int(pt["max_executions"]), int(g["max"]))
 
 
-def costs(data) -> dict[int, ProbeCost]:
-    return {i: probe_cost(p, data.points[p["point"]]) for i, p in data.probes.items()}
+def costs(data) -> tuple[dict[int, ProbeCost], int]:
+    """Cost per probe, and the number of fault-free runs (the average's scale)."""
+    out = {i: probe_cost(p, data.points[p["point"]]) for i, p in data.probes.items()}
+    runs = {c.runs for c in out.values()}
+    if len(runs) > 1:
+        from .step1_load import Stage4Error
+        raise Stage4Error(f"{data.path}: probe points counted over different fault-free runs "
+                          f"({sorted(runs)})")
+    return out, (runs.pop() if runs else 1)
+
+
+def decision_fault_free(n_probes: int) -> int:
+    """Per call, every call, of a rule other than OR over n_probes probes."""
+    return DECISION_FAULT_FREE + PER_WORD[0] * ((n_probes + 31) // 32 - 1)
 
 
 def _entry_cost(w: int) -> tuple[int, int]:
@@ -109,20 +155,26 @@ def _entry_cost(w: int) -> tuple[int, int]:
     return (3, 12) if w <= 0xFFFF else (4, 16)
 
 
-def decision_cost(form: str, n_probes: int, benign: list[int]) -> dict:
-    """Cost of the decision code of a rule: form 'or', 'whitelist' or 'subset';
-    benign = the benign bit patterns (status-word values) other than 0."""
+def decision_cost(form: str, kept: list[ProbeCost], benign: list[int]) -> dict:
+    """Cost of the decision code of a rule: form 'or', 'whitelist' or 'subset'; kept =
+    the chosen probes' costs; benign = the benign status-word values other than 0."""
+    zero = {"status_words": 0, "fault_free_per_call": 0, "status_update_worst": 0,
+            "classification_worst": 0, "worst_per_call": 0, "static_instructions": 0,
+            "static_bytes": 0, "ram_bytes": 0}
     if form == "or":
-        return {"status_words": 0, "per_call_fault_free": 0, "per_call_worst": 0,
-                "static_instructions": 0, "static_bytes": 0, "ram_bytes": 0}
-    words = (n_probes + 31) // 32
+        return zero
+    n = len(kept)
+    words = (n + 31) // 32
     extra = words - 1
     tests = [_entry_cost(w & MASK) for w in benign]
-    ff = ENTRY[0] + EXIT_FAST[0] + extra * PER_WORD[0]
-    worst = ff + sum(i for i, _ in tests) * words + EXIT_TAIL[0]
+    ff = decision_fault_free(n)
+    updates = STUB[0] * sum(c.max_passes for c in kept)
+    classify = EXIT_FAST[0] + extra * PER_WORD[0] + sum(i for i, _ in tests) * words \
+        + EXIT_TAIL[0]
     si = (ENTRY[0] + EXIT_FAST[0] + EXIT_TAIL[0] + extra * PER_WORD[0]
-          + sum(i for i, _ in tests) * words + STUB[0] * n_probes)
+          + sum(i for i, _ in tests) * words + STUB[0] * n)
     sb = (ENTRY[1] + EXIT_FAST[1] + EXIT_TAIL[1] + extra * PER_WORD[1]
-          + sum(b for _, b in tests) * words + STUB[1] * n_probes)
-    return {"status_words": words, "per_call_fault_free": ff, "per_call_worst": worst,
+          + sum(b for _, b in tests) * words + STUB[1] * n)
+    return {"status_words": words, "fault_free_per_call": ff, "status_update_worst": updates,
+            "classification_worst": classify, "worst_per_call": ENTRY[0] + updates + classify,
             "static_instructions": si, "static_bytes": sb, "ram_bytes": 4 * words}

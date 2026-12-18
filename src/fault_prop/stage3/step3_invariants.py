@@ -182,6 +182,7 @@ class Point:
     free_regs: list[str] = field(default_factory=list)  # dead right after the point
     live_flags: list[str] = field(default_factory=list) # N Z C V live right after it
     executions: int = 0            # passes over all paths (step 2)
+    max_executions: int = 0        # most passes of one path: a call's worst case (step 2)
     out_bits: dict[str, int] = field(default_factory=dict)   # register -> the bits that
                                    # can still reach the outputs after it (outbits.py);
                                    # empty: not analysed, every bit counts
@@ -1232,6 +1233,7 @@ def invariants(dom: Domain, sym: SymResult, points: dict[int, Point], samples: i
         by_key.setdefault(o.key, []).append(o)
     for p in points.values():
         p.executions = len(by_key.get(p.key, []))
+        p.max_executions = max((o.index + 1 for o in by_key.get(p.key, [])), default=0)
     smp = sample_passes(dom, sym, samples, seed, timeout_ms)
     out: dict[tuple[int, str], Invariant] = {}
     notes = []

@@ -11,7 +11,8 @@ that fired); the run's pattern projected onto the kept probes is s:
 
 So a pattern never observed alarms, unless (subset) it lies below a silent one; an
 alarming observed pattern is never in W (whitelist) and never below a w (subset): the
-MILP's constraints. An arbitrary or monotone choice whose W is {{}} is the OR rule.
+MILP's constraints. An arbitrary or monotone choice whose W is {{}} is the OR rule (the
+MILP's u = 0: no decision code).
 Bit b of the status word is the b-th kept probe (in the order of their ids).
 """
 from __future__ import annotations
@@ -67,6 +68,8 @@ def rule_of(choice: Choice, pb: Problem, data: Data) -> Rule:
     else:
         top = [s for s in silent if not any(s < t for t in silent)]
         rule = Rule("subset", probes, sorted(top, key=lambda s: (len(s), sorted(s))))
+    if not choice.u and rule.form != "or":
+        raise Stage4Error("internal: a choice without decision code is not an OR rule")
     # the rule must reproduce the MILP's decision on every observed pattern
     for pi in used_rows:
         want = bool(choice.y[pb.row_of_pattern[pi]])

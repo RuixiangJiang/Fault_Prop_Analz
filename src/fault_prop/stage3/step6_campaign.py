@@ -112,7 +112,7 @@ from .step1_load import CALLER_AREA, Domain, Stage3Error
 from .step2_symexec import SymResult
 from .faults import (EFFECTS, FAULTY, GPR, MODELS, NOT_IMPLEMENTED, Campaign, Fault,
                      FaultRun, check_model, default_models, fault_values)
-from .plan import (_inputs_count, campaign_size, check_size, pick_execution,
+from .plan import (_inputs_count, campaign_size, check_size, input_fingerprint, pick_execution,
                    random_coverage, sweep_coverage, sweep_plan, swept_elements)
 from .step4_probes import Evaluator
 from .step5_concrete import Machine
@@ -222,6 +222,9 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
     observed = 0                                     # ... and the most a run executes it
     pick_rng = random.Random(seed + 3)               # (its own: the inputs stay the same)
     rng = random.Random(seed)
+    keys = sorted(m.points)                          # passes of every probe point in the
+    passes: dict[int, dict[int, int]] = {k: {} for k in keys}   # fault-free run of each input
+    fingerprints: list[str] = []
 
     def check_golden(t, run, uc, inp, img, records):
         """A fault-free run of input t (every input, whether or not it runs the site):
@@ -254,6 +257,12 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
         for c in camps:
             c.golden_checked += 1
             c.golden_flagged_runs += bool(flagged)
+        count: dict[int, int] = {}
+        for key, _ in records:
+            count[key] = count.get(key, 0) + 1
+        for key in keys:
+            h = passes[key]
+            h[count.get(key, 0)] = h.get(count.get(key, 0), 0) + 1
 
     for t in range(n):
         inp = dom.sample(rng)
@@ -263,6 +272,7 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
             o, i_el = sweep[k]
             inp["elems"][o][i_el] = operand
         img = m.image(inp, rng)
+        fingerprints.append(input_fingerprint(dom, inp, img))
         uc = m.new(inp, img)
         if not sweep or anchor != site:               # where the k-th execution starts
             probe = m.run(uc, entry, count=(site, anchor))
@@ -339,6 +349,8 @@ def campaign(m: Machine, dom: Domain, ev: Evaluator, sym: SymResult, lifted: lis
     if all(c.golden_runs == 0 for c in camps):
         raise Stage3Error(f"fault site {site:#x} executes for none of the {n} inputs")
     for c in camps:
+        c.golden_executions = {k: dict(sorted(h.items())) for k, h in passes.items()}
+        c.input_fingerprints = list(fingerprints)
         c.freeze()                                    # built: the runs become immutable
         c.seconds = (time.time() - t0) / len(camps)
         if not c.coverage:                            # random inputs: what was faulted

@@ -244,6 +244,10 @@ class Campaign:
     seconds: float = 0.0
     coverage: dict = field(default_factory=dict)  # executions, values and (execution,
                                                   # value) pairs the inputs fault
+    golden_executions: dict = field(default_factory=dict)   # point -> {passes: fault-free
+                                   # runs}: how often each probe point ran in the fault-free
+                                   # run of every input (Stage 4's average cost)
+    input_fingerprints: list = field(default_factory=list)  # per input: plan.input_fingerprint
     probe_ids: list = field(default_factory=list)  # every probe: per_probe has a row for
                                                    # each, also one that flags no run
     _summary: tuple | None = field(default=None, repr=False, compare=False)

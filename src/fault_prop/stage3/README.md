@@ -370,7 +370,14 @@ value, else the sound condition that holds on the fewest values (after
 **Cost data** (for Stage 4; Stage 3 ignores cost): instructions and bytes, the
 scratch registers used and whether they are dead after the point, the flags the
 probe overwrites that are live after the point (they need saving), and the point's
-executions.
+executions: `executions` (passes over all symbolic paths together), `max_executions`
+(the most passes of one path: the worst case of a call, for every valid input) and,
+with the campaign, `golden_executions` (passes in the fault-free run of every campaign
+input: mean, max and histogram per call). With several paths the sum over paths is not
+a call's count: a point on a rare branch runs seldom, one before the branch on every
+call. Every campaign also records a fingerprint of each input (its values: pointer
+registers by the object, elements, object bytes, flags), so Stage 4 can tell how much
+two campaigns overlap.
 
 ### Detection rule
 
@@ -661,7 +668,7 @@ precision, unique TP).
 | `domain` | the parsed domain (with `outputs`, `preserve` and `call_stack_args`) and its file |
 | `settings` | what the result depends on: `seed` (the campaign's), `analysis_seed` (`--seed`), `sample_seed`, `samples`, `timeout_ms`, `campaign`, `inputs`, `fault_models`, `fault_regs`, `max_steps`, `planned_runs` (faulty runs of all campaigns, checked before they run), `probe_mode`, `output_bits` (the output-sensitive bits were computed: not the original mode, and the domain has outputs) |
 | `entry` | the entry address |
-| `points` | per probe point: `key` (the instruction it follows), `text`, `insns` (candidate instructions it covers), `regs`, `flags` (a passive probe), `it` (IT instruction, for a point after a block), `faults` ("fault model"), `site`, `executions`, `free_regs`, `live_flags`, `output_bits` (per register r0-r12, sp, lr, the mask of its bits that can reach the outputs; every candidate register in full when not computed), `output_flags` |
+| `points` | per probe point: `key` (the instruction it follows), `text`, `insns` (candidate instructions it covers), `regs`, `flags` (a passive probe), `it` (IT instruction, for a point after a block), `faults` ("fault model"), `site`, `executions` (passes over all symbolic paths), `max_executions` (most passes of one path: a call's worst case), `golden_executions` (with the campaign: passes per fault-free run over every input, `runs`, `total`, `mean`, `max`, `histogram` {passes: runs}; null for a point without probes), `free_regs`, `live_flags`, `output_bits` (per register r0-r12, sp, lr, the mask of its bits that can reach the outputs; every candidate register in full when not computed), `output_flags` |
 | `invariants` | per point and register: `signed`, `unsigned`, `known_mask`, `known_value`, `implied_mask` (known bits the intervals imply), `bit_relations` (`[i, j, equal]`), `relations` (`other`, `sign`, `shift`, `const`, `text`: x = const + sign (other << shift)), `values`, `free_bits`, `slack`, `tight`, `bounds_complete`, `bits_complete`, `relations_complete`, `diversification_complete`, `unknown_inputs` (depends on an external call's result or an unknown load, by provenance; each register's terms are walked on their own), `samples`, `output_mask`, `projection` (null, or what a projected probe checks: `mode` (`field` or `exact`), `mask` (the bits kept), `lo`, `width`, `expr`, and its invariant with the same keys) |
 | `probes` | per probe: `id`, `point`, `kind` (`flags`: passive), `reg`, `other`, `what` (the invariant), `lines` (instructions), `observe`, `reads`, `benign` (N:Z:C:V values, unobserved bits 0), `benign_text`, `benign_mask` (16-bit: bit v set iff v is benign whatever the unobserved bits), `possible`, `check` (`b<cond>` or `lookup`), `bytes`, `instructions`, `scratch`, `scratch_free`, `writes_flags`, `live_flags`, `executions`, `possible_complete`, `family` (`original`, `projected` or `both`) |
 | `dropped_probes` | probes not kept, with the reason (also: output-sensitive probes not built because nothing of a register or no flag can reach the outputs, or the projected value takes every value) |
@@ -669,7 +676,8 @@ precision, unique TP).
 | `symbolic` | paths, instructions, passes, branch, invariant and probe queries, time, notes, ends |
 | `campaigns` | one per fault site and model: `site`, `fault` (Stage 2's label), `model`, `model_name`, `targets`, `anchor` (IT instruction, for a site in an IT block), fault values, how the inputs were chosen, `coverage` (`mode` full / sampled: `executions`, `executions_covered`, `per_execution_min`, `per_execution_max`, `values`, `values_covered`, `pairs`, `pairs_covered`; random: `executions_observed`, `executions_covered`, `per_execution_min`, `per_execution_max` over all observed executions), `golden_runs` (inputs faulted),
 `inputs_without_site` (fault-free inputs, not faulted), `golden_checked` (fault-free
-runs checked: every input), `golden_flagged_runs` (fault-free runs some probe flags,
+runs checked: every input), `golden_executions` (per probe point: {passes: fault-free
+runs}), `input_fingerprints` (per input t: 16 hex digits of its values), `golden_flagged_runs` (fault-free runs some probe flags,
 each counted once), golden runs a probe flagged (`golden_outside` examples, `golden_violated` all; must be empty), `faulty_effects`, `summary` (attempted, injected, activated, faulty, correct_output, `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `effects`, per fault value, per probe (every probe, also one that flags no run): `tp`, `fn`, `fp`, `tn`, `tpr`, `fpr`, `precision`, `accuracy`, `unique_tp`; in the combined mode `by_family`: the same rates for each set alone), `runs`: one row per faulty run `[t, k, operand, fault, reached, injected, activated, effect, faulty, detected_by]` |
 | `golden_flagged` | probes some fault-free run flagged (must be empty) |
 | `ok` | no fault-free run flagged, no detection without an activated fault |

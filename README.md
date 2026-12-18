@@ -214,13 +214,15 @@ Input: a Stage-3 JSON with its campaign. Stage 4 chooses the probes to insert an
 rule that decides from them, together, by an exact MILP over the observed patterns
 (which probes flagged a run): every fault model keeps its TP (`--mode strict`, the
 default, or all but 0.1 %, 1 %, 5 %, `--delta`), then the lowest mean FPR (up to
-`--eps` above it to save overhead), then the lowest dynamic cost per call, then the
-fewest probes. A probe that adds no TP is kept when it lowers the FPR (A AND B).
+`--eps` above it to save overhead), then the lowest dynamic cost per call (probes and
+decision code; average over the campaign's fault-free runs, or `--cost worst`), then
+the fewest probes. A probe that adds no TP is kept when it lowers the FPR (A AND B).
 Rules: `or`, `monotone` (one more fired probe never turns an alarm off) and
 `arbitrary` (default: a whitelist of benign patterns, anything else alarms); all three
 are reported, each with its cost (estimated from Stage 3's cost data) and its
-validation on an independent campaign (`--validate`: Stage 3 with another
-`--campaign-seed`, the same probes) or by 2-fold cross-validation over the inputs.
+validation on an independent campaign (`--validate`: the same analysis with another
+`--campaign-seed`; inputs both campaigns drew are left out) or by 2-fold
+cross-validation over the inputs, with the TP lost there if any.
 Details: `src/fault_prop/stage4/README.md`.
 
 ## Tests
