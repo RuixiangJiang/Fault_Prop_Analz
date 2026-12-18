@@ -19,7 +19,10 @@ Pipeline:
    fault-free runs, each checking only the bits and flags that can still reach the
    outputs, and which probes detect which faulty runs (the best TPR, every probe
    checked).
-4. Stage 4: the cheapest set of probes that keeps that TPR.
+4. **Stage 4** (implemented: selection): which probes to insert and how their results
+   decide (any of them, a monotone rule, or a whitelist of benign patterns), chosen
+   together and exactly: every fault model keeps its TP (or all but a fraction), then
+   the lowest FPR, then the lowest overhead; validated on runs it was not chosen on.
 
 ## Layout
 
@@ -58,6 +61,15 @@ src/fault_prop/            the package
         plan.py            the campaign's plan: inputs, executions, size (no Unicorn)
         cli.py             python -m fault_prop.stage3
         README.md          what Stage 3 does, soundness, input, output, limitations
+    stage4/
+        step1_load.py      Stage-3 JSON -> detection matrix (runs as observation patterns)
+        step2_cost.py      cost model: hot path per probe, decision code per rule
+        step3_select.py    joint MILP: probes and rule, lazy pair constraints, lexicographic
+        step4_rule.py      the rule (or, whitelist, subset) and its decisions
+        step5_validate.py  independent campaign or 2-fold cross-validation by input
+        step6_report.py    report, JSON
+        cli.py             python -m fault_prop.stage4
+        README.md          what Stage 4 does, method, output, limitations
 tests/
     runner.py              runs a test file without pytest
     stage1/
@@ -74,6 +86,8 @@ tests/
         snippets/          small annotated programs: Stage-1 runs, domain, invariants
         cases.py           snippet loader
         test_stage3.py     invariants vs brute force, probes vs Unicorn, campaigns, examples
+    stage4/
+        test_stage4.py     the MILP vs brute force, rules, costs, validation, CLI, decompose
 examples/
     poly_tomsg/            ML-KEM-512 poly_tomsg at -O0 and -O3, input domain, results
     decompose/             ML-DSA decompose at -O3, input domain, Stage 3 results
@@ -187,6 +201,28 @@ invariants, the probes with their cost data and this detection matrix for Stage 
 Details and limitations: `src/fault_prop/stage3/README.md`; results on poly_tomsg
 and decompose: `examples/`.
 
+## Stage 4
+
+```
+python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
+    --fault-models skip,reg-writeback --campaign-seed 12 --json s3_test.json
+python -m fault_prop.stage4 s3.json --validate s3_test.json --json s4.json
+python -m fault_prop.stage4 s3.json --rule monotone --mode relaxed
+```
+
+Input: a Stage-3 JSON with its campaign. Stage 4 chooses the probes to insert and the
+rule that decides from them, together, by an exact MILP over the observed patterns
+(which probes flagged a run): every fault model keeps its TP (`--mode strict`, the
+default, or all but 0.1 %, 1 %, 5 %, `--delta`), then the lowest mean FPR (up to
+`--eps` above it to save overhead), then the lowest dynamic cost per call, then the
+fewest probes. A probe that adds no TP is kept when it lowers the FPR (A AND B).
+Rules: `or`, `monotone` (one more fired probe never turns an alarm off) and
+`arbitrary` (default: a whitelist of benign patterns, anything else alarms); all three
+are reported, each with its cost (estimated from Stage 3's cost data) and its
+validation on an independent campaign (`--validate`: Stage 3 with another
+`--campaign-seed`, the same probes) or by 2-fold cross-validation over the inputs.
+Details: `src/fault_prop/stage4/README.md`.
+
 ## Tests
 
 ```
@@ -196,6 +232,7 @@ and decompose: `examples/`.
 .venv/bin/python tests/stage2/test_static.py     # needs binutils
 .venv/bin/python tests/stage2/test_concrete.py   # needs binutils and unicorn
 .venv/bin/python tests/stage3/test_stage3.py     # needs binutils and z3 (unicorn for the campaigns)
+.venv/bin/python tests/stage4/test_stage4.py     # needs scipy (binutils, z3, unicorn for decompose)
 ```
 
 A test case for stage 1 is a file in `tests/stage1/snippets/` whose header gives

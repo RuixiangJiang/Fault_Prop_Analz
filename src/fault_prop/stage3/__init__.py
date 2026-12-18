@@ -9,7 +9,7 @@ the instruction writes flags, the program's own N:Z:C:V is a passive probe. Each
 probe's benign flag set is enumerated by the solver. A probe detects a run when it
 shows flags outside its set.
 Every probe is scored in a fault campaign; Stage 3's detection is all of them
-together (no cost considered), Stage 4 picks the cheapest subset that keeps it.
+together (no cost considered); Stage 4 chooses the probes and the rule over them.
 
 Pipeline (one module per step):
     step1_load        Stage-2 JSON (program, faults) and the domain (objects,

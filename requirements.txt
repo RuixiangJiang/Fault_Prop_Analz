@@ -1,5 +1,8 @@
 # Same dependencies as pyproject.toml, for a plain `pip install -r requirements.txt`.
 # The usual setup is `pip install -e ".[dev]"`, which also installs the package itself.
 pypcode>=4.1          # Ghidra SLEIGH lifter (tested with 4.1.0)
+z3-solver>=4.12       # Stage 3: symbolic execution, invariants, benign sets
+numpy>=1.22           # Stage 4
+scipy>=1.9            # Stage 4: MILP (HiGHS, scipy.optimize.milp)
 unicorn>=2.1          # concrete checker and tests/stage1/test_concrete.py (optional)
 pytest>=7             # test runner (optional: each test file also runs as a script)

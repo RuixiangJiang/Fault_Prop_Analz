@@ -26,9 +26,11 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
             inputs: int | None = None, seed: int = 11, progress=None,
             models: list[str] | None = None, fault_regs: tuple[str, ...] = (),
             max_steps: int = 200000, samples: int = 32, timeout_ms: int = TIMEOUT_MS,
-            tool_dir: str | None = None, probe_mode: str = "combined") -> Stage3Result:
+            tool_dir: str | None = None, probe_mode: str = "combined",
+            campaign_seed: int | None = None) -> Stage3Result:
     s2 = load_stage2(s2_path)
     lifted = lift(s2.patched)
+    cseed = seed if campaign_seed is None else campaign_seed   # the campaign's inputs only
     code = (min(i.addr for i in s2.patched), max(i.end for i in s2.patched))
     dom = load_domain(domain_path, code, timeout_ms)
     entry = s2.entry_points[0] if entry is None else entry
@@ -91,9 +93,10 @@ def analyse(s2_path: str, domain_path, entry: int | None = None, campaign: bool 
         ev = Evaluator(probes)
         for f in s2.faults:                                                  # step 6
             camps += run_campaign(m, dom, ev, sym, lifted, f, entry,
-                                  models or default_models(f), inputs, seed,
+                                  models or default_models(f), inputs, cseed,
                                   tuple(fault_regs), progress)
-    settings = {"seed": seed, "sample_seed": seed + 10, "samples": samples,
+    settings = {"seed": cseed, "analysis_seed": seed, "sample_seed": seed + 10,
+                "samples": samples,
                 "timeout_ms": timeout_ms, "campaign": campaign, "inputs": inputs,
                 "fault_models": models, "fault_regs": list(fault_regs),
                 "max_steps": max_steps, "planned_runs": planned,
@@ -165,7 +168,13 @@ def main(argv=None) -> int:
                          "that can still reach the function's outputs), or combined "
                          "(both, default: the larger candidate set for Stage 4; the "
                          "report gives each set's rates too; see the README)")
-    ap.add_argument("--seed", type=int, default=11)
+    ap.add_argument("--seed", type=int, default=11,
+                    help="random seed of the analysis (relation samples) and, unless "
+                         "--campaign-seed is given, of the campaign (default 11)")
+    ap.add_argument("--campaign-seed", type=int, metavar="N",
+                    help="random seed of the campaign alone: other inputs and fault "
+                         "executions with the very same probes (an independent test set "
+                         "for Stage 4's --validate; default: --seed)")
     a = ap.parse_args(argv)
 
     def progress(done, total):
@@ -177,7 +186,8 @@ def main(argv=None) -> int:
                     [x.strip() for x in a.fault_models.split(",") if x.strip()]
                     if a.fault_models else None,
                     tuple(x.strip() for x in (a.fault_regs or "").split(",") if x.strip()),
-                    a.max_steps, a.samples, a.timeout, a.tool_dir, a.probe_mode)
+                    a.max_steps, a.samples, a.timeout, a.tool_dir, a.probe_mode,
+                    a.campaign_seed)
     except Stage3Error as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

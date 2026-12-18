@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fault-prop-analz"
-version = "0.3.0"
+version = "0.4.0"
 description = "Static propagation analysis of single faults in Thumb-2 (Cortex-M) code, for flag-based fault detection"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["pypcode>=4.1", "z3-solver>=4.12"]
+dependencies = ["pypcode>=4.1", "z3-solver>=4.12", "numpy>=1.22", "scipy>=1.9"]
 
 [project.optional-dependencies]
 validate = ["unicorn>=2.1"]                       # concrete checkers, Stage-3 checks and campaign
@@ -20,6 +20,7 @@ fault-prop-stage1-validate = "fault_prop.stage1.validate:main"
 fault-prop-stage2 = "fault_prop.stage2.cli:main"
 fault-prop-stage2-validate = "fault_prop.stage2.validate:main"
 fault-prop-stage3 = "fault_prop.stage3.cli:main"
+fault-prop-stage4 = "fault_prop.stage4.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

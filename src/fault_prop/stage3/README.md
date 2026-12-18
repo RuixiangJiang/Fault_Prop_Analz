@@ -575,7 +575,8 @@ python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
 | `--timeout MS` | solver time per query, for every solver of Stage 3 (default 30000): the domain check, the symbolic execution (an undecided branch or frame-pointer query stops the analysis), the samples, the invariants and the benign sets (a timeout there widens what it concerns, soundly, and makes the analysis not complete) |
 | `--tool-dir DIR` | directory of arm-none-eabi-as/ld/objdump (the probes are assembled) |
 | `--probe-mode M` | which probes to build (see Output-sensitive bits): `original` (every bit of every candidate register and every flag), `projected` (only the bits and flags that can still reach the function's outputs), `combined` (default: both sets, each probe tagged with its set, the campaign giving each set's rates too) |
-| `--seed N` | random seed |
+| `--seed N` | random seed of the analysis (the samples that propose relations) and, unless `--campaign-seed` is given, of the campaign (default 11) |
+| `--campaign-seed N` | random seed of the campaign alone (inputs, fault executions): the same invariants and probes with other runs, e.g. an independent test set for Stage 4 (`--validate`); default `--seed` |
 
 ### Domain file
 
@@ -658,7 +659,7 @@ precision, unique TP).
 | Key | Content |
 | --- | --- |
 | `domain` | the parsed domain (with `outputs`, `preserve` and `call_stack_args`) and its file |
-| `settings` | what the result depends on: `seed` (the campaign's), `sample_seed`, `samples`, `timeout_ms`, `campaign`, `inputs`, `fault_models`, `fault_regs`, `max_steps`, `planned_runs` (faulty runs of all campaigns, checked before they run), `probe_mode`, `output_bits` (the output-sensitive bits were computed: not the original mode, and the domain has outputs) |
+| `settings` | what the result depends on: `seed` (the campaign's), `analysis_seed` (`--seed`), `sample_seed`, `samples`, `timeout_ms`, `campaign`, `inputs`, `fault_models`, `fault_regs`, `max_steps`, `planned_runs` (faulty runs of all campaigns, checked before they run), `probe_mode`, `output_bits` (the output-sensitive bits were computed: not the original mode, and the domain has outputs) |
 | `entry` | the entry address |
 | `points` | per probe point: `key` (the instruction it follows), `text`, `insns` (candidate instructions it covers), `regs`, `flags` (a passive probe), `it` (IT instruction, for a point after a block), `faults` ("fault model"), `site`, `executions`, `free_regs`, `live_flags`, `output_bits` (per register r0-r12, sp, lr, the mask of its bits that can reach the outputs; every candidate register in full when not computed), `output_flags` |
 | `invariants` | per point and register: `signed`, `unsigned`, `known_mask`, `known_value`, `implied_mask` (known bits the intervals imply), `bit_relations` (`[i, j, equal]`), `relations` (`other`, `sign`, `shift`, `const`, `text`: x = const + sign (other << shift)), `values`, `free_bits`, `slack`, `tight`, `bounds_complete`, `bits_complete`, `relations_complete`, `diversification_complete`, `unknown_inputs` (depends on an external call's result or an unknown load, by provenance; each register's terms are walked on their own), `samples`, `output_mask`, `projection` (null, or what a projected probe checks: `mode` (`field` or `exact`), `mask` (the bits kept), `lo`, `width`, `expr`, and its invariant with the same keys) |

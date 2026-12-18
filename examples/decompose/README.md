@@ -128,3 +128,20 @@ them). Checking only bits 0-25 leaves 72: `r3 = 0xffffffff`, whose field is out 
 range (probe 10, `(r3 << 6) <= 0xfffff000` unsigned), but for those inputs bits 22-25
 of the sum still give the right `a1`. Stage 4's cheapest choice here is still that
 one probe (22 bytes as built; two scratch registers).
+
+## Stage 4: probes and rule
+
+```
+python -m fault_prop.stage3 s2.json --domain examples/decompose/domain.json \
+    --fault-models reg-writeback,skip,computation --json s3.json
+python -m fault_prop.stage3 s2.json --domain examples/decompose/domain.json \
+    --fault-models reg-writeback,skip,computation --campaign-seed 12 --json s3_test.json
+python -m fault_prop.stage4 s3.json --validate s3_test.json
+```
+
+86 probes, 19 distinct columns (52 flag no run), 26 observation patterns. In every rule
+class and mode the choice is the one probe above, `r1 in [-261888, 261888]` at `0x2e`
+(6 instructions and `bhi`: 7 instructions per call, 26 bytes; all 86 probes: 430 and
+1614): 100 % TPR and 0 % FPR for write-back, skip and computation corruption, on the
+1000 inputs of the campaign and on the 1000 others of the test campaign
+(`--campaign-seed 12`), where all 86 probes have 22.33 %, 57.41 % and 22.33 % FPR.

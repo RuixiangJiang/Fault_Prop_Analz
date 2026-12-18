@@ -212,3 +212,47 @@ excludes beyond the signed one is `lr = 0`, which is even). Downstream the field
 narrower than lr's (r4 keeps bits 0-20 of 63 lr0, the product its low 29 bits), so
 their ranges see fewer of the site's corruptions, but with fewer false alarms: a
 flip that leaves their field in range changes the message bit less often.
+
+## Stage 4: probes and rule (-O3, fault `0x32`)
+
+```
+python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
+    --fault-models skip,reg-writeback --json s3.json
+python -m fault_prop.stage3 s2.json --domain examples/poly_tomsg/domain.json \
+    --fault-models skip,reg-writeback --campaign-seed 12 --json s3_test.json
+python -m fault_prop.stage4 s3.json --validate s3_test.json                 # strict
+python -m fault_prop.stage4 s3.json --validate s3_test.json --eps 0.01
+python -m fault_prop.stage4 s3.json --validate s3_test.json --mode balanced
+```
+
+The 144 probes give 42 distinct columns (82 flag no run; the parity `lr bit 0 = 1`
+at the site has six downstream copies that flag the same runs) and 89 observation
+patterns. Each choice is optimal (HiGHS, every stage proved; under a second per
+choice); the test campaign (`--campaign-seed 12`: other coefficient values and
+executions, the same probes) was not seen by it. Cost: estimated instructions per call
+(32 passes of every point) and bytes (`src/fault_prop/stage4/README.md`).
+
+| choice | rule | probes | instr. / call | bytes | skip TPR / FPR (test) | write-back TPR / FPR (test) |
+|---|---|---|---|---|---|---|
+| Stage 3: every probe | or | 144 | 21,696 | 2568 | 100 / 100 (100 / 100) | 88.08 / 54.56 (88.13 / 54.55) |
+| strict, or (= monotone) | or | 2 | 320 | 40 | 100 / 100 (100 / 100) | 88.08 / 41.13 (88.13 / 41.11) |
+| strict, arbitrary (default) | whitelist | 11 | 2028 | 758 | 100 / 100 (100 / 100) | 88.08 / 35.63 (88.13 / 35.58) |
+| strict, arbitrary, `--eps 0.01` | whitelist | 6 | 1004 | 364 | 100 / 100 (100 / 100) | 88.08 / 37.62 (88.13 / 37.57) |
+| balanced (0.1 %), arbitrary | whitelist | 11 | 2028 | 766 | 99.95 / 50.07 (99.95 / 49.73) | 88.08 / 35.63 (88.13 / 35.58) |
+| relaxed (1 %), arbitrary | whitelist | 12 | 2380 | 924 | 99.95 / 50.07 (99.95 / 49.73) | 87.56 / 29.45 (87.63 / 29.38) |
+
+- The or rule keeps two probes at the site: the parity (`tst lr, #1`, every skip
+  leaves lr even) and the output-sensitive range `(lr << 3) in [-13304, 39944]`; with
+  1/68 of the cost it has the output-sensitive set's FPR. The cheapest or rule that only
+  keeps the TPR (FPR ignored: the parity and the whole-register range, 160
+  instructions) has Stage 3's 54.56 %: the FPR objective changes the choice.
+- Monotone rules gain nothing over or here: below 41.13 % at full TPR, every rule
+  silences some pattern in which more probes fired than in an alarming one. The
+  whitelist (11 probes) reaches the exact bound of the Combined set, 35.63 %; with 1
+  percentage point of mean FPR allowed (`--eps 0.01`: 2 points of write-back FPR, the
+  skip FPR being fixed) it needs 6 probes and half the cost.
+- Skips: 1023 runs with the right output show exactly the pattern of 2050 faulty skips
+  (only the parity copies fire), and 1021 the pattern of one faulty skip; keeping every
+  faulty skip alarms on all of them. Dropping that one (balanced) halves the skip FPR.
+- On the test campaign every strict choice keeps the TPR of all 144 probes (88.13 %,
+  100 %), and every choice's TPR and FPR stay within 0.4 point of its training values.

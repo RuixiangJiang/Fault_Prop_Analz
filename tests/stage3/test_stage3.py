@@ -582,7 +582,8 @@ def test_analysis_complete():
     rc, report, d, err = stage3(s2, s.domain, ["--no-campaign", "--samples", "16",
                                                "--timeout", "20000", "--seed", "5"])
     assert rc == 0 and d["ok"] and d["analysis_complete"] and d["incomplete"] == [], err
-    assert d["settings"] == {"seed": 5, "sample_seed": 15, "samples": 16, "timeout_ms": 20000,
+    assert d["settings"] == {"seed": 5, "analysis_seed": 5, "sample_seed": 15, "samples": 16,
+                             "timeout_ms": 20000,
                              "campaign": False, "inputs": None, "fault_models": None,
                              "fault_regs": [], "max_steps": 200000, "planned_runs": None,
                              "probe_mode": "combined", "output_bits": True}
@@ -1568,6 +1569,27 @@ def test_random_campaign_executions():
         json.dump(s2, open(p2, "w"))
         r = C.analyse(p2, s.domain, inputs=8)
     assert r.campaigns and all(isinstance(x.runs, tuple) for x in r.campaigns)
+
+
+def test_campaign_seed():
+    """--campaign-seed changes the campaign alone (other inputs and fault executions:
+    an independent test set for Stage 4) and keeps the analysis, so the invariants and
+    probes are the very same; settings record both seeds (seed = the campaign's)."""
+    need(concrete=True)
+    s = SNIPPETS["random_executions"]
+    rc2, _, s2, _ = pipeline(s.path, s.stage1)
+    assert rc2 == 0
+    runs = []
+    for extra in ([], ["--campaign-seed", "12"]):
+        rc, _, d, err = stage3(s2, s.domain, ["--inputs", "16"] + extra)
+        assert rc == 0, err
+        runs.append(d)
+    a, b = runs
+    assert a["probes"] == b["probes"] and a["invariants"] == b["invariants"]
+    assert (a["settings"]["seed"], a["settings"]["analysis_seed"]) == (11, 11)
+    assert (b["settings"]["seed"], b["settings"]["analysis_seed"]) == (12, 11)
+    assert a["settings"]["sample_seed"] == b["settings"]["sample_seed"] == 21
+    assert a["campaigns"][0]["runs"] != b["campaigns"][0]["runs"]
 
 
 def test_campaign_size_limit():
